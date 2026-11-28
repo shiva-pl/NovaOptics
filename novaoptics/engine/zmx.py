@@ -24,6 +24,7 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass, field
 
+import jax.numpy as jnp
 import numpy as np
 
 from .system import Builder, Spec
@@ -72,6 +73,7 @@ class _Surf:
     vd: float = None
     parm: dict = field(default_factory=dict)
     diam: float = None
+    curv_solve: tuple = None  # (type, p1, p2, p3) of a curvature solve
     stop: bool = False
     comment: str = ""
 
@@ -80,14 +82,35 @@ def parse(text: str):
     """Raw records: global settings and the surface list."""
     g = {"unit": "MM", "waves": [], "pwav": None, "xfln": [], "yfln": [], "fwgn": [],
          "ftyp": None, "enpd": None, "fnum": None, "name": "", "mce": False, "wavl": None,
-         "wwgt": None}
+         "wwgt": None, "n_configs": 1, "mce_rows": [], "merit_lines": []}
     surfs, cur = [], None
+    mode = "head"  # head -> surf -> post (merit operands) -> tol / mce
     for line in text.splitlines():
         t = _tok(line.strip())
         if not t:
             continue
         key, args = t[0].upper(), t[1:]
         indented = line[:1] in (" ", "\t")
+        if mode in ("surf", "post", "tol", "mce") and not indented and key != "SURF":
+            if key == "MNUM":
+                g["n_configs"] = int(args[0])
+                mode = "mce"
+                continue
+            if key in ("TOL", "TCMM"):
+                mode = "tol" if mode != "mce" else mode
+                continue
+            if mode == "surf":
+                mode = "post"
+            if mode == "post" and len(key) == 4 and key.isalnum():
+                g["merit_lines"].append(line.strip())
+                continue
+            if mode == "mce" and len(args) >= 3:
+                g["mce_rows"].append((key, int(float(args[0])), int(float(args[1])),
+                                      _f(args[2]), int(float(args[3])) if len(args) > 3 else 0))
+                continue
+            continue
+        if key == "SURF":
+            mode = "surf"
         if key == "SURF":
             cur = _Surf(int(args[0]))
             surfs.append(cur)
@@ -97,6 +120,9 @@ def parse(text: str):
                 cur.type = args[0].upper()
             elif key == "CURV":
                 cur.curv = _f(args[0])
+                if len(args) >= 5 and int(float(args[1])) != 0:
+                    cur.curv_solve = (int(float(args[1])), _f(args[2]), _f(args[3]),
+                                      _f(args[4]))
             elif key == "DISZ":
                 cur.disz = _f(args[0])
             elif key == "CONI":
@@ -145,9 +171,7 @@ def parse(text: str):
             g["yfln"] = [float(a) for a in args]
         elif key == "FWGN":
             g["fwgn"] = [float(a) for a in args]
-        elif key in ("MNUM",):
-            if int(args[0]) > 1:
-                g["mce"] = True
+    g["mce"] = g["n_configs"] > 1
     return g, surfs
 
 
@@ -156,10 +180,11 @@ def load(path):
     return from_text(read_text(path))
 
 
+MCE_KEYS = {"THIC": "t", "CRVT": "c", "CONN": "k"}
+
+
 def from_text(text):
     g, surfs = parse(text)
-    if g["mce"]:
-        raise ZmxError("the file has multi-configuration data, which is not imported yet")
     scale = UNITS.get(g["unit"])
     if scale is None:
         raise ZmxError(f"lens unit {g['unit']} is not supported")
@@ -256,11 +281,49 @@ def from_text(text):
     system, params = b.build()
     spec = Spec(epd=(g["enpd"] or 1.0) * scale, fields=fields, wavelengths=wls,
                 wl_weights=wts, field_weights=tuple(fw), ref=ref)
-    info = {"name": g["name"], "fnum": g["fnum"], "unit": g["unit"]}
+
+    # pickup solves (curvature): engine surface = Zemax surface - 1
+    pickups = []
+    for s in surfs[1:]:
+        if s.curv_solve and s.curv_solve[0] == 4:  # pickup: c = scale * c_src + offset
+            _, src, sc, off = s.curv_solve
+            pickups.append((s.index - 1, "c", int(src) - 1, "c", float(sc), float(off) / scale))
+    # multi-configuration: one override per (operand, surface), values per configuration
+    configs, values = [], {}
+    if g["n_configs"] > 1:
+        ops = []
+        for key, surf, conf, val, var in g["mce_rows"]:
+            if key not in MCE_KEYS:
+                raise ZmxError(f"multi-configuration operand {key} is not supported "
+                               f"(supported: {', '.join(MCE_KEYS)})")
+            k = MCE_KEYS[key]
+            o = (surf - 1, k)
+            if o not in ops:
+                ops.append(o)
+            v = val * scale if k == "t" else (val / scale if k == "c" else val)
+            values[(conf - 1, o[0], k)] = (v, var)
+        for c in range(g["n_configs"]):
+            fixed = tuple(o for o in ops if values.get((c, *o), (0, 1))[1] == 0)
+            configs.append({"overrides": tuple(ops), "fixed": fixed, "name": f"config {c + 1}"})
+    merit = None
+    if g["merit_lines"]:
+        from .meritfn import parse_zemax
+
+        merit = parse_zemax(g["merit_lines"], "zmx")
+    info = {"name": g["name"], "fnum": g["fnum"], "unit": g["unit"], "configs": configs,
+            "config_values": {key: v for key, (v, _) in values.items()},
+            "pickups": tuple(pickups), "merit_operands": merit}
     if g["enpd"] is None and g["fnum"]:
         from .trace import focal_length
 
-        f = abs(float(focal_length(params, system, spec)))
+        p1 = [dict(p) for p in params]  # configuration 1 decides the aperture
+        for (c, i, k), (v, _) in values.items():
+            if c == 0:
+                p1[i] = dict(p1[i], **{k: jnp.asarray(v, float)})
+        from .merit import apply_pickups
+
+        p1 = apply_pickups(p1, tuple(pickups))
+        f = abs(float(focal_length(p1, system, spec)))
         spec = Spec(epd=f / g["fnum"], fields=fields, wavelengths=wls, wl_weights=wts,
                     field_weights=tuple(fw), ref=ref)
     return system, params, spec, info

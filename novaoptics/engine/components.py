@@ -84,6 +84,8 @@ def group(system, params=None):
             out.append(Component(kind, i, j, label or (f"L{k_lens}" if kind == "lens"
                                                        else f"P{k_screen}")))
             i = j
+        elif not s.phase and (params is None or abs(float(params[i]["c"])) < 1e-12):
+            out.append(Component("dummy", i, i, s.label))  # air to air, no phase
         else:
             k_screen += 1
             out.append(Component("screen", i, i, s.label or f"P{k_screen}"))

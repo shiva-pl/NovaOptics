@@ -473,15 +473,44 @@ def engine_from_json(row: dict) -> EngineDesign:
                         row.get("note", ""), row.get("catalog"))
 
 
-def engine_from_zmx(path) -> EngineDesign:
+def engine_from_zmx(path, mf_path=None) -> EngineDesign:
+    """A Zemax lens (with its configurations, pickup solves and merit operands) as a
+    design.  `mf_path`: a separate .mf merit function replacing the file's operands."""
     from ..engine import merit as EM
+    from ..engine import meritfn as MF
     from ..engine import zmx
 
     system, params, spec, info = zmx.load(path)
-    prob = EM.Problem(system, targets=EM.Targets())
+    ops = MF.load_mf(mf_path) if mf_path else (info["merit_operands"] or ())
+    # the wavelengths each configuration evaluates, as its OPDX rows say (e.g. one
+    # wavelength per configuration, each in its own image plane)
+    waves = {}
+    for op in ops:
+        if op.name == "OPDX" and op.weight != 0:
+            waves.setdefault(op.config, set()).add(op.i2 - 1 if op.i2 > 0 else spec.iref)
+
+    def own(c):
+        if c not in waves or len(waves) < len(info["configs"] or [0]):
+            return {}
+        k = sorted(waves[c])
+        return {"wavelengths": tuple(spec.wavelengths[i] for i in k),
+                "wl_weights": tuple(spec.wl_weights[i] for i in k)}
+
+    configs = tuple(EM.Config(name=c["name"], overrides=c["overrides"], fixed=c["fixed"],
+                              **own(n)) for n, c in enumerate(info["configs"])) \
+        or (EM.Config(**own(0)),)
+    merit = MF.MeritFunction(operands=tuple(ops), constraints=False, first_order=False) \
+        if ops else None
+    prob = EM.Problem(system, configs, EM.Targets(), merit=merit, pickups=info["pickups"])
+    values = {(c, i, k): v for (c, i, k), v in info["config_values"].items()}
+    params = EM.apply_pickups([dict(p) for p in params], prob.pickups)
     name = info.get("name") or Path(path).stem
-    return EngineDesign(name, prob, EM.make_params(params, prob), spec,
-                        note=f"imported from {Path(path).name}")
+    note = f"imported from {Path(path).name}"
+    if len(configs) > 1:
+        note += f", {len(configs)} configurations"
+    if ops:
+        note += f", {sum(1 for o in ops if o.name not in ('CONF', 'BLNK'))} merit operands"
+    return EngineDesign(name, prob, EM.make_params(params, prob, values), spec, note=note)
 
 
 def engine_from_design(d: Design) -> EngineDesign:

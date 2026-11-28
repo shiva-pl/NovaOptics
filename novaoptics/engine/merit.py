@@ -68,6 +68,7 @@ class Config:
     fields: tuple = None
     efl: float = None
     weight: float = 1.0
+    fixed: tuple = ()  # overrides that are not variables, ((surface, parameter), ...)
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,11 @@ class Problem:
     # (front, rear) surface pairs of elements being morphed from phase into glass: their
     # thickness and edge constraints ramp with the homotopy parameter cfg["s"]
     morphing: tuple = ()
+    # a MeritFunction (meritfn.py) replacing the default residuals, or None
+    merit: object = None
+    # pickup solves ((surface, key, from surface, from key, scale, offset), ...):
+    # value = scale * source + offset, applied in every configuration
+    pickups: tuple = ()
 
 
 def key_name(i, k):
@@ -108,11 +114,17 @@ def make_params(surfaces, problem: Problem, values=None):
 
 
 def config_surfaces(params, problem: Problem, c):
-    """Surface dicts of configuration c (overrides applied)."""
+    """Surface dicts of configuration c (overrides and pickups applied)."""
     out = [dict(p) for p in params["s"]]
     for i, k in problem.configs[c].overrides:
         out[i][k] = params["mc"][c][key_name(i, k)]
-    return out
+    return apply_pickups(out, problem.pickups)
+
+
+def apply_pickups(surfs, pickups):
+    for i, k, j, kj, scale, offset in pickups:
+        surfs[i] = dict(surfs[i], **{k: scale * surfs[j][kj] + offset})
+    return surfs
 
 
 def config_spec(spec: Spec, conf: Config):
@@ -224,9 +236,12 @@ def _any_efl(problem):
     return any((c.efl if c.efl is not None else problem.targets.efl) for c in problem.configs)
 
 
-def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_efl):
+def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_efl,
+                      image=True, first=True, mech=True):
     """Residuals of one configuration; `data` holds its wavelengths, fields, weights and
-    focal-length target as arrays (see config_data)."""
+    focal-length target as arrays (see config_data).  `image`, `first`, `mech` switch
+    the image-quality, first-order and mechanics / glass / phase blocks (a merit
+    function supplies its own image quality)."""
     from .trace import sag
 
     system, targets = problem.system, problem.targets
@@ -242,9 +257,9 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     scale = 8.0 * fno * wl_mm[..., None]
     eps = (ev["img"] - ev["ref_img"][:, None, None, :]) / scale
     r_spot = (jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps).ravel()
-    out = [r_wfe, r_spot]
+    out = [r_wfe, r_spot] if image else []
 
-    if any_efl:  # (configurations without a target get zero residuals)
+    if any_efl and first:  # (configurations without a target get zero residuals)
         efl = focal_length(surfs, system, spec, wl_um=data["ref"])
         efl_t = data["efl"]
         out.append(jnp.atleast_1d(data["use_efl"] * cfg["w_efl"] * (efl - efl_t) / efl_t))
@@ -256,6 +271,9 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
             out.append(data["use_efl"] * cfg["w_dist"] *
                        _hinge(jnp.abs(d) - targets.max_distortion))
 
+    if not mech:
+        return jnp.concatenate([jnp.atleast_1d(o).ravel() for o in out]) if out else \
+            jnp.zeros(0)
     # mechanics: clear semi-diameters from all rays of this configuration
     sd = jnp.sqrt(jnp.max(jnp.sum(ev["local"][..., :2] ** 2, -1), axis=(0, 1, 2)) + 1e-12)
     cons = []
@@ -327,7 +345,7 @@ def _batched(params, problem, spec, data, fn):
         surfs = [dict(p) for p in params["s"]]
         for i, k in over:
             surfs[i][k] = ov_c[key_name(i, k)]
-        return fn(surfs, data_c)
+        return fn(apply_pickups(surfs, problem.pickups), data_c)
 
     return jax.vmap(one)(ov, {k: jnp.asarray(v) for k, v in data.items()})
 
@@ -336,21 +354,33 @@ def residuals(params, problem: Problem, spec: Spec, cfg):
     """Residual vector of all configurations (the `residual_fn` for optimize()).
     Configurations of the same structure are evaluated as one batch (vmap), so the
     compiled program does not grow with their number."""
+    mf = problem.merit
+    blocks = dict(image=True, first=True, mech=True)
+    extra = []
+    if mf is not None:
+        from . import meritfn as MF
+
+        blocks = dict(image=False, first=mf.first_order, mech=mf.constraints)
+        if mf.default is not None:
+            extra.append(MF.default_residuals(params, problem, spec, cfg))
+        extra.append(MF.operand_residuals(params, problem, spec))
+        if not (mf.first_order or mf.constraints):
+            return jnp.concatenate(extra)
     b = _batch(problem, spec)
     any_efl = _any_efl(problem)
     if b is not None:
         data, iref = b
         R = _batched(params, problem, spec, data,
                      lambda surfs, d: _config_residuals(surfs, problem, spec, d, iref, cfg,
-                                                        any_efl))
-        return R.ravel()
+                                                        any_efl, **blocks))
+        return jnp.concatenate([R.ravel()] + extra)
     out = []
     for c, conf in enumerate(problem.configs):
         data, iref = config_data(spec, conf, problem.targets)
         data = {k: jnp.asarray(v) for k, v in data.items()}
         out.append(_config_residuals(config_surfaces(params, problem, c), problem, spec, data,
-                                     iref, cfg, any_efl))
-    return jnp.concatenate(out)
+                                     iref, cfg, any_efl, **blocks))
+    return jnp.concatenate(out + extra)
 
 
 _JIT: OrderedDict = OrderedDict()  # (name, problem, spec) -> compiled helper, LRU

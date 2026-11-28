@@ -37,6 +37,7 @@ from .. import progress  # noqa: E402
 from ..continuation import PATTERNS  # noqa: E402
 from . import runner as R  # noqa: E402
 from .lensdata import LensDataEditor  # noqa: E402
+from .meriteditor import MeritEditor  # noqa: E402
 
 ARCH_NOTES = {"+-+": "Cooke-like", "-++": "negative front", "++-": "telephoto-like",
               "+++": "all positive"}
@@ -69,6 +70,7 @@ class Bridge(QObject):
     snap = Signal(str, object)
     design = Signal(object)
     log = Signal(str)
+    merit_values = Signal(object, object)  # design, (merit, values, contributions)
     refresh = Signal(object)  # a design whose evaluation changed
     finished = Signal(object)  # None, "cancelled" or a traceback string
 
@@ -445,6 +447,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lensdata.changed.connect(self._lensdata_changed)
         self.lensdata.convert_requested.connect(self.edit_as_surfaces)
         self.tabs.addTab(self.lensdata, "Lens data")
+        self.meriteditor = MeritEditor()
+        self.meriteditor.applied.connect(lambda d: self.status.setText(
+            f"merit function of {d.name} applied"))
+        self.meriteditor.evaluate_requested.connect(self.evaluate_merit)
+        self.bridge.merit_values.connect(self.meriteditor.show_values)
+        self.tabs.addTab(self.meriteditor, "Merit function")
         self.log = QtWidgets.QPlainTextEdit(readOnly=True)
         self.log.setFont(mono)
         self.log.setMaximumBlockCount(50000)
@@ -672,6 +680,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_fields(d)
         self._refresh_analysis()
         self.lensdata.show_design(d)
+        self.meriteditor.show_design(d)
 
     # ------------------------------------------------------------------ image analysis
     def _sync_fields(self, d):
@@ -1074,6 +1083,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._analysis_shown = None
         self._selection_changed()
         self.status.setText(f"{d.name}: mean RMS WFE {q['mean_wfe']:.3f} waves")
+
+    def evaluate_merit(self, d):
+        from ..engine import meritfn as MF
+
+        def job():
+            try:
+                res = MF.merit_value(d.params, d.problem, d.spec)
+            except Exception as e:  # noqa: BLE001 - shown in the editor
+                res = e
+            self.bridge.merit_values.emit(d, res)
+
+        threading.Thread(target=job, daemon=True, name="novaoptics-merit").start()
 
     def import_zmx(self, path=None):
         if not path:

@@ -117,7 +117,13 @@ def test_export_import_round_trip(tmp_path):
 
 @pytest.mark.parametrize("change,msg", [
     ("  DISZ INFINITY", "  DISZ 100"), ("FTYP 0 0 2", "FTYP 1 0 2"),
-    ("  TYPE EVENASPH", "  TYPE TOROIDAL"), ("PWAV 1", "PWAV 1\nMNUM 3 1")])
+    ("  TYPE EVENASPH", "  TYPE TOROIDAL")])
 def test_unsupported_content_is_refused(change, msg):
     with pytest.raises(zmx.ZmxError):
         zmx.from_text(SAMPLE.replace(change, msg, 1))
+
+
+def test_unsupported_configuration_operand_is_refused():
+    text = SAMPLE + "MNUM 2 1\nAPER   0   1 1.0 0 0 0 1 1 1.0 0.0 0\nAPER   0   2 2.0 0 0 0 1 1 1.0 0.0 0\n"
+    with pytest.raises(zmx.ZmxError):
+        zmx.from_text(text)

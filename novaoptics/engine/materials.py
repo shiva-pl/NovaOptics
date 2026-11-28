@@ -19,11 +19,35 @@ _REGISTRY: dict = {}  # name -> (formula, coefficients)
 DEFAULT_AGF = Path(__file__).resolve().parents[2] / "schott2025.AGF"
 AIR = ("air", "", "vacuum")
 
+# Materials outside the default catalog, from the literature (AGF formula 2, Sellmeier 1:
+# n^2 - 1 = sum K_i L^2 / (L^2 - L_i), L in um).  A loaded AGF catalog with the same name
+# takes precedence.
+BUILTIN = {
+    # ZnSe, Connolly et al., NASA TM-80168 (1979), 0.54 - 18.2 um
+    "ZNSE": (2, (4.45813734, 0.200859853**2, 0.467216334, 0.391371166**2,
+                 2.89566290, 47.1362108**2)),
+}
+
 
 def register(glasses):
     """Register catalog.Glass objects (e.g. from catalog.read_agf) by name."""
     for g in glasses:
         _REGISTRY[g.name] = (g.formula, tuple(float(c) for c in g.coef))
+
+
+def resolve_name(name):
+    """The registered spelling of a glass name (catalog names are case-insensitive)."""
+    _ensure(name)
+    if name in _REGISTRY:
+        return name
+    up = name.upper().replace(" ", "")
+    for n in _REGISTRY:
+        if n.upper().replace(" ", "") == up:
+            return n
+    if up in BUILTIN:
+        _REGISTRY[up] = BUILTIN[up]
+        return up
+    raise KeyError(f"unknown material {name!r}: load the catalog that defines it")
 
 
 def register_agf(path):
@@ -53,10 +77,7 @@ def disp(name):
     """Dispersion data of a catalog glass as a parameter array: [formula, c0 .. c5]."""
     import numpy as np
 
-    _ensure(name)
-    if name not in _REGISTRY:
-        raise KeyError(f"unknown material {name!r}")
-    formula, c = _REGISTRY[name]
+    formula, c = _REGISTRY[resolve_name(name)]
     return np.array([float(formula), *(list(c[:6]) + [0.0] * (6 - len(c[:6])))])
 
 
@@ -94,10 +115,7 @@ def index(name: str, wl_um, sp=None):
         if "disp" not in sp:  # names are not part of the compiled program: data needed
             raise KeyError(f"surface with catalog glass {name!r} has no 'disp' data")
         return _index_from_data(sp["disp"], wl_um)
-    _ensure(name)
-    if name not in _REGISTRY:
-        raise KeyError(f"unknown material {name!r}")
-    formula, c = _REGISTRY[name]
+    formula, c = _REGISTRY[resolve_name(name)]
     L2 = jnp.asarray(wl_um, float) ** 2
     if formula == 2:  # Sellmeier 1
         n2 = 1.0 + c[0] * L2 / (L2 - c[1]) + c[2] * L2 / (L2 - c[3]) + c[4] * L2 / (L2 - c[5])

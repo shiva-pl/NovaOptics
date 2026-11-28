@@ -85,8 +85,13 @@ def variables(problem: EM.Problem, curvatures=True, thicknesses=True, glasses=Tr
             if (i, k) in over:
                 del d[k]
         surf.append(d)
-    mc = [{EM.key_name(i, k): True for i, k in c.overrides} if configs else {}
-          for c in problem.configs]
+    picked = {(i, k) for i, k, *_ in problem.pickups}  # set by a solve, not free
+    for i, d in enumerate(surf):
+        for k in list(d):
+            if (i, k) in picked:
+                del d[k]
+    mc = [{EM.key_name(i, k): True for i, k in c.overrides if (i, k) not in c.fixed}
+          if configs else {} for c in problem.configs]
     return {"s": surf, "mc": mc}
 
 

@@ -539,9 +539,62 @@ one program.
 lens units, ENPD or FNUM, wavelengths, angle fields; STANDARD, EVENASPH, COORDBRK,
 DGRATING (as a grating screen), PARAXIAL (as an ideal screen); catalog, model and
 MIRROR glasses. Unsupported content (other surface types, a finite object distance,
-other field types, multi-configuration data) is refused with a message naming it.
-The multi-configuration (MCE) records are not read yet. Tilt signs follow the engine's
+other field types, other multi-configuration operands) is refused with a message
+naming it.
+Multi-configuration records and merit operands are read too (see *Merit
+functions*). Tilt signs follow the engine's
 right-handed convention; check fold mirrors of imported files.
+
+## Merit functions and Zemax merit files
+
+A design's merit can be a **merit function** (`engine/meritfn.py`, GUI tab *Merit
+function*):
+
+* a **default block**, generated from a few settings instead of thousands of rows: RMS
+  wavefront error over a Gaussian pupil quadrature for every configuration and field,
+  referenced to the centroid (piston and tilt removed, as Zemax OPDX) or to the chief
+  ray, with optional ray errors. Each configuration evaluates *all* wavelengths, or
+  only *its own* (configuration k: wavelength k, in its own image plane), or a list;
+* **operand rows**, typed as in Zemax's merit function editor (type, configuration,
+  Int1, Int2, Data1–6, target, weight). Operand types are Python functions in a separate
+  file (`examples/zemax_operands.py` defines EFFL, AXCL, CENX/CENY, MAXX, MINN, DIFF,
+  CTGT as templates):
+
+  ```python
+  from novaoptics.engine.operands import operand
+
+  @operand("AXCL", "paraxial focus at wavelength i2 minus at wavelength i1")
+  def axcl(ctx, op):
+      return ctx.paraxial_focus(ctx.wavelength(op.i2)) - ctx.paraxial_focus(ctx.wavelength(op.i1))
+  ```
+
+  The context gives the operand its configuration's surfaces, rays, centroids, focal
+  length, paraxial focus and the values of earlier rows. Operands written with array
+  operations are evaluated for all their rows at once (vmap); others row by row. Rows
+  without a definition stay in the table (shown in red) and do not count. OPDX is
+  built in, one ray bundle per configuration and wavelength;
+* the built-in thickness / air-space / glass-map constraints and the design's
+  focal-length targets, each switchable.
+
+**Zemax files.** A .zmx file's configurations (THIC, CRVT, CONN with their variable
+flags), its curvature pickup solves, its FNUM aperture and its merit operands are
+imported, as are separate .mf files. CONF rows set the configuration, and CONF / BLNK
+rows are kept so that row references (MAXX, DIFF) match Zemax's numbering. The
+wavelengths each configuration evaluates follow its OPDX rows, so the analyses of a
+spectrum-from-defocus lens look at each wavelength in its own image plane.
+
+Checked against a 4-configuration SWIR spectrum-from-defocus lens (22 surfaces, ZnSe and
+SCHOTT glasses, 2065 operands including 2016 OPDX), using the values Zemax stored in
+the .mf file:
+
+* image centroids (CENY) within about 1 µm; MAXX / MINN / DIFF follow;
+* EFFL 27.105 vs 27.098 mm; AXCL 1.159 vs 1.147 mm;
+* OPDX: with only the configuration spacings refocused, RMS 0.0175 / 0.0118 / 0.0141 /
+  0.0135 vs Zemax's 0.0181 / 0.0132 / 0.0155 / 0.0144 waves. The remaining difference
+  is the ZnSe dispersion: the literature formula used here (Connolly et al. 1979) is
+  not Zemax's catalog data, and the front-lens spacing moves about 0.2 mm to
+  compensate. With the AGF catalog that defines ZnSe, the values should agree without
+  refocusing.
 
 ## Performance
 
@@ -658,13 +711,15 @@ novaoptics/
   plot.py          layouts, film strips, merit trajectory, performance plots
   progress.py      snapshot listeners and cooperative cancel (for front ends)
   gui/runner.py    Qt-free run options, jobs, evaluation, JSON save/load
-  gui/app.py       PySide6 main window; gui/lensdata.py lens data / configuration editor
+  gui/app.py       PySide6 main window; gui/lensdata.py lens data / configuration editor;
+                   gui/meriteditor.py merit function editor
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
                    OPD, PSF, MTF, field curves), plots.py, convert.py,
                    components.py (native components), merit.py (merit, multi-
                    configuration), design.py (add element, cement, materialize,
-                   dematerialize, glass snap, per-wavelength focus), zmx.py
+                   dematerialize, glass snap, per-wavelength focus), zmx.py,
+                   meritfn.py (merit functions, Zemax operands), operands.py (registry)
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures
 tests/                       physics and gradient checks
