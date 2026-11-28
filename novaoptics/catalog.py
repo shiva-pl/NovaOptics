@@ -26,7 +26,6 @@ x_g = mu + B a_g + r_g with a small residual r_g outside the span of B.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import numpy as np
 
@@ -59,13 +58,9 @@ class Glass:
 
 def read_agf(path) -> list[Glass]:
     """Parse a Zemax AGF file (CRLF or LF; UTF-8/Latin-1 tolerant)."""
-    raw = Path(path).read_bytes()
-    for enc in ("utf-8", "latin-1"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
+    from .engine.zmx import read_text
+
+    text = read_text(path)  # UTF-16 (as OpticStudio writes) / UTF-8 / Latin-1
     glasses, cur = [], None
     for line in text.splitlines():
         tok = line.split()

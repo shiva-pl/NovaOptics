@@ -2,8 +2,9 @@
 and a "model" glass from (n_d, V_d) design variables.
 
 Indices are relative to air (as in most lens design programs).  Catalog glasses are
-looked up by name in a registry; the repository's SCHOTT catalog is loaded on first
-use when a name is not registered yet.
+looked up by name in a registry; the repository's SCHOTT catalog and the user's
+catalogs (~/.novaoptics/catalogs/*.agf, NOVAOPTICS_CATALOGS) are loaded on first use.
+All AGF dispersion formulas in FORMULAS are supported.
 """
 
 from __future__ import annotations
@@ -29,10 +30,35 @@ BUILTIN = {
 }
 
 
-def register(glasses):
-    """Register catalog.Glass objects (e.g. from catalog.read_agf) by name."""
+USER_CATALOGS = Path.home() / ".novaoptics" / "catalogs"
+CATALOGS: list = []  # loaded catalog files, in priority order
+
+
+def register(glasses, override=False):
+    """Register catalog.Glass objects (e.g. from catalog.read_agf) by name.  A name that
+    is already registered keeps its earlier definition unless `override` (as lens design
+    programs search their catalogs in order)."""
     for g in glasses:
-        _REGISTRY[g.name] = (g.formula, tuple(float(c) for c in g.coef))
+        if override or g.name not in _REGISTRY:
+            _REGISTRY[g.name] = (g.formula, tuple(float(c) for c in g.coef))
+
+
+def user_catalogs():
+    """Extra AGF catalogs: the files in ~/.novaoptics/catalogs and in the directories /
+    files listed in NOVAOPTICS_CATALOGS (os.pathsep-separated)."""
+    import os
+
+    paths = []
+    for entry in [str(USER_CATALOGS)] + os.environ.get("NOVAOPTICS_CATALOGS", "").split(
+            os.pathsep):
+        if not entry:
+            continue
+        q = Path(entry).expanduser()
+        if q.is_dir():
+            paths += sorted(list(q.glob("*.agf")) + list(q.glob("*.AGF")))
+        elif q.is_file():
+            paths.append(q)
+    return paths
 
 
 def resolve_name(name):
@@ -50,10 +76,12 @@ def resolve_name(name):
     raise KeyError(f"unknown material {name!r}: load the catalog that defines it")
 
 
-def register_agf(path):
+def register_agf(path, override=False):
     from ..catalog import read_agf
 
-    register(read_agf(path))
+    register(read_agf(path), override)
+    if str(path) not in CATALOGS:
+        CATALOGS.append(str(path))
 
 
 def known(name) -> bool:
@@ -68,17 +96,22 @@ def _ensure(name):
     if name in AIR or name == "model" or name in _REGISTRY:
         return
     with _LOAD_LOCK:  # threads may trace systems concurrently
-        if DEFAULT_AGF.exists() and not getattr(_ensure, "loaded", False):
-            register_agf(DEFAULT_AGF)
+        if not getattr(_ensure, "loaded", False):
+            if DEFAULT_AGF.exists():
+                register_agf(DEFAULT_AGF)
+            for path in user_catalogs():  # after the default: it keeps its names
+                register_agf(path)
             _ensure.loaded = True  # only once every glass is registered
 
 
 def disp(name):
-    """Dispersion data of a catalog glass as a parameter array: [formula, c0 .. c5]."""
+    """Dispersion data of a catalog glass as a parameter array: [formula, c0 .. c9]."""
     import numpy as np
 
     formula, c = _REGISTRY[resolve_name(name)]
-    return np.array([float(formula), *(list(c[:6]) + [0.0] * (6 - len(c[:6])))])
+    if formula not in FORMULAS:
+        raise NotImplementedError(f"AGF dispersion formula {formula} ({name}) is not supported")
+    return np.array([float(formula), *(list(c[:N_COEF]) + [0.0] * (N_COEF - len(c[:N_COEF])))])
 
 
 def kind(name):
@@ -88,16 +121,53 @@ def kind(name):
     return "model" if name == "model" else "catalog"
 
 
+N_COEF = 10  # AGF CD record: up to 10 coefficients
+FORMULAS = {1: "Schott", 2: "Sellmeier 1", 3: "Herzberger", 5: "Conrady", 6: "Sellmeier 3",
+            7: "Handbook of Optics 1", 8: "Handbook of Optics 2", 9: "Sellmeier 4",
+            10: "Extended", 11: "Sellmeier 5", 12: "Extended 2"}
+
+
+def _formulas(c, wl, f=None):
+    """Index of every supported AGF formula (n, not n^2), for coefficients c and
+    wavelength wl [um].  Denominators of formulas not in use are kept finite (f given:
+    only formula f's denominators are real), so a branch-free selection has finite
+    values and gradients."""
+    L2 = wl * wl
+
+    def den(a, k):
+        return (L2 - a) if f is None else jnp.where(f == k, L2 - a, 1.0)
+
+    def sell(pairs, k):
+        return 1.0 + sum(c[2 * j] * L2 / den(c[2 * j + 1], k) for j in range(pairs))
+
+    li2 = 1.0 / L2
+    n2 = {
+        1: c[0] + c[1] * L2 + c[2] * li2 + c[3] * li2**2 + c[4] * li2**3 + c[5] * li2**4,
+        2: sell(3, 2),
+        6: sell(4, 6),
+        11: sell(5, 11),
+        7: c[0] + c[1] / den(c[2], 7) - c[3] * L2,
+        8: c[0] + c[1] * L2 / den(c[2], 8) - c[3] * L2,
+        9: c[0] + c[1] * L2 / den(c[2], 9) + c[3] * L2 / den(c[4], 9),
+        10: c[0] + c[1] * L2 + c[2] * li2 + c[3] * li2**2 + c[4] * li2**3 + c[5] * li2**4
+        + c[6] * li2**5 + c[7] * li2**6,
+        12: c[0] + c[1] * L2 + c[2] * li2 + c[3] * li2**2 + c[4] * li2**3 + c[5] * li2**4
+        + c[6] * L2**2 + c[7] * L2**3,
+    }
+    n = {k: jnp.sqrt(jnp.maximum(v, 1e-12)) for k, v in n2.items()}
+    Lh = 1.0 / den(0.028, 3)  # Herzberger
+    n[3] = c[0] + c[1] * Lh + c[2] * Lh**2 + c[3] * L2 + c[4] * L2**2 + c[5] * L2**3
+    n[5] = c[0] + c[1] / wl + c[2] / wl**3.5  # Conrady
+    return n
+
+
 def _index_from_data(d, wl_um):
-    """AGF formula 1 (Schott) or 2 (Sellmeier 1) from data, selected without branching
-    (so that every catalog glass shares one compiled program)."""
-    L2 = jnp.asarray(wl_um, float) ** 2
-    f, c = d[0], d[1:7]
-    sell = f > 1.5
-    den = lambda a: jnp.where(sell, L2 - a, 1.0)  # keep the unused branch finite
-    n2_sell = 1.0 + c[0] * L2 / den(c[1]) + c[2] * L2 / den(c[3]) + c[4] * L2 / den(c[5])
-    n2_schott = c[0] + c[1] * L2 + c[2] / L2 + c[3] / L2**2 + c[4] / L2**3 + c[5] / L2**4
-    return jnp.sqrt(jnp.where(sell, n2_sell, n2_schott))
+    """Index from dispersion data [formula, c0 .. c9], selected without branching (so
+    that every catalog glass shares one compiled program)."""
+    wl = jnp.asarray(wl_um, float)
+    f, c = d[0], d[1:1 + N_COEF]
+    n = _formulas(c, wl, f)
+    return jnp.select([f == k for k in n], list(n.values()), jnp.nan)
 
 
 def index(name: str, wl_um, sp=None):
@@ -116,11 +186,7 @@ def index(name: str, wl_um, sp=None):
             raise KeyError(f"surface with catalog glass {name!r} has no 'disp' data")
         return _index_from_data(sp["disp"], wl_um)
     formula, c = _REGISTRY[resolve_name(name)]
-    L2 = jnp.asarray(wl_um, float) ** 2
-    if formula == 2:  # Sellmeier 1
-        n2 = 1.0 + c[0] * L2 / (L2 - c[1]) + c[2] * L2 / (L2 - c[3]) + c[4] * L2 / (L2 - c[5])
-    elif formula == 1:  # Schott
-        n2 = c[0] + c[1] * L2 + c[2] / L2 + c[3] / L2**2 + c[4] / L2**3 + c[5] / L2**4
-    else:
+    if formula not in FORMULAS:
         raise NotImplementedError(f"AGF dispersion formula {formula} ({name})")
-    return jnp.sqrt(n2)
+    c = list(c) + [0.0] * (N_COEF - len(c))
+    return _formulas(c, jnp.asarray(wl_um, float))[formula]

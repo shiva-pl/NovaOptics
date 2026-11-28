@@ -112,7 +112,9 @@ class System:
         return len(self.surfaces)
 
 
-KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2")
+# sd: a fixed semi-diameter [mm] (0: automatic, from the rays), used by edge-thickness and
+# diameter operands
+KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd")
 
 
 def surface_params(s: Surface, **values):
@@ -120,7 +122,7 @@ def surface_params(s: Surface, **values):
     p = {k: 0.0 for k in KEYS}
     p.update(nd=1.5168, vd=64.17)
     p["coef"] = np.zeros(s.n_terms)
-    p["disp"] = np.zeros(7)
+    p["disp"] = np.zeros(11)
     if s.medium == "catalog":
         from .materials import disp
 

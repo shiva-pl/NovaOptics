@@ -237,8 +237,16 @@ The element plot compares the two current spherical designs.
 The designs use the **preferred SCHOTT catalog** (`schott2025.AGF`: 130 preferred
 glasses, 114 after removing optically identical transmission grades and AR
 waveguide wafers; obsolete/inquiry glasses are not used).
-`novaoptics/catalog.py` reads Zemax AGF files: Sellmeier and Schott formulas,
-status codes, validity ranges.
+`novaoptics/catalog.py` reads Zemax AGF files (UTF-16 or plain text): status codes,
+validity ranges and the dispersion formulas Schott, Sellmeier 1–5, Herzberger, Conrady,
+Handbook of Optics 1/2 and Extended 1–3 (AGF formulas 1–3, 5–12). The engine evaluates
+them from data (formula number + 10 coefficients per surface), so changing a glass does
+not recompile anything.
+
+**More catalogs.** AGF files in `~/.novaoptics/catalogs` (or the directories in
+`NOVAOPTICS_CATALOGS`) load after the SCHOTT catalog, in file-name order; *File → Load
+glass catalogs* adds them in the GUI and can copy them there. A name already defined
+keeps its first definition, as with Zemax's catalog order.
 
 **PCA glass space.** Each glass is its index curve on a wavelength grid over the
 design band, x = μ + B·a. Three coordinates (index level, dispersion, partial
@@ -558,7 +566,8 @@ function*):
 * **operand rows**, typed as in Zemax's merit function editor (type, configuration,
   Int1, Int2, Data1–6, target, weight). Operand types are Python functions in a separate
   file (`examples/zemax_operands.py` defines EFFL, AXCL, CENX/CENY, MAXX, MINN, DIFF,
-  CTGT as templates):
+  the mechanical boundaries CTGT, MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT, the ray
+  operand RAIN and a ZPLM macro as templates):
 
   ```python
   from novaoptics.engine.operands import operand
@@ -572,7 +581,21 @@ function*):
   length, paraxial focus and the values of earlier rows. Operands written with array
   operations are evaluated for all their rows at once (vmap); others row by row. Rows
   without a definition stay in the table (shown in red) and do not count. OPDX is
-  built in, one ray bundle per configuration and wavelength;
+  built in, one ray bundle per configuration and wavelength.
+
+  Boundary operands (MNCG, MXCA, …) return their target while satisfied and the
+  violating value otherwise, as Zemax does. Thicknesses over a surface range, clear
+  semi-diameters (a fixed DIAM, else from marginal rays) and edge thicknesses are
+  available from the context. **Macros** (ZPLM, Int1 = macro number) are plain Python
+  functions, registered with `@macro(n)`; they can read any earlier row:
+
+  ```python
+  from novaoptics.engine.operands import macro
+
+  @macro(7)
+  def centroid_wander_pv(ctx, op):  # PV over the wavelength scan of the centroid rows
+      ...
+  ```
 * the built-in thickness / air-space / glass-map constraints and the design's
   focal-length targets, each switchable.
 
@@ -584,17 +607,23 @@ wavelengths each configuration evaluates follow its OPDX rows, so the analyses o
 spectrum-from-defocus lens look at each wavelength in its own image plane.
 
 Checked against a 4-configuration SWIR spectrum-from-defocus lens (22 surfaces, ZnSe and
-SCHOTT glasses, 2065 operands including 2016 OPDX), using the values Zemax stored in
-the .mf file:
+SCHOTT glasses, 2065 operands including 2016 OPDX, a ZPLM macro), with the designer's
+infrared catalog loaded, using the values Zemax stored in the .mf file and no
+refocusing:
 
-* image centroids (CENY) within about 1 µm; MAXX / MINN / DIFF follow;
-* EFFL 27.105 vs 27.098 mm; AXCL 1.159 vs 1.147 mm;
-* OPDX: with only the configuration spacings refocused, RMS 0.0175 / 0.0118 / 0.0141 /
-  0.0135 vs Zemax's 0.0181 / 0.0132 / 0.0155 / 0.0144 waves. The remaining difference
-  is the ZnSe dispersion: the literature formula used here (Connolly et al. 1979) is
-  not Zemax's catalog data, and the front-lens spacing moves about 0.2 mm to
-  compensate. With the AGF catalog that defines ZnSe, the values should agree without
-  refocusing.
+* EFFL 27.09748 mm (exact); RAIN 0.99888 (exact); MNCG, MXCG, MNCA, MNEG, MNEA, CTGT,
+  DMLT as Zemax to its printed digits;
+* image centroids (CENY) within 0.25 µm; AXCL 1.1485 vs 1.1474 mm;
+* the ZPLM centroid-wander macro 0.00370 vs 0.00363 mm;
+* OPDX RMS per configuration 0.01782 / 0.01305 / 0.01494 / 0.01399 vs Zemax's
+  0.01807 / 0.01325 / 0.01553 / 0.01437 waves (largest single-ray difference 0.01
+  waves), probably from pupil sampling / ray aiming conventions;
+* total merit 0.00433 vs 0.00449.
+
+With the literature ZnSe (Connolly et al. 1979) instead of the catalog's, OPDX was off
+by 5–10% and the front spacing had to move 0.2 mm: for such lenses, load the catalog.
+Evaluating the whole merit function takes about 5 minutes, almost all of it compiling;
+this is the next thing to speed up.
 
 ## Performance
 
@@ -747,8 +776,9 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
 
 * **Model scope.** Rotationally symmetric systems, object at infinity, spherical
   surfaces with optional even aspheres on rear surfaces. There is no vignetting,
-  ghost or tolerance analysis yet. Glasses come from one AGF catalog (SCHOTT,
-  preferred only); refractiveindex.info data is not wired in yet.
+  ghost or tolerance analysis yet. Glasses come from AGF catalogs (SCHOTT preferred
+  by default, more on request); refractiveindex.info data is not wired in yet. Ray-data
+  operands beyond centroids and RAIN (REAY, TRAY, …) are not defined yet.
 * **Pupil.** Chief-ray aiming is exact, but the pupil grid is a circle on the
   incoming beam, so pupil aberrations are not modelled.
 * **Phase-space ranking is blind to "sphere-friendliness".** The best aspheric

@@ -74,6 +74,7 @@ class _Surf:
     parm: dict = field(default_factory=dict)
     diam: float = None
     curv_solve: tuple = None  # (type, p1, p2, p3) of a curvature solve
+    diam_fixed: bool = False  # the semi-diameter is user-defined (not automatic)
     stop: bool = False
     comment: str = ""
 
@@ -138,6 +139,7 @@ def parse(text: str):
                 cur.parm[int(args[0])] = _f(args[1])
             elif key == "DIAM":
                 cur.diam = _f(args[0])
+                cur.diam_fixed = len(args) > 1 and int(float(args[1])) == 1
             elif key == "STOP":
                 cur.stop = True
             elif key == "COMM":
@@ -244,6 +246,8 @@ def from_text(text):
             else:
                 material = s.glass
         values = dict(common, c=c, k=s.conic)
+        if s.diam_fixed and s.diam:
+            values["sd"] = s.diam * scale
         kw = {}
         if material == "model":
             values.update(nd=s.nd or 1.5, vd=s.vd or 50.0)
@@ -269,10 +273,10 @@ def from_text(text):
         else:
             raise ZmxError(f"surface {s.index}: type {s.type} is not supported")
         if last:
-            b.image(**{k: v for k, v in values.items() if k in ("c", "k", "t", "label")})
+            b.image(**{k: v for k, v in values.items() if k in ("c", "k", "t", "label", "sd")})
         elif s.stop and interact == "refract" and material == "air" and c == 0.0 and \
                 s.type in ("STANDARD", "") and medium == "air":
-            b.stop(t=t, label=values["label"])
+            b.stop(t=t, label=values["label"], sd=values.get("sd", 0.0))
         else:
             b.add(interact=interact, material=material, stop=s.stop, **kw, **values)
         medium = material

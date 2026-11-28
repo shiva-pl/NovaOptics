@@ -228,7 +228,7 @@ def operand_values(params, problem, spec):
     # in order (they may use the values of earlier rows)
     groups = {}
     for r, op in enumerate(ops):
-        if op.name not in OPS.BUILTIN and op.name in OPS.REGISTRY:
+        if op.name not in OPS.BUILTIN and OPS.row_defined(op):
             groups.setdefault((op.name, op.config), []).append(r)
     single = []
     for (name, c), rows in groups.items():
@@ -267,7 +267,7 @@ def operand_residuals(params, problem, spec):
         return jnp.zeros(0)
     v = operand_values(params, problem, spec)
     t = jnp.asarray([op.target for op in ops])
-    w = jnp.asarray([op.weight if OPS.defined(op.name) else 0.0 for op in ops])
+    w = jnp.asarray([op.weight if OPS.row_defined(op) else 0.0 for op in ops])
     r = jnp.sqrt(jnp.abs(w)) * (v - t)
     return jnp.where(w != 0, r, 0.0)
 
@@ -281,7 +281,7 @@ def merit_value(params, problem, spec):
     v = np.asarray(f(params), float)
     ops = problem.merit.operands
     t = np.array([op.target for op in ops])
-    w = np.array([op.weight if OPS.defined(op.name) else 0.0 for op in ops])
+    w = np.array([op.weight if OPS.row_defined(op) else 0.0 for op in ops])
     ok = (w != 0) & np.isfinite(v)
     sq = np.where(ok, w * (v - t) ** 2, 0.0)
     mf = float(np.sqrt(sq.sum() / max(w[ok].sum(), 1e-300))) if ok.any() else float("nan")

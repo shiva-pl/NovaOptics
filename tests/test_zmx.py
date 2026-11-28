@@ -87,6 +87,8 @@ def test_import_utf16_units_mirror_and_breaks(tmp_path):
     assert float(params[1]["a2"]) == pytest.approx(0.001 / 25.4)  # r^2: 1/length
     assert float(params[1]["coef"][0]) == pytest.approx(0.002 / 25.4**3)
     assert float(params[1]["t"]) == pytest.approx(0.25 * 25.4)
+    assert float(params[1]["sd"]) == pytest.approx(0.4 * 25.4)  # DIAM ... 1: fixed
+    assert float(params[0]["sd"]) == 0.0  # automatic
     assert S[3].shape == "cb" and float(params[3]["tx"]) == 45.0
     assert S[4].interact == "reflect" and S[4].material == "air"
     assert float(params[5]["t"]) == pytest.approx(-1.5 * 25.4)

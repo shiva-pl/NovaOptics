@@ -465,7 +465,7 @@ def engine_from_json(row: dict) -> EngineDesign:
     for s_, p_ in zip(S, row["params"]["s"]):  # files from before glasses were data
         if s_.medium == "catalog" and "disp" not in p_:
             p_["disp"] = disp(s_.material).tolist()
-        p_.setdefault("disp", [0.0] * 7)
+        p_.setdefault("disp", [0.0] * 11)
         p_.setdefault("a2", 0.0)
     params = {"s": [{k: jnp.asarray(v, float) for k, v in p.items()} for p in row["params"]["s"]],
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}

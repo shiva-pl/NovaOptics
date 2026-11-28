@@ -237,6 +237,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction("&Export current figure…", self.export_figure)
         m.addSeparator()
         m.addAction("&Import .zmx…", self.import_zmx)
+        m.addAction("Load &glass catalogs (.agf)…", self.load_catalogs)
         m.addAction("E&xport .zmx…", self.export_zmx)
         m.addSeparator()
         a = m.addAction("&Quit", self.close)
@@ -1083,6 +1084,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._analysis_shown = None
         self._selection_changed()
         self.status.setText(f"{d.name}: mean RMS WFE {q['mean_wfe']:.3f} waves")
+
+    def load_catalogs(self):
+        from ..engine import materials as M
+
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Glass catalogs", "",
+                                                          "Zemax glass catalogs (*.agf *.AGF)")
+        if not paths:
+            return
+        keep = QtWidgets.QMessageBox.question(
+            self, "Glass catalogs", f"Also copy them to {M.USER_CATALOGS}, so they load "
+            "every time?") == QtWidgets.QMessageBox.Yes
+        import shutil
+
+        for p in paths:
+            M._ensure("")  # the default catalog first: it keeps its glass names
+            M.register_agf(p)
+            if keep:
+                M.USER_CATALOGS.mkdir(parents=True, exist_ok=True)
+                shutil.copy(p, M.USER_CATALOGS / os.path.basename(p))
+        self.status.setText(f"glass catalogs: {', '.join(os.path.basename(c) for c in M.CATALOGS)}")
 
     def evaluate_merit(self, d):
         from ..engine import meritfn as MF

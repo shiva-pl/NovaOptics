@@ -29,6 +29,7 @@ import numpy as np
 
 REGISTRY: dict = {}
 DOCS: dict = {}
+MACROS: dict = {}  # macro number -> fn(ctx, op), for ZPLM rows
 BUILTIN = ("OPDX", "BLNK", "CONF", "DMFS")
 
 
@@ -40,6 +41,29 @@ def operand(name, doc=""):
         return fn
 
     return wrap
+
+
+def macro(number, doc=""):
+    """Decorator registering `fn(ctx, op) -> value` as macro `number`: a ZPLM row with
+    Int1 = number evaluates it (as Zemax ZPL macro operands do)."""
+    def wrap(fn):
+        MACROS[int(number)] = fn
+        DOCS[f"ZPLM {int(number)}"] = doc or (fn.__doc__ or "").strip().split("\n")[0]
+        return fn
+
+    return wrap
+
+
+@operand("ZPLM", "macro operand: evaluates macro Int1 (see `macro`)")
+def _zplm(ctx, op):
+    return MACROS[int(op.i1)](ctx, op)
+
+
+def row_defined(op):
+    """Whether a merit-function row has a definition (ZPLM: its macro)."""
+    if op.name == "ZPLM":
+        return int(op.i1) in MACROS
+    return defined(op.name)
 
 
 def load_file(path):
@@ -116,8 +140,44 @@ class Context:
         return jnp.sum(pts * wt[:, None], 0) / jnp.sum(wt)
 
     def surface(self, k):
-        """Zemax surface number k -> engine surface index (no object surface)."""
+        """Zemax surface number k -> engine surface index (no object surface); a Python
+        number stays a Python int (needed where the surface's shape matters)."""
+        if isinstance(k, (int, float, np.integer, np.floating)):
+            return int(k) - 1
         return jnp.asarray(k).astype(int) - 1
+
+    def n_configs(self):
+        return len(self.problem.configs)
+
+    def n_fields(self):
+        return len(self.spec.fields)
+
+    def clear_semi_diameter(self, i, wl=None):
+        """Semi-diameter of engine surface i: the fixed one if set, else the largest
+        height of the marginal rays (pupil edge, four azimuths) of every field."""
+        fixed = self.surfs[i]["sd"]
+        wl = self.spec.ref_wavelength if wl is None else wl
+        pupil = jnp.array([[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]])
+
+        def per_field(f):
+            return jax.vmap(lambda pp: jnp.linalg.norm(
+                self.ray(f, wl, pp[0], pp[1])["local"][i, :2]))(pupil)
+
+        h = jnp.max(jax.vmap(per_field)(jnp.asarray(self.spec.fields, float)))
+        return jnp.where(fixed > 0, fixed, h)
+
+    def cos_incidence(self, field_deg, wl, px, py, i):
+        """Cosine of the real ray's angle of incidence on engine surface i."""
+        from .system import frames
+        from .trace import _normal
+
+        r = self.ray(field_deg, wl, px, py)
+        d = r["pts"][i] - r["pts"][i - 1]
+        d = d / jnp.linalg.norm(d)
+        O, R = frames(self.surfs, self.system)[i]
+        q = r["local"][i]
+        N = R @ _normal(self.system.surfaces[i], self.surfs[i], q[0], q[1])
+        return jnp.abs(jnp.dot(d, N))
 
     def focal_length(self, wl=None):
         from .trace import focal_length

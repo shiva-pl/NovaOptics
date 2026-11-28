@@ -124,3 +124,44 @@ def test_own_wavelength_per_configuration():
     rms = EM.rms_wfe(P, dataclasses.replace(prob, configs=own), spec)
     expect = sum(np.mean(r**2) for r in rms)  # field weights 1/2 each, per configuration
     assert np.sum(res**2) == pytest.approx(expect, rel=1e-9)
+
+
+def test_agf_formulas_data_path_and_catalog_priority(tmp_path):
+    from novaoptics.engine import materials as M
+
+    rng = np.random.default_rng(0)
+    for f in M.FORMULAS:
+        c = list(rng.uniform(0.01, 0.5, 10))
+        c[0] += 1.2  # keep n^2 > 0
+        direct = float(M._formulas(c, 1.3)[f])
+        data = float(M._index_from_data(np.r_[f, c], 1.3))
+        assert data == pytest.approx(direct, rel=1e-13), M.FORMULAS[f]
+    # a later catalog does not override a name the default catalog defines
+    agf = tmp_path / "x.agf"
+    agf.write_text("NM N-BK7 2 0 1.9 20 0 0 0\nCD 1 0.01 0 0 0 0 0 0 0 0\n"
+                   "NM MYGLASS 2 0 1.5 60 0 0 0\nCD 1.2 0.01 0 0 0 0 0 0 0 0\n")
+    bk7 = float(M.index("N-BK7", 0.5875618))
+    M.register_agf(agf)
+    assert float(M.index("N-BK7", 0.5875618)) == bk7
+    assert float(M.index("myglass", 1.0)) == pytest.approx(np.sqrt(1 + 1.2 / (1 - 0.01)))
+
+
+def test_boundary_operands_and_macros():
+    OPS.load_file(Path(__file__).parents[1] / "examples" / "zemax_operands.py")
+    prob, P, spec = _singlet()  # the singlet: surface 1 is N-BK7, 4 mm thick (Zemax 2)
+    ops = (MF.Operand("MNCG", 0, 1, 3, target=3.0), MF.Operand("MNCG", 0, 1, 3, target=5.0),
+           MF.Operand("MXCG", 0, 1, 3, target=3.0), MF.Operand("ZPLM", 0, 99, 0))
+    q = dataclasses.replace(prob, merit=MF.MeritFunction(operands=ops))
+    v = np.asarray(MF.operand_values(P, q, spec))
+    assert v[0] == pytest.approx(3.0)  # satisfied: the target
+    assert v[1] == pytest.approx(4.0)  # violated: the actual thickness
+    assert v[2] == pytest.approx(4.0)
+    assert np.isnan(v[3]) and not OPS.row_defined(ops[3])  # no macro 99: inactive
+
+    @OPS.macro(99)
+    def _m(ctx, op):
+        return 2.0 * ctx.row(2)
+
+    assert OPS.row_defined(ops[3])
+    v = np.asarray(MF.operand_values(P, q, spec))
+    assert v[3] == pytest.approx(8.0)

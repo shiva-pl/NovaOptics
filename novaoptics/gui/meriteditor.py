@@ -165,11 +165,12 @@ class MeritEditor(QtWidgets.QWidget):
                 it = QtWidgets.QTableWidgetItem(val)
                 if c >= 12:
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                if c == 0 and not OPS.defined(op.name):
+                if c == 0 and not OPS.row_defined(op):
                     it.setForeground(red)
                     it.setToolTip("no definition loaded: this row does not count")
                 self.table.setItem(t, c, it)
-        undefined = sorted({op.name for op in self.ops if not OPS.defined(op.name)})
+        undefined = sorted({op.name + (f' {op.i1}' if op.name == 'ZPLM' else '') for op in self.ops
+                            if not OPS.row_defined(op)})
         self.status.setText(("undefined operands: " + ", ".join(undefined)) if undefined else "")
 
     # ------------------------------------------------------------------ edits
