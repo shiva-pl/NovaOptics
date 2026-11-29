@@ -556,55 +556,78 @@ right-handed convention; check fold mirrors of imported files.
 ## Merit functions and Zemax merit files
 
 A design's merit can be a **merit function** (`engine/meritfn.py`, GUI tab *Merit
-function*):
+function*). It does not copy the layout of Zemax's spreadsheet: all configurations are
+held at once, so the configuration is a field of each row (no CONF rows), operands that
+compare configurations are ordinary operands, and the image-quality part is a block of
+settings instead of thousands of rows.
 
-* a **default block**, generated from a few settings instead of thousands of rows: RMS
-  wavefront error over a Gaussian pupil quadrature for every configuration and field,
-  referenced to the centroid (piston and tilt removed, as Zemax OPDX) or to the chief
-  ray, with optional ray errors. Each configuration evaluates *all* wavelengths, or
-  only *its own* (configuration k: wavelength k, in its own image plane), or a list;
-* **operand rows**, typed as in Zemax's merit function editor (type, configuration,
-  Int1, Int2, Data1–6, target, weight). Operand types are Python functions in a separate
-  file (`examples/zemax_operands.py` defines EFFL, AXCL, CENX/CENY, MAXX, MINN, DIFF,
-  the mechanical boundaries CTGT, MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT, the ray
-  operand RAIN and a ZPLM macro as templates):
-
-  ```python
-  from novaoptics.engine.operands import operand
-
-  @operand("AXCL", "paraxial focus at wavelength i2 minus at wavelength i1")
-  def axcl(ctx, op):
-      return ctx.paraxial_focus(ctx.wavelength(op.i2)) - ctx.paraxial_focus(ctx.wavelength(op.i1))
-  ```
-
-  The context gives the operand its configuration's surfaces, rays, centroids, focal
-  length, paraxial focus and the values of earlier rows. Operands written with array
-  operations are evaluated for all their rows at once (vmap); others row by row. Rows
-  without a definition stay in the table (shown in red) and do not count. OPDX is
-  built in, one ray bundle per configuration and wavelength.
-
-  Boundary operands (MNCG, MXCA, …) return their target while satisfied and the
-  violating value otherwise, as Zemax does. Thicknesses over a surface range, clear
-  semi-diameters (a fixed DIAM, else from marginal rays) and edge thicknesses are
-  available from the context. **Macros** (ZPLM, Int1 = macro number) are plain Python
-  functions, registered with `@macro(n)`; they can read any earlier row:
-
-  ```python
-  from novaoptics.engine.operands import macro
-
-  @macro(7)
-  def centroid_wander_pv(ctx, op):  # PV over the wavelength scan of the centroid rows
-      ...
-  ```
-* the built-in thickness / air-space / glass-map constraints and the design's
+* The **performance block**: RMS wavefront error over a Gaussian pupil quadrature for
+  every configuration and field, referenced to the centroid (piston and tilt removed, as
+  Zemax OPDX) or to the chief ray, with optional ray errors. Each configuration
+  evaluates *all* wavelengths, or only *its own* (configuration k: wavelength k in its
+  own image plane, weighted by that wavelength's weight, so a spectral quadrature
+  integrates over the band), or a list. Its fields and weights can also be explicit:
+  an imported block of OPDX rows becomes this block, with the same sampling (rings,
+  arms and their phase are recognized) and weights, so the sum of squares is the
+  rows'. It is shown as settings, not rows.
+* **Operand rows**: reference number, type, configuration (a number or *all*: the row
+  is evaluated in every configuration and counts in each), parameters, target, weight.
+  The parameter columns are named after the selected row's operand. Rows refer to
+  other rows by reference number; an imported row keeps its Zemax row number, so MAXX /
+  DIFF rows and macros still find their rows after the CONF and BLNK rows are gone.
+* The built-in thickness / air-space / glass-map constraints and the design's
   focal-length targets, each switchable.
+
+The merit value is sqrt(Σ w (v − t)² / Σ w) over the block's samples and the rows, as
+Zemax reports it. The merit function is saved with the design and can be saved and
+opened on its own (`.merit.json`).
+
+**Operands** are Python functions. The standard ones are built in (`engine/oplib.py`):
+EFFL, AXCL, CENX/CENY, RAIN, MAXX/MINN/DIFF, the mechanical bounds CTGT/CTLT,
+MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT/DMGT, and **CWPV**, the centroid wander across
+the configurations: for every field, the image centroid in each configuration (at its
+own wavelengths) minus its mean over the configurations, and the peak-to-valley of these
+deviations over all fields. CWPV needs no rows to work on. Your own operands go in a
+file loaded in the editor (`examples/zemax_operands.py` is a template):
+
+```python
+from novaoptics.engine.operands import operand
+
+@operand("AXCL", "axial color", params=("wave 1", "wave 2"))
+def axcl(ctx, op):
+    return ctx.paraxial_focus(ctx.wavelength(op.i2)) - ctx.paraxial_focus(ctx.wavelength(op.i1))
+
+@operand("CWPV", "centroid wander, PV", params=("surface", "x (1) / y (0)"), scope="system")
+def cwpv(ctx, op):  # scope="system": evaluated once, reaches every configuration
+    for k in range(ctx.n_configs()):
+        c = ctx.in_config(k)  # surfaces, rays, centroids, wavelengths of configuration k
+        ...
+```
+
+The context gives an operand its configuration's surfaces, rays, centroids, focal
+length, paraxial focus, clear semi-diameters (a fixed DIAM, else from marginal rays),
+the other configurations and the values of earlier rows. Boundary operands return
+their target while satisfied and the violating value otherwise, as Zemax does. Rows of
+one operand are evaluated together (vmap over the rows and over configurations of the
+same structure) when the function is written with array operations, else one by one.
+Rows without a definition are shown in red and do not count. ZPL macro operands (ZPLM,
+Int1 = macro number) can be ported as functions registered with `@macro(n)`.
+
+**Quadratures** (`engine/quadrature.py`): the pupil (Gauss–Legendre in r² times
+equally spaced arms, as Zemax's default merit function), equal-area field heights, and
+wavelengths over a band (*Spectral quadrature…* in the lens data editor): the
+prolate-spheroidal (band-limited) Gaussian quadrature used for wavelength sampling,
+computed for any number of wavelengths. The published tables (2–12 wavelengths) are the
+generalized Gaussian quadratures of the prolate spheroidal functions of bandwidth c =
+2.3, 4.22, 7, 8, 14, 18; they are reproduced to their 6 digits, and other counts use
+c = 1.5 n. Nodes are uniform in arcsin(0.1 µm / λ) (nearly wavenumber) or in λ.
 
 **Zemax files.** A .zmx file's configurations (THIC, CRVT, CONN with their variable
 flags), its curvature pickup solves, its FNUM aperture and its merit operands are
-imported, as are separate .mf files. CONF rows set the configuration, and CONF / BLNK
-rows are kept so that row references (MAXX, DIFF) match Zemax's numbering. The
-wavelengths each configuration evaluates follow its OPDX rows, so the analyses of a
-spectrum-from-defocus lens look at each wavelength in its own image plane.
+imported, as are separate .mf files. CONF rows become the rows' configuration field;
+the OPDX rows become the performance block, and the wavelengths each configuration
+evaluates follow them, so the analyses of a spectrum-from-defocus lens look at each
+wavelength in its own image plane.
 
 Checked against a 4-configuration SWIR spectrum-from-defocus lens (22 surfaces, ZnSe and
 SCHOTT glasses, 2065 operands including 2016 OPDX, a ZPLM macro), with the designer's
@@ -614,16 +637,19 @@ refocusing:
 * EFFL 27.09748 mm (exact); RAIN 0.99888 (exact); MNCG, MXCG, MNCA, MNEG, MNEA, CTGT,
   DMLT as Zemax to its printed digits;
 * image centroids (CENY) within 0.25 µm; AXCL 1.1485 vs 1.1474 mm;
-* the ZPLM centroid-wander macro 0.00370 vs 0.00363 mm;
+* the ZPLM centroid-wander macro 0.00370 vs 0.00363 mm (CWPV gives the same 0.00370
+  without the CENY rows);
 * OPDX RMS per configuration 0.01782 / 0.01305 / 0.01494 / 0.01399 vs Zemax's
   0.01807 / 0.01325 / 0.01553 / 0.01437 waves (largest single-ray difference 0.01
   waves), probably from pupil sampling / ray aiming conventions;
+* the 2016 OPDX rows as the performance block: the same sum of squares to 1e-10;
 * total merit 0.00433 vs 0.00449.
 
 With the literature ZnSe (Connolly et al. 1979) instead of the catalog's, OPDX was off
 by 5–10% and the front spacing had to move 0.2 mm: for such lenses, load the catalog.
-Evaluating the whole merit function takes about 5 minutes, almost all of it compiling;
-this is the next thing to speed up.
+Evaluating the whole merit function takes about 70 s the first time (compiling; 2.3 GB)
+and milliseconds after that: the block and each operand are vectorized over their rows
+and the configurations (before: 6 minutes and 8 GB with the OPDX rows).
 
 ## Performance
 
@@ -748,7 +774,8 @@ novaoptics/
                    components.py (native components), merit.py (merit, multi-
                    configuration), design.py (add element, cement, materialize,
                    dematerialize, glass snap, per-wavelength focus), zmx.py,
-                   meritfn.py (merit functions, Zemax operands), operands.py (registry)
+                   meritfn.py (merit functions, Zemax operands), operands.py (registry),
+                   oplib.py (standard operands), quadrature.py (pupil, field, spectrum)
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures
 tests/                       physics and gradient checks

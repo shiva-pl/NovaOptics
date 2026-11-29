@@ -422,6 +422,8 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
 def engine_to_json(d: EngineDesign) -> dict:
     import dataclasses as dc
 
+    from ..engine import meritfn as MF
+
     prob = d.problem
     t = prob.targets
     return {
@@ -437,6 +439,8 @@ def engine_to_json(d: EngineDesign) -> dict:
         "params": {"s": [{k: np.asarray(v).tolist() for k, v in p.items()} for p in d.params["s"]],
                    "mc": [{k: float(v) for k, v in m.items()} for m in d.params["mc"]]},
         "prescription": d.prescription,
+        "merit": MF.to_dict(prob.merit),
+        "pickups": [list(p) for p in prob.pickups],
     }
 
 
@@ -459,7 +463,11 @@ def engine_from_json(row: dict) -> EngineDesign:
     spec = ESpec(**{k: _tuples(v) for k, v in row["spec"].items()})
     if region is not None:
         region = load_catalog(DEFAULT_AGF, spec)
-    prob = EM.Problem(system, configs, EM.Targets(region=region, **t))
+    from ..engine import meritfn as MF
+
+    prob = EM.Problem(system, configs, EM.Targets(region=region, **t),
+                      merit=MF.from_dict(row.get("merit")),
+                      pickups=tuple(tuple(p) for p in row.get("pickups", ())))
     from ..engine.materials import disp
 
     for s_, p_ in zip(S, row["params"]["s"]):  # files from before glasses were data
@@ -482,9 +490,14 @@ def engine_from_zmx(path, mf_path=None) -> EngineDesign:
 
     system, params, spec, info = zmx.load(path)
     ops = MF.load_mf(mf_path) if mf_path else (info["merit_operands"] or ())
+    # an OPDX block becomes the (hidden) performance block of the merit function
+    default, ops = MF.default_from_rows(ops, spec)
     # the wavelengths each configuration evaluates, as its OPDX rows say (e.g. one
     # wavelength per configuration, each in its own image plane)
     waves = {}
+    if default is not None:
+        for c in default.configs:
+            waves[c] = set(MF._config_wavelengths(default, spec, c))
     for op in ops:
         if op.name == "OPDX" and op.weight != 0:
             waves.setdefault(op.config, set()).add(op.i2 - 1 if op.i2 > 0 else spec.iref)
@@ -499,8 +512,8 @@ def engine_from_zmx(path, mf_path=None) -> EngineDesign:
     configs = tuple(EM.Config(name=c["name"], overrides=c["overrides"], fixed=c["fixed"],
                               **own(n)) for n, c in enumerate(info["configs"])) \
         or (EM.Config(**own(0)),)
-    merit = MF.MeritFunction(operands=tuple(ops), constraints=False, first_order=False) \
-        if ops else None
+    merit = MF.MeritFunction(default=default, operands=tuple(ops), constraints=False,
+                             first_order=False) if ops or default else None
     prob = EM.Problem(system, configs, EM.Targets(), merit=merit, pickups=info["pickups"])
     values = {(c, i, k): v for (c, i, k), v in info["config_values"].items()}
     params = EM.apply_pickups([dict(p) for p in params], prob.pickups)
@@ -508,8 +521,10 @@ def engine_from_zmx(path, mf_path=None) -> EngineDesign:
     note = f"imported from {Path(path).name}"
     if len(configs) > 1:
         note += f", {len(configs)} configurations"
-    if ops:
-        note += f", {sum(1 for o in ops if o.name not in ('CONF', 'BLNK'))} merit operands"
+    if merit is not None and merit.operands:
+        note += f", {len(merit.operands)} merit operands"
+    if default is not None:
+        note += ", OPDX rows as the performance block"
     return EngineDesign(name, prob, EM.make_params(params, prob, values), spec, note=note)
 
 

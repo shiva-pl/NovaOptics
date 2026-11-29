@@ -1,17 +1,18 @@
-"""Merit function editor: the default image-quality block, operand rows, operand
-definitions.
+"""Merit function editor: the performance block, operand rows, operand definitions.
 
-The default block is set by a few choices (reference, wavelengths per configuration,
-pupil sampling); operand rows are typed like Zemax's merit function editor (type,
-configuration, Int1, Int2, Data1..6, target, weight).  Operand types are defined by
-Python functions (engine/operands.py), loaded from a file; rows whose type has no
-definition are shown in red and do not count.  Thousands of imported OPDX rows can be
-collapsed into one summary line.
+The performance block (RMS wavefront per configuration and field) is set by a few
+choices (reference, wavelengths per configuration, pupil sampling) instead of rows; an
+imported block of Zemax OPDX rows becomes such a block with its sampling and weights.
+Operand rows have a reference number, a type, a configuration (a number or "all"),
+parameters, target and weight; the parameter columns are named after the selected row's
+operand type.  Operand types are Python functions (engine/oplib.py, or your own file);
+rows whose type has no definition are shown in red and do not count.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
@@ -19,8 +20,10 @@ from PySide6.QtCore import Qt, Signal
 from ..engine import meritfn as MF
 from ..engine import operands as OPS
 
-COLS = ["type", "config", "Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5",
-        "Data6", "target", "weight", "value", "Zemax value", "% contrib."]
+PARAM_COLS = ["Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5", "Data6"]
+COLS = ["#", "type", "config"] + PARAM_COLS + ["target", "weight", "value", "Zemax value",
+                                               "% contrib."]
+C_TYPE, C_CONF, C_PAR, C_TGT, C_WGT, C_VAL = 1, 2, 3, 11, 12, 13
 
 
 class MeritEditor(QtWidgets.QWidget):
@@ -39,16 +42,27 @@ class MeritEditor(QtWidgets.QWidget):
         self.info = QtWidgets.QLabel("Select a surface design (Design → Edit as surfaces).")
         v.addWidget(self.info)
 
-        g = QtWidgets.QGroupBox("Default merit: RMS wavefront error")
+        g = QtWidgets.QGroupBox("Performance: RMS wavefront error")
         g.setCheckable(True)
         g.setChecked(True)
         self.default_box = g
-        f = QtWidgets.QHBoxLayout(g)
+        gv = QtWidgets.QVBoxLayout(g)
+        f = QtWidgets.QHBoxLayout()
+        gv.addLayout(f)
+        r2 = QtWidgets.QHBoxLayout()
+        self.dm_info = QtWidgets.QLabel("")
+        self.dm_reset = QtWidgets.QPushButton("Use the design's fields and weights")
+        self.dm_reset.clicked.connect(self._reset_sampling)
+        r2.addWidget(self.dm_info, 1)
+        r2.addWidget(self.dm_reset)
+        gv.addLayout(r2)
+        self._dm = MF.DefaultMerit()
         self.reference = QtWidgets.QComboBox()
         self.reference.addItems(["centroid (piston and tilt removed)", "chief ray (piston removed)"])
         self.waves = QtWidgets.QComboBox()
         self.waves.addItems(["all wavelengths in every configuration",
-                             "configuration k: wavelength k only (own image plane)"])
+                             "configuration k: wavelength k only (own image plane)",
+                             "as listed per configuration"])
         self.rings = QtWidgets.QSpinBox()
         self.rings.setRange(1, 20)
         self.rings.setValue(6)
@@ -70,7 +84,7 @@ class MeritEditor(QtWidgets.QWidget):
         self.constraints = QtWidgets.QCheckBox("built-in thickness / air-space / glass-map "
                                                "constraints")
         self.first = QtWidgets.QCheckBox("focal-length / distortion targets of the design")
-        self.collapse = QtWidgets.QCheckBox("collapse OPDX rows")
+        self.collapse = QtWidgets.QCheckBox("collapse OPDX rows (not converted)")
         self.collapse.setChecked(True)
         self.collapse.toggled.connect(self._fill)
         row.addWidget(self.constraints)
@@ -83,12 +97,18 @@ class MeritEditor(QtWidgets.QWidget):
         self.table.setHorizontalHeaderLabels(COLS)
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
         self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.verticalHeader().setVisible(False)
+        self.table.currentCellChanged.connect(self._on_cell)
         v.addWidget(self.table, 1)
+        self.doc = QtWidgets.QLabel("")
+        self.doc.setWordWrap(True)
+        v.addWidget(self.doc)
 
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("Add operand", self.add_row), ("Delete", self.delete_rows),
                          ("Import Zemax .mf…", self.import_mf),
-                         ("Load operand definitions…", self.load_defs)):
+                         ("Load operand definitions…", self.load_defs),
+                         ("Save…", self.save), ("Open…", self.open)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -120,23 +140,55 @@ class MeritEditor(QtWidgets.QWidget):
                           ("" if mf else " — no merit function yet: the built-in default "
                            "(RMS wavefront + constraints + targets) is used"))
         dm = mf.default if mf is not None and mf.default is not None else MF.DefaultMerit()
-        self.default_box.setChecked(mf is None or mf.default is not None)
-        self.reference.setCurrentIndex(0 if dm.reference == "centroid" else 1)
-        self.waves.setCurrentIndex(1 if dm.wavelengths == "own" else 0)
-        self.rings.setValue(dm.rings)
-        self.arms.setValue(dm.arms)
-        self.spot.setChecked(dm.spot)
-        self.dweight.setText(f"{dm.weight:g}")
+        self._show_default(dm, mf is None or mf.default is not None)
         self.constraints.setChecked(True if mf is None else mf.constraints)
         self.first.setChecked(True if mf is None else mf.first_order)
         self.ops = list(mf.operands) if mf else []
         self.values = self.contrib = None
         self._fill()
 
+    def _show_default(self, dm, on=True):
+        self._dm = dm
+        self.default_box.setChecked(on)
+        self.reference.setCurrentIndex(0 if dm.reference == "centroid" else 1)
+        listed = not isinstance(dm.wavelengths, str)
+        self.waves.model().item(2).setEnabled(listed)
+        self.waves.setCurrentIndex(2 if listed else 1 if dm.wavelengths == "own" else 0)
+        self.rings.setValue(dm.rings)
+        self.arms.setValue(dm.arms)
+        self.spot.setChecked(dm.spot)
+        self.dweight.setText(f"{dm.weight:g}")
+        n = len(self.design.problem.configs) if self.design is not None else None
+        self.dm_info.setText(dm.describe(n))
+        self.dm_reset.setVisible(dm.fields is not None or dm.weights is not None)
+
+    def _reset_sampling(self):
+        self._show_default(dataclasses.replace(self._default(), fields=None, weights=None,
+                                               configs=None))
+
+    def _on_cell(self, row, *_):
+        self._headers(row)
+
+    def _headers(self, t):
+        r = self.shown[t] if 0 <= t < len(self.shown) else None
+        if r is None:
+            self.table.setHorizontalHeaderLabels(COLS)
+            self.doc.setText("")
+            return
+        name = self.ops[r].name
+        lab = OPS.labels(name)
+        self.table.setHorizontalHeaderLabels(
+            COLS[:C_PAR] + [x or "–" for x in lab] + COLS[C_PAR + 8:])
+        doc = OPS.DOCS.get(name if name != "ZPLM" else f"ZPLM {self.ops[r].i1}", "")
+        scope = " Works across all configurations." if OPS.scope(name) == "system" else ""
+        self.doc.setText(f"<b>{name}</b>: {doc}.{scope}" if doc else
+                         f"<b>{name}</b>: no definition loaded")
+
     def _fill(self):
         self.table.setRowCount(0)
         self.shown = []
         n_opdx = sum(1 for op in self.ops if op.name == "OPDX")
+        self.collapse.setVisible(n_opdx > 0)
         collapsed = self.collapse.isChecked() and n_opdx > 0
         rows = []
         for r, op in enumerate(self.ops):
@@ -151,21 +203,22 @@ class MeritEditor(QtWidgets.QWidget):
             if r == "OPDX":
                 it = QtWidgets.QTableWidgetItem(f"OPDX × {n_opdx} (collapsed)")
                 it.setFlags(Qt.ItemIsEnabled)
-                self.table.setItem(t, 0, it)
+                self.table.setItem(t, C_TYPE, it)
                 self.shown.append(None)
                 continue
             op = self.ops[r]
             self.shown.append(r)
-            vals = [op.name, str(op.config + 1), str(op.i1), str(op.i2),
+            conf = "all" if op.config is None else str(op.config + 1)
+            vals = ["" if op.row is None else str(op.row), op.name, conf, str(op.i1), str(op.i2),
                     *[f"{x:.10g}" for x in op.data], f"{op.target:.10g}", f"{op.weight:.10g}"]
             vals += ["" if self.values is None else f"{self.values[r]:.6g}",
                      "" if op.zemax_value is None else f"{op.zemax_value:.6g}",
                      "" if self.contrib is None else f"{self.contrib[r]:.3g}"]
             for c, val in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(val)
-                if c >= 12:
+                if c >= C_VAL:
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                if c == 0 and not OPS.row_defined(op):
+                if c == C_TYPE and not OPS.row_defined(op):
                     it.setForeground(red)
                     it.setToolTip("no definition loaded: this row does not count")
                 self.table.setItem(t, c, it)
@@ -181,18 +234,23 @@ class MeritEditor(QtWidgets.QWidget):
             if r is None:
                 out += [op for op in self.ops if op.name == "OPDX"]
                 continue
-            cell = lambda c: self.table.item(t, c).text() if self.table.item(t, c) else ""
+            cell = lambda c: self.table.item(t, c).text().strip() if self.table.item(t, c) else ""
             num = lambda c: float(cell(c) or 0)
-            out.append(MF.Operand(cell(0) or "BLNK", max(int(num(1)) - 1, 0), int(num(2)),
-                                  int(num(3)), tuple(num(c) for c in range(4, 10)), num(10),
-                                  num(11), self.ops[r].zemax_value if r is not None and
-                                  r < len(self.ops) else None))
+            conf = cell(C_CONF).lower()
+            conf = None if conf in ("all", "*", "") else max(int(float(conf)) - 1, 0)
+            row = int(num(0)) if cell(0) else None
+            out.append(MF.Operand(cell(C_TYPE) or "BLNK", conf, int(num(C_PAR)),
+                                  int(num(C_PAR + 1)),
+                                  tuple(num(c) for c in range(C_PAR + 2, C_PAR + 8)),
+                                  num(C_TGT), num(C_WGT),
+                                  self.ops[r].zemax_value if r < len(self.ops) else None, row))
         return out
 
     def add_row(self):
         self.ops = self._read_rows()
         at = len(self.ops)
         self.ops.insert(at, MF.Operand("BLNK", weight=0.0))
+        self.ops = list(MF.numbered(self.ops))
         self.values = self.contrib = None
         self._fill()
         self.table.scrollToBottom()
@@ -217,10 +275,14 @@ class MeritEditor(QtWidgets.QWidget):
         if not path:
             return
         try:
-            self.ops = list(MF.load_mf(path))
+            ops = MF.load_mf(path)
         except Exception as e:  # noqa: BLE001
             QtWidgets.QMessageBox.critical(self, "Merit function", str(e))
             return
+        dm, ops = MF.default_from_rows(ops, self.design.spec)
+        if dm is not None:
+            self._show_default(dm)
+        self.ops = list(ops)
         self.values = self.contrib = None
         self._fill()
 
@@ -238,14 +300,16 @@ class MeritEditor(QtWidgets.QWidget):
         self._fill()
         self.status.setText(f"defined: {', '.join(names)}")
 
+    def _default(self):
+        wl = self.waves.currentIndex()
+        return dataclasses.replace(
+            self._dm, reference="centroid" if self.reference.currentIndex() == 0 else "chief",
+            wavelengths=(self._dm.wavelengths if wl == 2 else "own" if wl == 1 else "all"),
+            rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
+            weight=float(self.dweight.text() or 1))
+
     def merit_function(self):
-        dm = None
-        if self.default_box.isChecked():
-            dm = MF.DefaultMerit(
-                reference="centroid" if self.reference.currentIndex() == 0 else "chief",
-                wavelengths="own" if self.waves.currentIndex() == 1 else "all",
-                rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
-                weight=float(self.dweight.text() or 1))
+        dm = self._default() if self.default_box.isChecked() else None
         return MF.MeritFunction(default=dm, operands=tuple(self._read_rows()),
                                 constraints=self.constraints.isChecked(),
                                 first_order=self.first.isChecked())
@@ -270,7 +334,28 @@ class MeritEditor(QtWidgets.QWidget):
         if isinstance(result, Exception):
             self.status.setText(f"evaluation failed: {result}")
             return
-        mf, values, contrib = result
+        mf, values, contrib, block = result
         self.values, self.contrib = values, contrib
         self._fill()
-        self.status.setText(f"merit {mf:.6g} (operand rows)")
+        self.status.setText(f"merit {mf:.6g}; performance block {block:.3g}% of it")
+
+    def save(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save merit function", "",
+                                                        "Merit functions (*.merit.json)")
+        if path:
+            with open(path, "w") as fh:
+                json.dump(MF.to_dict(self.merit_function()), fh, indent=1)
+
+    def open(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open merit function", "",
+                                                        "Merit functions (*.merit.json *.json)")
+        if not path:
+            return
+        with open(path) as fh:
+            mf = MF.from_dict(json.load(fh))
+        self._show_default(mf.default or MF.DefaultMerit(), mf.default is not None)
+        self.constraints.setChecked(mf.constraints)
+        self.first.setChecked(mf.first_order)
+        self.ops = list(mf.operands)
+        self.values = self.contrib = None
+        self._fill()

@@ -70,7 +70,7 @@ class Bridge(QObject):
     snap = Signal(str, object)
     design = Signal(object)
     log = Signal(str)
-    merit_values = Signal(object, object)  # design, (merit, values, contributions)
+    merit_values = Signal(object, object)  # design, (merit, values, contributions, block %)
     refresh = Signal(object)  # a design whose evaluation changed
     finished = Signal(object)  # None, "cancelled" or a traceback string
 

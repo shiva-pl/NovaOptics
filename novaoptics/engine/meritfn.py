@@ -1,22 +1,29 @@
-"""Merit functions: a default image-quality block plus operand rows.
+"""Merit functions: an image-quality (performance) block plus operand rows.
 
     MeritFunction(default=DefaultMerit(...), operands=(Operand(...), ...))
 
-* `DefaultMerit` generates the image-quality part from a few settings instead of
+* `DefaultMerit` is the performance part, generated from a few settings instead of
   thousands of rows: RMS wavefront error over a Gaussian pupil quadrature for every
   configuration and field, referenced to the centroid (piston and tilt removed, like
   Zemax OPDX) or to the chief ray (piston removed, tilt kept: lateral color counts),
   optional transverse ray errors, and the wavelengths each configuration evaluates:
   "all" of the design's, "own" (configuration k evaluates wavelength k alone, e.g. one
-  image plane per wavelength) or an explicit tuple per configuration.
-* `Operand` rows: name, configuration, two integers, six data values, target, weight.
-  Their values come from the operand registry (operands.py); rows without a
-  definition stay inactive.  OPDX rows are built in and evaluated in batches.
-* The merit value is sqrt(sum w (v - t)^2 / sum w) over the active rows (as Zemax
-  reports it); the default block contributes its RMS wavefront samples.
+  image plane per wavelength, weighted by that wavelength's weight, so a spectral
+  quadrature integrates over the band) or an explicit tuple per configuration.  Its sampling can
+  also be given explicitly (fields, weights per configuration / wavelength / field):
+  an imported block of Zemax OPDX rows becomes such a block (`default_from_rows`).
+* `Operand` rows: type, configuration, two integers, six data values, target, weight.
+  The configuration is a field of the row (a number, or None: every configuration), so
+  there are no CONF rows; all configurations are held at once.  Rows have a reference
+  number (`row`; an imported row keeps its Zemax row number) by which other rows refer
+  to them.  Values come from the operand registry (operands.py, oplib.py); rows without
+  a definition stay inactive.
+* The merit value is sqrt(sum w (v - t)^2 / sum w) over the performance block's samples
+  and the active rows (as Zemax reports it).
 
 Zemax merit functions are read from .mf files and from the operand section of .zmx
-files (`parse_zemax`); CONF rows set the configuration of the rows that follow.
+files (`parse_zemax`): CONF rows set the configuration field of the rows after them and
+are dropped, as are BLNK and DMFS rows.
 """
 
 from __future__ import annotations
@@ -30,20 +37,40 @@ import numpy as np
 
 from . import operands as OPS
 
+SEPARATORS = ("BLNK", "CONF", "DMFS")
+
 
 @dataclass(frozen=True)
 class Operand:
     name: str
-    config: int = 0  # configuration index (0-based)
+    config: int = 0  # configuration index (0-based); None: every configuration
     i1: int = 0
     i2: int = 0
     data: tuple = (0.0,) * 6
     target: float = 0.0
     weight: float = 1.0
     zemax_value: float = None  # value stored in an imported file (for comparison)
+    row: int = None  # reference number (other rows refer to this one by it)
 
     def __post_init__(self):
         object.__setattr__(self, "name", self.name.upper())
+        object.__setattr__(self, "data", tuple(float(x) for x in self.data) +
+                           (0.0,) * (6 - len(self.data)))
+
+
+def numbered(ops):
+    """Rows with reference numbers: rows without one get the next free numbers."""
+    used = {op.row for op in ops if op.row is not None}
+    nxt = max(used, default=0) + 1
+    out = []
+    for op in ops:
+        if op.row is None:
+            while nxt in used:
+                nxt += 1
+            op = dataclasses.replace(op, row=nxt)
+            used.add(nxt)
+        out.append(op)
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -55,6 +82,22 @@ class DefaultMerit:
     spot: bool = True  # transverse ray errors as well (element-model default)
     weight: float = 1.0
     configs: tuple = None  # configurations evaluated (None: all)
+    arm_phase: float = 0.5  # first arm at arm_phase * 2 pi / arms (0: on +x, as Zemax)
+    # explicit sampling (e.g. imported): normalized fields (hx, hy) instead of the
+    # design's fields, and absolute weights [config][wavelength][field] instead of
+    # weight x configuration weight x normalized field and wavelength weights
+    fields: tuple = None
+    weights: tuple = None
+
+    def describe(self, n_configs=None):
+        nc = len(self.configs) if self.configs is not None else n_configs
+        f = f"{len(self.fields)} fields" if self.fields else "the design's fields"
+        w = {"all": "all wavelengths", "own": "own wavelength per configuration"}.get(
+            self.wavelengths, "listed wavelengths") if isinstance(self.wavelengths, str) \
+            else "listed wavelengths per configuration"
+        return (f"RMS wavefront ({self.reference}), {nc or 'all'} configurations, {f}, {w}, "
+                f"pupil {self.rings} rings x {self.arms} arms"
+                + (", imported weights" if self.weights else ""))
 
 
 @dataclass(frozen=True)
@@ -64,9 +107,12 @@ class MeritFunction:
     constraints: bool = True  # built-in thickness / air-space / glass-map constraints
     first_order: bool = True  # the Problem's focal-length / distortion targets
 
+    def __post_init__(self):
+        object.__setattr__(self, "operands", numbered(
+            [op for op in self.operands if op.name not in SEPARATORS]))
+
     def active(self):
-        return [op for op in self.operands if op.weight != 0 and op.name not in ("BLNK", "CONF",
-                                                                              "DMFS")]
+        return [op for op in self.operands if op.weight != 0]
 
 
 # --------------------------------------------------------------------------- Zemax files
@@ -76,13 +122,15 @@ def parse_zemax(lines, fmt="mf"):
 
     fmt "mf": `NAME i1 i2 d1 d2 d3 d4 d5 d6 target weight value` (a .mf file);
     fmt "zmx": `NAME i1 i2 d1 d2 d3 d4 target weight d5 d6` (the operand section of a
-    .zmx file).  CONF rows set the configuration of the rows after them; CONF and BLNK
-    rows are kept, inactive, so row numbers match Zemax's."""
-    out, config = [], 0
+    .zmx file).  CONF rows set the configuration of the rows after them; CONF, BLNK and
+    DMFS rows are dropped.  Each row keeps its Zemax row number (`row`), so references
+    between rows (MAXX, DIFF, macros) still hold."""
+    out, config, number = [], 0, 0
     for line in lines:
         t = line.split()
         if not t or len(t[0]) != 4 or not t[0].isalnum() or t[0].upper() in ("VERS", "TOL"):
             continue
+        number += 1
         name = t[0].upper()
         nums = []
         for x in t[1:]:
@@ -92,17 +140,16 @@ def parse_zemax(lines, fmt="mf"):
                 nums.append(0.0)
         nums += [0.0] * (12 - len(nums))
         i1, i2 = int(nums[0]), int(nums[1])
+        if name == "CONF":
+            config = max(i1 - 1, 0)
+        if name in SEPARATORS:
+            continue
         if fmt == "mf":
             data, target, weight, value = tuple(nums[2:8]), nums[8], nums[9], nums[10]
         else:
             data = (nums[2], nums[3], nums[4], nums[5], nums[8], nums[9])
             target, weight, value = nums[6], nums[7], None
-        if name == "CONF":
-            config = max(i1 - 1, 0)
-        # CONF and BLNK rows are kept (inactive): Zemax operands such as MAXX / DIFF refer
-        # to other rows by number
-        out.append(Operand(name, config, i1, i2, data, target,
-                           0.0 if name in ("CONF", "BLNK") else weight, value))
+        out.append(Operand(name, config, i1, i2, data, target, weight, value, number))
     return tuple(out)
 
 
@@ -110,6 +157,60 @@ def load_mf(path):
     from .zmx import read_text
 
     return parse_zemax(read_text(path).splitlines(), "mf")
+
+
+def default_from_rows(ops, spec, tol=1e-6):
+    """An imported block of OPDX rows as a performance block.
+
+    The rows must sample the same Gaussian pupil (rings x arms, any arm phase) for every
+    (configuration, wavelength, field); each group's weight becomes the block's weight
+    there.  Returns (DefaultMerit, the other rows), or (None, ops) when the rows are not
+    such a block."""
+    from . import quadrature as Q
+
+    rows = [op for op in ops if op.name == "OPDX"]
+    if not rows or any(op.config is None for op in rows):
+        return None, ops
+    groups = {}
+    for op in rows:
+        wave = op.i2 if op.i2 > 0 else spec.iref + 1
+        groups.setdefault((op.config, wave, op.data[0], op.data[1]), []).append(op)
+    first = next(iter(groups.values()))
+    p = np.array([[op.data[2], op.data[3]] for op in first])
+    r = np.hypot(p[:, 0], p[:, 1])
+    rings = len(np.unique(np.round(r, 9)))
+    arms = len(p) // max(rings, 1)
+    if rings * arms != len(p) or arms < 1:
+        return None, ops
+    step = 2 * np.pi / arms
+    phase = float(np.round(np.min(np.mod(np.arctan2(p[:, 1], p[:, 0]), step)) / step, 9))
+    px, py, wt = Q.pupil(rings, arms, phase)
+    ref = {(round(a, 6), round(b, 6)): w for a, b, w in zip(px, py, wt)}
+    weights = {}
+    for key, g in groups.items():
+        W = sum(op.weight for op in g)
+        if len(g) != len(ref) or W <= 0:
+            return None, ops
+        for op in g:
+            w = ref.get((round(op.data[2], 6), round(op.data[3], 6)))
+            if w is None or abs(op.weight / W - w) > tol * max(w, 1e-12) + 1e-12:
+                return None, ops
+        weights[key] = W
+    configs = sorted({k[0] for k in groups})
+    waves = {c: sorted({k[1] for k in groups if k[0] == c}) for c in configs}
+    fields = []
+    for k in groups:
+        if (k[2], k[3]) not in fields:
+            fields.append((k[2], k[3]))
+    n_conf = max(configs) + 1
+    table = tuple(tuple(tuple(weights.get((c, wv, hx, hy), 0.0) for hx, hy in fields)
+                        for wv in waves.get(c, ())) for c in range(n_conf))
+    own = all(waves[c] == [c + 1] for c in configs)
+    wl = "own" if own else tuple(tuple(waves.get(c, ())) for c in range(n_conf))
+    dm = DefaultMerit(reference="centroid", wavelengths=wl, rings=rings, arms=arms,
+                      spot=False, weight=1.0, configs=tuple(configs), arm_phase=phase,
+                      fields=tuple(fields), weights=table)
+    return dm, tuple(op for op in ops if op.name != "OPDX")
 
 
 # --------------------------------------------------------------------------- evaluation
@@ -132,60 +233,127 @@ def _remove_reference(opd, wt, px, py, reference):
     return opd - jnp.sum(opd * wt) / jnp.sum(wt)
 
 
-def default_residuals(params, problem, spec, cfg):
-    """The default block: weighted wavefront (and ray-error) samples of every
-    configuration and field at the configuration's wavelengths."""
+def _default_fields(dm, spec):
+    if dm.fields is None:
+        return np.asarray(spec.fields, float)
+    m = float(max(np.hypot(*f) for f in spec.fields)) or 1.0  # radial normalization
+    return np.asarray(dm.fields, float) * m
+
+
+def _default_configs(dm, problem):
+    return range(len(problem.configs)) if dm.configs is None else dm.configs
+
+
+def default_weight(problem, spec):
+    """Total weight of the performance block's wavefront samples (for the merit value)."""
+    dm = problem.merit.default
+    if dm is None:
+        return 0.0
+    return sum(float(np.sum(_block_data(problem, spec, dm, c)["w"]))
+               for c in _default_configs(dm, problem))
+
+
+def _block_data(problem, spec, dm, c):
+    """Per-configuration data of the performance block: wavelengths, reference
+    wavelength, weights [wavelength, field], spot scale factors [wavelength]."""
+    conf = problem.configs[c]
+    waves = _config_wavelengths(dm, spec, c)
+    if dm.wavelengths == "own":
+        # one wavelength per configuration: its share of the spectrum is its weight
+        all_w = np.asarray(spec.wl_weights, float)
+        lw = np.asarray([all_w[waves[0]] / all_w.sum() * len(all_w)])
+    else:
+        lw = np.asarray([spec.wl_weights[k] for k in waves], float)
+        lw = lw / lw.sum()
+    nf = len(_default_fields(dm, spec))
+    fw = np.asarray(spec.fweights, float) if dm.fields is None else np.ones(nf)
+    fw = fw / fw.sum()
+    if dm.weights is not None:
+        wf = np.asarray(dm.weights[c], float).reshape(len(waves), nf)
+    else:
+        wf = conf.weight * lw[:, None] * fw[None, :]
+    wls = np.asarray([spec.wavelengths[k] for k in waves], float)
+    efl = conf.efl if conf.efl else (problem.targets.efl or 50.0)
+    return {"wls": wls, "ref": np.asarray(wls[len(wls) // 2]), "w": dm.weight * wf,
+            "scale": 8.0 * efl / spec.epd * wls * 1e-3}
+
+
+def default_residuals(params, problem, spec, cfg, spot=True):
+    """The performance block: weighted wavefront (and ray-error) samples of every
+    configuration and field at the configuration's wavelengths.  Configurations of the
+    same structure are evaluated as one batch (vmap)."""
     from . import merit as EM
+    from . import quadrature as Q
     from .trace import bundle
 
     dm = problem.merit.default
-    px, py, wt = (jnp.asarray(a) for a in EM.pupil_quadrature(dm.rings, dm.arms))
-    configs = range(len(problem.configs)) if dm.configs is None else dm.configs
-    fields = jnp.asarray(spec.fields, float)
-    fw = np.asarray(spec.fweights, float)
-    fw = fw / fw.sum()
-    out = []
-    for c in configs:
-        conf = problem.configs[c]
-        sp = EM.config_spec(spec, conf)
-        surfs = EM.virtual_petzval(EM.config_surfaces(params, problem, c), problem.system,
-                                   cfg["virtual_petzval"])
-        waves = _config_wavelengths(dm, spec, c)
-        lw = np.asarray([spec.wl_weights[k] for k in waves], float)
-        lw = lw / lw.sum()
-        ref = spec.wavelengths[waves[len(waves) // 2]]
-        for k, wl_i in enumerate(waves):
-            wl = spec.wavelengths[wl_i]
+    px, py, wt = (jnp.asarray(a) for a in Q.pupil(dm.rings, dm.arms, dm.arm_phase))
+    fields = jnp.asarray(_default_fields(dm, spec))
+    configs = list(_default_configs(dm, problem))
+    with_spot = dm.spot and spot
 
-            def per_field(f, wl=wl):
-                b = bundle(surfs, problem.system, sp, f, wl, px, py, ref_wl=ref)
+    def one(surfs, d):
+        surfs = EM.virtual_petzval(surfs, problem.system, cfg["virtual_petzval"])
+        out = []
+        for j in range(d["wls"].shape[0]):
+            wl = d["wls"][j]
+
+            def per_field(f):
+                b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=d["ref"])
                 opd = _remove_reference(b["opd"] / (wl * 1e-3), wt, px, py, dm.reference)
                 return opd, b["img"], b["chief_ref_img"]
 
             opd, img, chief = jax.vmap(per_field)(fields)
-            w = jnp.sqrt(dm.weight * conf.weight * fw[:, None] * lw[k] * wt[None, :])
+            w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
             out.append((w * opd).ravel())
-            if dm.spot:
+            if with_spot:
                 if dm.reference == "centroid":
                     cen = jnp.sum(img * wt[None, :, None], 1) / jnp.sum(wt)
                     eps = img - cen[:, None, :]
                 else:
                     eps = img - chief[:, None, :]
-                efl = conf.efl if conf.efl else (problem.targets.efl or 50.0)
-                scale = 8.0 * efl / spec.epd * wl * 1e-3
-                out.append((jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps / scale).ravel())
+                out.append((jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps /
+                            d["scale"][j]).ravel())
+        return jnp.concatenate(out)
+
+    data = [_block_data(problem, spec, dm, c) for c in configs]
+    confs = problem.configs
+    same = (len(configs) == len(confs) > 1
+            and all(c.overrides == confs[0].overrides for c in confs)
+            and len({d["wls"].shape for d in data}) == 1)
+    if same:
+        stacked = {k: np.stack([d[k] for d in data]) for k in data[0]}
+        return EM._batched(params, problem, spec, stacked, one).ravel()
+    out = [one(EM.config_surfaces(params, problem, c), {k: jnp.asarray(v) for k, v in d.items()})
+           for c, d in zip(configs, data)]
     return jnp.concatenate(out) if out else jnp.zeros(0)
 
 
-def _opdx_layout(problem):
-    """OPDX rows arranged for batched evaluation: per (configuration, wavelength) the
-    fields (hx, hy) and, per field, the row indices; fields are padded to the same
-    number of pupil points (padding has weight 0 and is dropped)."""
-    groups = {}
+def evaluations(problem):
+    """(row index, configuration) of every evaluation: a row for every configuration
+    (config None) is evaluated in each of them, unless its operand works across the
+    configurations itself (scope "system"), which is evaluated once."""
+    n = len(problem.configs)
+    out = []
     for r, op in enumerate(problem.merit.operands):
+        if op.config is None and OPS.scope(op.name) == "config":
+            out += [(r, c) for c in range(n)]
+        else:
+            out.append((r, op.config if op.config is not None else 0))
+    return out
+
+
+def _opdx_layout(problem, evals):
+    """OPDX evaluations arranged for batched evaluation: per (configuration, wavelength)
+    the fields (hx, hy) and, per field, the evaluation indices; fields are padded to the
+    same number of pupil points (padding has weight 0 and is dropped)."""
+    ops = problem.merit.operands
+    groups = {}
+    for e, (r, c) in enumerate(evals):
+        op = ops[r]
         if op.name == "OPDX" and op.weight != 0:
-            g = groups.setdefault((op.config, op.i2), {})
-            g.setdefault((op.data[0], op.data[1]), []).append(r)
+            g = groups.setdefault((c, op.i2), {})
+            g.setdefault((op.data[0], op.data[1]), []).append(e)
     out = []
     for (c, wave), fields in groups.items():
         keys = list(fields)
@@ -197,21 +365,37 @@ def _opdx_layout(problem):
     return out
 
 
-def operand_values(params, problem, spec):
-    """Value of every operand row (NaN for undefined operands and separators)."""
+def evaluation_values(params, problem, spec):
+    """Value of every evaluation (see `evaluations`; NaN for undefined operands)."""
     from . import merit as EM
     from .trace import bundle
 
     ops = problem.merit.operands
-    n = len(ops)
+    evals = evaluations(problem)
+    n = len(evals)
     v = jnp.full(n, jnp.nan)
-    px_all = np.array([op.data[2] for op in ops] + [0.0])
-    py_all = np.array([op.data[3] for op in ops] + [0.0])
-    w_all = np.array([op.weight for op in ops] + [0.0])
-    # OPDX: per (configuration, wavelength) one bundle, vmapped over the fields
-    for c, wave, hxy, rows in _opdx_layout(problem):
-        surfs = EM.config_surfaces(params, problem, c)
-        ctx = OPS.Context(surfs, problem.system, spec, c, None, problem)
+    ids = {}
+    for e, (r, c) in enumerate(evals):
+        ids.setdefault(ops[r].row, {})[c] = e
+
+    def lookup(k, c):
+        """Evaluation index of row number k (in configuration c if it has one there)."""
+        es = ids[int(k)]
+        return es.get(c, next(iter(es.values())))
+
+    cache = {}
+
+    def context(c, values):
+        return OPS.Context(EM.config_surfaces(params, problem, c), problem.system, spec, c,
+                           values, problem, params=params, lookup=lookup, cache=cache)
+
+    px_all = np.array([ops[r].data[2] for r, _ in evals] + [0.0])
+    py_all = np.array([ops[r].data[3] for r, _ in evals] + [0.0])
+    w_all = np.array([ops[r].weight for r, _ in evals] + [0.0])
+    # OPDX rows: per (configuration, wavelength) one bundle, vmapped over the fields
+    for c, wave, hxy, rows in _opdx_layout(problem, evals):
+        ctx = context(c, None)
+        surfs = ctx.surfs
         wl = ctx.wavelength(wave)
         px, py, w = (jnp.asarray(a[rows]) for a in (px_all, py_all, w_all))  # -1: padding
 
@@ -223,71 +407,169 @@ def operand_values(params, problem, spec):
         opd = jax.vmap(per_field)(jnp.asarray(hxy), px, py, w)
         keep = rows.ravel() >= 0
         v = v.at[rows.ravel()[keep]].set(opd.ravel()[keep])
-    # registered operands: rows of the same operand and configuration in one vmapped
-    # batch when the definition is written with array operations; the rest row by row,
-    # in order (they may use the values of earlier rows)
+    # registered operands: evaluations of the same operand in one vmapped batch (over
+    # their rows and, when the configurations share their structure, over the
+    # configurations) when the definition is written with array operations; the rest one
+    # by one, in order (they may use the values of earlier rows)
+    confs = problem.configs
+    across = all(cf.overrides == confs[0].overrides for cf in confs)
     groups = {}
-    for r, op in enumerate(ops):
-        if op.name not in OPS.BUILTIN and OPS.row_defined(op):
-            groups.setdefault((op.name, op.config), []).append(r)
-    single = []
-    for (name, c), rows in groups.items():
-        if len(rows) < 2 or name in _UNBATCHABLE:
-            single += rows
-            continue
-        ctx = OPS.Context(EM.config_surfaces(params, problem, c), problem.system, spec, c, v,
-                          problem)
-        fn = OPS.REGISTRY[name]
-        i1 = jnp.asarray([ops[r].i1 for r in rows])
-        i2 = jnp.asarray([ops[r].i2 for r in rows])
-        data = jnp.asarray([ops[r].data for r in rows], float)
-        try:
-            vals = jax.vmap(lambda a, b, d: jnp.asarray(
-                fn(ctx, OPS.OpView(ops[rows[0]], a, b, d)), float))(i1, i2, data)
-        except (jax.errors.ConcretizationTypeError, jax.errors.TracerIntegerConversionError,
-                jax.errors.TracerBoolConversionError, TypeError, IndexError):
-            _UNBATCHABLE.add(name)  # needs Python values: evaluate row by row
-            single += rows
-            continue
-        v = v.at[jnp.asarray(rows)].set(vals)
-    for r in sorted(single):
+    for e, (r, c) in enumerate(evals):
         op = ops[r]
-        ctx = OPS.Context(EM.config_surfaces(params, problem, op.config), problem.system, spec,
-                          op.config, v, problem)
-        v = v.at[r].set(jnp.asarray(OPS.REGISTRY[op.name](ctx, OPS.OpView(op)), float))
+        if op.name not in OPS.BUILTIN and OPS.row_defined(op):
+            groups.setdefault((op.name, None if across else c), []).append(e)
+    single = []
+    for (name, _), es in groups.items():
+        if len(es) < 2 or name in _UNBATCHABLE or OPS.scope(name) == "system":
+            single += es
+            continue
+        rs = [evals[e][0] for e in es]
+        cs = [evals[e][1] for e in es]
+        args = (jnp.asarray([ops[r].i1 for r in rs]), jnp.asarray([ops[r].i2 for r in rs]),
+                jnp.asarray([ops[r].data for r in rs], float))
+        fn = OPS.REGISTRY[name]
+        try:
+            if len(set(cs)) == 1:
+                ctx = context(cs[0], v)
+                ctx.cache = dict(cache)  # what the batch computes stays in the batch
+                vals = jax.vmap(lambda a, b, d: jnp.asarray(
+                    fn(ctx, OPS.OpView(ops[rs[0]], a, b, d, config=cs[0])), float))(*args)
+            else:
+                vals = _across_configs(params, problem, spec, fn, ops[rs[0]], cs, args, v,
+                                       lookup)
+        except (jax.errors.ConcretizationTypeError, jax.errors.TracerIntegerConversionError,
+                jax.errors.TracerBoolConversionError, TypeError, IndexError, KeyError):
+            _UNBATCHABLE.add(name)  # needs Python values: evaluated one by one
+            single += es
+            continue
+        v = v.at[jnp.asarray(es)].set(vals)
+    for e in sorted(single):
+        r, c = evals[e]
+        op = ops[r]
+        ctx = context(c, v)
+        v = v.at[e].set(jnp.asarray(OPS.REGISTRY[op.name](ctx, OPS.OpView(op, config=c)),
+                                    float))
     return v
 
 
 _UNBATCHABLE: set = set()  # operands found to need Python values (not vectorizable)
 
 
-def operand_residuals(params, problem, spec):
+def _across_configs(params, problem, spec, fn, op0, cs, args, values, lookup):
+    """Evaluations of one operand in several configurations (same structure) as one vmap:
+    each evaluation gets its configuration's override values and primary wavelength."""
+    from . import merit as EM
+
+    over = problem.configs[0].overrides
+    ov = {EM.key_name(i, k): jnp.stack([params["mc"][c][EM.key_name(i, k)] for c in cs])
+          for i, k in over}
+    prim = jnp.asarray([EM.config_spec(spec, problem.configs[c]).ref_wavelength for c in cs])
+
+    def one(ov_e, prim_e, a, b, d):
+        surfs = [dict(p) for p in params["s"]]
+        for i, k in over:
+            surfs[i][k] = ov_e[EM.key_name(i, k)]
+        ctx = OPS.Context(EM.apply_pickups(surfs, problem.pickups), problem.system, spec, None,
+                          values, problem, params=params, lookup=lookup, primary=prim_e)
+        return jnp.asarray(fn(ctx, OPS.OpView(op0, a, b, d)), float)
+
+    return jax.vmap(one)(ov, prim, *args)
+
+
+def _targets_weights(problem):
     ops = problem.merit.operands
-    if not ops:
+    evals = evaluations(problem)
+    t = np.array([ops[r].target for r, _ in evals], float)
+    w = np.array([ops[r].weight if OPS.row_defined(ops[r]) else 0.0 for r, _ in evals], float)
+    return evals, t, w
+
+
+def operand_residuals(params, problem, spec):
+    if not problem.merit.operands:
         return jnp.zeros(0)
-    v = operand_values(params, problem, spec)
-    t = jnp.asarray([op.target for op in ops])
-    w = jnp.asarray([op.weight if OPS.row_defined(op) else 0.0 for op in ops])
+    v = evaluation_values(params, problem, spec)
+    _, t, w = _targets_weights(problem)
     r = jnp.sqrt(jnp.abs(w)) * (v - t)
     return jnp.where(w != 0, r, 0.0)
 
 
+def _per_row(problem, ve):
+    """Evaluation values -> one value per row: for a row evaluated in several
+    configurations, the value of the configuration with the largest weighted error."""
+    ops = problem.merit.operands
+    evals, t, w = _targets_weights(problem)
+    out = np.full(len(ops), np.nan)
+    err = np.full(len(ops), -1.0)
+    for e, (r, _) in enumerate(evals):
+        x = abs(ve[e] - t[e]) if np.isfinite(ve[e]) else -0.5
+        if x > err[r]:
+            out[r], err[r] = ve[e], x
+    return out
+
+
+def operand_values(params, problem, spec):
+    """Value of every operand row (NaN for undefined operands); rows evaluated in every
+    configuration show the configuration with the largest error."""
+    ve = np.asarray(evaluation_values(params, problem, spec), float)
+    return _per_row(problem, ve)
+
+
 def merit_value(params, problem, spec):
-    """(Zemax-style merit value over the operand rows, row values, contributions %)."""
+    """(merit value, row values, row contributions %, performance-block contribution %).
+
+    merit = sqrt(sum w (v - t)^2 / sum w) over the performance block's samples and the
+    active rows (as Zemax reports it)."""
     from . import merit as EM
 
-    f = EM.compiled("operand values", problem, spec,
-                    lambda p: operand_values(p, problem, spec))
-    v = np.asarray(f(params), float)
-    ops = problem.merit.operands
-    t = np.array([op.target for op in ops])
-    w = np.array([op.weight if OPS.row_defined(op) else 0.0 for op in ops])
-    ok = (w != 0) & np.isfinite(v)
-    sq = np.where(ok, w * (v - t) ** 2, 0.0)
-    mf = float(np.sqrt(sq.sum() / max(w[ok].sum(), 1e-300))) if ok.any() else float("nan")
-    contrib = 100 * sq / max(sq.sum(), 1e-300)
-    return mf, v, contrib
+    mf = problem.merit
+    cfg = EM.make_cfg()
+
+    def both(p):
+        d = default_residuals(p, problem, spec, cfg, spot=False) if mf.default is not None \
+            else jnp.zeros(0)
+        e = evaluation_values(p, problem, spec) if mf.operands else jnp.zeros(0)
+        return d, e
+
+    f = EM.compiled("merit value", problem, spec, both)
+    d, ve = (np.asarray(a, float) for a in f(params))
+    evals, t, w = _targets_weights(problem) if mf.operands else ([], np.zeros(0), np.zeros(0))
+    ok = (w != 0) & np.isfinite(ve)
+    sq_e = np.where(ok, w * (ve - t) ** 2, 0.0)
+    sq_d = float(np.sum(d**2))
+    W = float(w[ok].sum()) + default_weight(problem, spec)
+    total = sq_d + float(sq_e.sum())
+    value = float(np.sqrt(total / W)) if W > 0 else float("nan")
+    contrib = np.zeros(len(mf.operands))
+    for e, (r, _) in enumerate(evals):
+        contrib[r] += sq_e[e]
+    scale = 100 / max(total, 1e-300)
+    return value, _per_row(problem, ve), contrib * scale, sq_d * scale
 
 
 def with_operands(mf: MeritFunction, ops):
     return dataclasses.replace(mf, operands=tuple(ops))
+
+
+# --------------------------------------------------------------------------- files
+
+def to_dict(mf: MeritFunction):
+    """A merit function as plain data (JSON)."""
+    if mf is None:
+        return None
+    d = dataclasses.asdict(mf)
+    d["operands"] = [dataclasses.asdict(op) for op in mf.operands]
+    return d
+
+
+def from_dict(d):
+    if d is None:
+        return None
+
+    def tup(x):
+        return tuple(tup(v) for v in x) if isinstance(x, list) else x
+
+    dm = d.get("default")
+    dm = DefaultMerit(**{k: tup(v) for k, v in dm.items()}) if dm else None
+    ops = tuple(Operand(**{k: tup(v) for k, v in op.items()}) for op in d.get("operands", ()))
+    return MeritFunction(default=dm, operands=ops, constraints=d.get("constraints", True),
+                         first_order=d.get("first_order", True))

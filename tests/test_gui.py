@@ -115,3 +115,41 @@ def test_lens_data_editor_round_trip():
     assert float(params["mc"][1]["6:t"]) == pytest.approx(40.7)
     w.close()
     app.processEvents()
+
+
+def test_merit_editor_and_saved_merit_function(tmp_path):
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import dataclasses
+
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import meritfn as MF
+    from novaoptics.gui import meriteditor as ME
+    from test_zmx import SAMPLE
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    (tmp_path / "l.zmx").write_text(SAMPLE)
+    d = R.engine_from_zmx(tmp_path / "l.zmx")
+    mf = MF.MeritFunction(default=MF.DefaultMerit(reference="centroid", fields=((0, 0), (0, 1)),
+                                                  weights=(((1.0, 0.5),),), spot=False),
+                          operands=(MF.Operand("EFFL", 0, 0, 1, target=50.0, row=3),
+                                    MF.Operand("MNCG", 0, 1, 3, target=2.0)),
+                          constraints=False, first_order=False)
+    d.problem = dataclasses.replace(d.problem, merit=mf)
+    w = ME.MeritEditor()
+    w.show_design(d)
+    assert w.table.rowCount() == 2 and w.table.item(0, 0).text() == "3"
+    assert "imported weights" in w.dm_info.text() and not w.dm_reset.isHidden()
+    w.table.setCurrentCell(1, ME.C_TYPE)  # columns named after the row's operand
+    assert w.table.horizontalHeaderItem(ME.C_PAR).text() == "first surface"
+    w.table.item(1, ME.C_CONF).setText("all")
+    got = w.merit_function()
+    assert got.default == mf.default and got.operands[1].config is None
+    assert [o.row for o in got.operands] == [3, 4]
+    d.problem = dataclasses.replace(d.problem, merit=got)
+    e = R.engine_from_json(json.loads(json.dumps(R.engine_to_json(d))))
+    assert e.problem.merit == got and e.problem.pickups == d.problem.pickups
+    w.close()
+    w.deleteLater()  # destroyed while the application exists
+    app.processEvents()

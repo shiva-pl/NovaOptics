@@ -86,14 +86,20 @@ class LensDataEditor(QtWidgets.QWidget):
         self.fields.setToolTip("field angles x,y [deg] separated by ';'  e.g. 0,0; 0,14; 0,20")
         self.wls = QtWidgets.QLineEdit()
         self.wls.setToolTip("wavelengths [um]; the middle one is the reference")
+        self.wlw = QtWidgets.QLineEdit()
+        self.wlw.setToolTip("wavelength weights (empty: equal)")
+        self.quad_btn = QtWidgets.QPushButton("Spectral quadrature…")
+        self.quad_btn.setToolTip("wavelengths and weights from a Gaussian quadrature over a band")
+        self.quad_btn.clicked.connect(self.spectral_quadrature)
         self.efl = QtWidgets.QLineEdit()
         self.efl.setToolTip("focal-length target [mm] (empty: none)")
         self.track = QtWidgets.QLineEdit()
         for lab, w in (("EPD", self.epd), ("fields [deg]", self.fields),
-                       ("wavelengths [µm]", self.wls), ("EFL", self.efl),
-                       ("max track", self.track)):
-            form.addWidget(QtWidgets.QLabel(lab))
-            form.addWidget(w, 2 if lab in ("fields [deg]", "wavelengths [µm]") else 1)
+                       ("wavelengths [µm]", self.wls), ("weights", self.wlw),
+                       ("", self.quad_btn), ("EFL", self.efl), ("max track", self.track)):
+            if lab:
+                form.addWidget(QtWidgets.QLabel(lab))
+            form.addWidget(w, 2 if lab in ("fields [deg]", "wavelengths [µm]", "weights") else 1)
         v.addLayout(form)
 
         v.addWidget(QtWidgets.QLabel("Components (grouped from the surfaces below)"))
@@ -141,7 +147,7 @@ class LensDataEditor(QtWidgets.QWidget):
 
     def _set_enabled(self, on):
         for w in (self.table, self.ctable, self.apply_btn, self.epd, self.fields, self.wls,
-                  self.efl, self.track):
+                  self.wlw, self.quad_btn, self.efl, self.track):
             w.setEnabled(on)
 
     # ------------------------------------------------------------------ load
@@ -163,6 +169,8 @@ class LensDataEditor(QtWidgets.QWidget):
         self.epd.setText(f"{spec.epd:.10g}")
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
         self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
+        ww = spec.wl_weights
+        self.wlw.setText("" if len(set(ww)) <= 1 else " ".join(f"{w:.8g}" for w in ww))
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
         free = d.free or {"s": [{} for _ in prob.system.surfaces]}
@@ -286,6 +294,17 @@ class LensDataEditor(QtWidgets.QWidget):
             self.ctable.setItem(r, col, QtWidgets.QTableWidgetItem(f"{float(base):.6g}"))
 
     # ------------------------------------------------------------------ apply
+    def spectral_quadrature(self):
+        from ..engine import quadrature as Q
+
+        got = _quadrature_dialog(self, _floats(self.wls.text()) or [0.4861327, 0.6562725])
+        if got is None:
+            return
+        lo, hi, n, mapping = got
+        lam, w = Q.spectral(lo, hi, n, mapping=mapping)
+        self.wls.setText(" ".join(f"{x:.10g}" for x in lam))
+        self.wlw.setText(" ".join(f"{x:.8g}" for x in w))
+
     def build(self):
         """(problem, params, spec, free) from the tables."""
         d = self.design
@@ -378,14 +397,17 @@ class LensDataEditor(QtWidgets.QWidget):
             configs, mc = [EM.Config()], [{}]
         fields = tuple(tuple(_floats(f)[:2] + [0.0] * (2 - len(_floats(f)[:2])))
                        for f in self.fields.text().split(";") if f.strip())
-        wls = tuple(_floats(self.wls.text()))
+        wls = tuple(_floats(self.wls.text())) or (0.5875618,)
+        ww = tuple(_floats(self.wlw.text()))
         spec = Spec(epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
-                    wavelengths=wls or (0.5875618,), wl_weights=(1.0,) * max(len(wls), 1))
+                    wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls))
         t = d.problem.targets
         targets = dataclasses.replace(
             t, efl=float(self.efl.text()) if self.efl.text().strip() else None,
             max_track=float(self.track.text()) if self.track.text().strip() else None)
-        prob = EM.Problem(system, tuple(configs), targets)
+        same = len(system.surfaces) == len(d.problem.system.surfaces)
+        prob = EM.Problem(system, tuple(configs), targets, merit=d.problem.merit,
+                          pickups=d.problem.pickups if same else ())
         params = {"s": P, "mc": mc}
         free = {"s": free_s, "mc": [{k: True for k in m} for m in mc]}
         return prob, params, spec, free
@@ -399,3 +421,35 @@ class LensDataEditor(QtWidgets.QWidget):
         d = self.design
         d.problem, d.params, d.spec, d.free = prob, params, spec, free
         self.changed.emit(d)
+
+
+def _quadrature_dialog(parent, wls):
+    """(l_min, l_max, n, mapping) from a small dialog, or None."""
+    dlg = QtWidgets.QDialog(parent)
+    dlg.setWindowTitle("Spectral quadrature")
+    f = QtWidgets.QFormLayout(dlg)
+    lo = QtWidgets.QDoubleSpinBox()
+    hi = QtWidgets.QDoubleSpinBox()
+    for b, val in ((lo, min(wls)), (hi, max(wls))):
+        b.setDecimals(4)
+        b.setRange(0.1, 30.0)
+        b.setSingleStep(0.01)
+        b.setValue(val)
+    n = QtWidgets.QSpinBox()
+    n.setRange(1, 40)
+    n.setValue(max(len(wls), 2))
+    mapping = QtWidgets.QComboBox()
+    mapping.addItems(["uniform in arcsin(0.1 µm / λ) (≈ wavenumber)", "uniform in λ"])
+    for lab, w in (("shortest [µm]", lo), ("longest [µm]", hi), ("wavelengths", n),
+                   ("nodes", mapping)):
+        f.addRow(lab, w)
+    f.addRow(QtWidgets.QLabel("Prolate-spheroidal (band-limited) Gaussian quadrature; the "
+                              "end nodes are the band edges."))
+    bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
+                                    QtWidgets.QDialogButtonBox.Cancel)
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    f.addRow(bb)
+    if dlg.exec() != QtWidgets.QDialog.Accepted:
+        return None
+    return lo.value(), hi.value(), n.value(), ("arcsin", "linear")[mapping.currentIndex()]

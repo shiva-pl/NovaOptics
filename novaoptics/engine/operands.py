@@ -8,8 +8,13 @@ An operand is registered with a name and a function
 
 that returns a (JAX-traceable) scalar for one merit-function row `op` (its integers
 op.i1 / op.i2, data op.data[0..5], configuration op.config) in the context `ctx` of
-that row's configuration.  Definitions can live in any Python file, loaded with
-`load_file(path)` (or from the GUI's merit-function editor); a file only needs
+that row's configuration.  `params` names the row's columns (Int1, Int2, Data1..6) for
+the editor.  An operand with scope="system" works across the configurations itself
+(ctx.in_config(k), ctx.n_configs()) and is evaluated once.
+
+The standard operands are in oplib.py (loaded with this module).  Your own can live in
+any Python file, loaded with `load_file(path)` (or from the GUI's merit-function
+editor); a file only needs
 
     from novaoptics.engine.operands import operand
 
@@ -21,6 +26,7 @@ and evaluated in batches (see meritfn.py).
 
 from __future__ import annotations
 
+import importlib
 import runpy
 
 import jax
@@ -30,17 +36,37 @@ import numpy as np
 REGISTRY: dict = {}
 DOCS: dict = {}
 MACROS: dict = {}  # macro number -> fn(ctx, op), for ZPLM rows
-BUILTIN = ("OPDX", "BLNK", "CONF", "DMFS")
+PARAMS: dict = {}  # name -> labels of (Int1, Int2, Data1 .. Data6) ("": unused)
+SCOPES: dict = {}  # name -> "config" | "system"
+BUILTIN = ("OPDX",)
+PARAMS["OPDX"] = ("", "wave", "Hx", "Hy", "Px", "Py", "", "")
+DOCS["OPDX"] = "wavefront error [waves], piston and tilt removed (centroid reference)"
 
 
-def operand(name, doc=""):
-    """Decorator registering `fn(ctx, op) -> value` as operand `name`."""
+def operand(name, doc="", params=(), scope="config"):
+    """Decorator registering `fn(ctx, op) -> value` as operand `name`.
+
+    params: labels of the columns it uses, in the order Int1, Int2, Data1 .. Data6.
+    scope: "config" (evaluated in the row's configuration, or in each of them for a row
+    marked for all configurations) or "system" (evaluated once; it reaches the
+    configurations itself)."""
     def wrap(fn):
-        REGISTRY[name.upper()] = fn
-        DOCS[name.upper()] = doc or (fn.__doc__ or "").strip().split("\n")[0]
+        key = name.upper()
+        REGISTRY[key] = fn
+        DOCS[key] = doc or (fn.__doc__ or "").strip().split("\n")[0]
+        PARAMS[key] = tuple(params) + ("",) * (8 - len(params))
+        SCOPES[key] = scope
         return fn
 
     return wrap
+
+
+def scope(name):
+    return SCOPES.get(name.upper(), "config")
+
+
+def labels(name):
+    return PARAMS.get(name.upper(), ("Int1", "Int2") + tuple(f"Data{k}" for k in range(1, 7)))
 
 
 def macro(number, doc=""):
@@ -85,17 +111,44 @@ class Context:
     config       configuration index;  values: values of the rows evaluated so far
     """
 
-    def __init__(self, surfs, system, spec, config, values, problem):
+    def __init__(self, surfs, system, spec, config, values, problem, params=None,
+                 lookup=None, cache=None, primary=None):
         self.surfs, self.system, self.spec, self.config = surfs, system, spec, config
-        self.values, self.problem = values, problem
+        self.values, self.problem, self.params = values, problem, params
+        self._lookup = lookup
+        # results shared by the rows of one evaluation (e.g. clear semi-diameters), so
+        # that they are traced once per configuration
+        self.cache = {} if cache is None else cache
+        self._primary = primary  # primary wavelength (when config is not a Python int)
+
+    def in_config(self, k):
+        """The context of configuration k (0-based)."""
+        from .merit import config_surfaces
+
+        return Context(config_surfaces(self.params, self.problem, k), self.system, self.spec,
+                       k, self.values, self.problem, self.params, self._lookup, self.cache)
+
+    def config_wavelengths(self):
+        """(wavelengths, weights) this configuration evaluates (its own, or the design's)."""
+        from .merit import config_spec
+
+        sp = config_spec(self.spec, self.problem.configs[self.config])
+        w = np.asarray(sp.wl_weights, float)
+        return tuple(sp.wavelengths), tuple(w / w.sum())
 
     # ---------------------------------------------------------------- conventions
     def wavelength(self, k):
-        """Wavelength number k (1-based, as in Zemax; 0 = the primary).  k may be a traced
-        integer (rows evaluated in a batch)."""
+        """Wavelength number k (1-based, as in Zemax) of the design; 0: the primary
+        wavelength of this configuration (its own, if it evaluates its own wavelengths).
+        k may be a traced integer (rows evaluated in a batch)."""
         w = jnp.asarray(self.spec.wavelengths, float)
+        primary = self.spec.ref_wavelength if self._primary is None else self._primary
+        if self._primary is None and self.problem is not None and self.config is not None:
+            from .merit import config_spec
+
+            primary = config_spec(self.spec, self.problem.configs[self.config]).ref_wavelength
         k = jnp.asarray(k).astype(int)
-        return jnp.where(k > 0, w[jnp.clip(k - 1, 0, len(w) - 1)], w[self.spec.iref])
+        return jnp.where(k > 0, w[jnp.clip(k - 1, 0, len(w) - 1)], primary)
 
     def max_field(self):
         return float(max(np.hypot(*f) for f in self.spec.fields)) or 1.0
@@ -152,19 +205,36 @@ class Context:
     def n_fields(self):
         return len(self.spec.fields)
 
-    def clear_semi_diameter(self, i, wl=None):
-        """Semi-diameter of engine surface i: the fixed one if set, else the largest
+    def clear_semi_diameters(self, wl=None):
+        """Semi-diameters of all surfaces: the fixed one where set, else the largest
         height of the marginal rays (pupil edge, four azimuths) of every field."""
-        fixed = self.surfs[i]["sd"]
-        wl = self.spec.ref_wavelength if wl is None else wl
-        pupil = jnp.array([[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]])
+        key = ("sd", self.config, wl)
+        if key not in self.cache:
+            from .system import frames
+            from .trace import aim_chief, launch, trace_ray
 
-        def per_field(f):
-            return jax.vmap(lambda pp: jnp.linalg.norm(
-                self.ray(f, wl, pp[0], pp[1])["local"][i, :2]))(pupil)
+            w = self.spec.ref_wavelength if wl is None else wl
+            pupil = jnp.array([[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]])
+            fr = frames(self.surfs, self.system)
 
-        h = jnp.max(jax.vmap(per_field)(jnp.asarray(self.spec.fields, float)))
-        return jnp.where(fixed > 0, fixed, h)
+            def per_field(f):
+                xy = aim_chief(self.surfs, self.system, f, w)
+
+                def one(pp):
+                    o, d = launch(xy, f, pp[0], pp[1], self.spec.epd, self.system)
+                    return jnp.linalg.norm(
+                        trace_ray(self.surfs, self.system, w, o, d, fr)["local"][:, :2], axis=1)
+
+                return jnp.max(jax.vmap(one)(pupil), 0)
+
+            h = jnp.max(jax.vmap(per_field)(jnp.asarray(self.spec.fields, float)), 0)
+            fixed = jnp.stack([p["sd"] for p in self.surfs])
+            self.cache[key] = jnp.where(fixed > 0, fixed, h)
+        return self.cache[key]
+
+    def clear_semi_diameter(self, i, wl=None):
+        """Semi-diameter of engine surface i (see clear_semi_diameters)."""
+        return self.clear_semi_diameters(wl)[i]
 
     def cos_incidence(self, field_deg, wl, px, py, i):
         """Cosine of the real ray's angle of incidence on engine surface i."""
@@ -200,17 +270,25 @@ class Context:
 
     # ---------------------------------------------------------------- rows
     def row(self, k):
-        """Value of merit-function row k (1-based, rows above this one only)."""
-        return self.values[int(k) - 1]
+        """Value of the row with reference number k (an imported row keeps its Zemax row
+        number); for a row evaluated in every configuration, its value in this one.
+        Rows are evaluated in order: refer to rows above."""
+        if self._lookup is None:
+            return self.values[int(k) - 1]
+        return self.values[self._lookup(k, self.config)]
 
 
 class OpView:
     """An operand row as the operand function sees it; in a batch i1, i2 and data are
     arrays over the rows (operands written with array operations are vectorized)."""
 
-    def __init__(self, op, i1=None, i2=None, data=None):
-        self.name, self.config = op.name, op.config
+    def __init__(self, op, i1=None, i2=None, data=None, config=None):
+        self.name = op.name
+        self.config = op.config if config is None else config
         self.target, self.weight = op.target, op.weight
         self.i1 = op.i1 if i1 is None else i1
         self.i2 = op.i2 if i2 is None else i2
         self.data = op.data if data is None else data
+
+
+importlib.import_module(".oplib", __package__)  # registers the standard operands
