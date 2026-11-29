@@ -440,6 +440,7 @@ def engine_to_json(d: EngineDesign) -> dict:
                    "mc": [{k: float(v) for k, v in m.items()} for m in d.params["mc"]]},
         "prescription": d.prescription,
         "merit": MF.to_dict(prob.merit),
+        "free": d.free,
         "pickups": [list(p) for p in prob.pickups],
     }
 
@@ -451,7 +452,7 @@ def _tuples(x):
 def engine_from_json(row: dict) -> EngineDesign:
     from ..engine import merit as EM
     from ..engine.system import Spec as ESpec
-    from ..engine.system import Surface, System
+    from ..engine.system import KEYS, Surface, System
 
     S = tuple(Surface(**{k: v for k, v in s.items() if k != "medium"}) for s in row["surfaces"])
     system = System(S, row.get("z_launch", -20.0))
@@ -474,11 +475,12 @@ def engine_from_json(row: dict) -> EngineDesign:
         if s_.medium == "catalog" and "disp" not in p_:
             p_["disp"] = disp(s_.material).tolist()
         p_.setdefault("disp", [0.0] * 11)
-        p_.setdefault("a2", 0.0)
+        for k_ in KEYS:  # files from before a parameter existed
+            p_.setdefault(k_, 0.0)
     params = {"s": [{k: jnp.asarray(v, float) for k, v in p.items()} for p in row["params"]["s"]],
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),
-                        row.get("note", ""), row.get("catalog"))
+                        row.get("note", ""), row.get("catalog"), free=row.get("free"))
 
 
 def engine_from_zmx(path, mf_path=None) -> EngineDesign:

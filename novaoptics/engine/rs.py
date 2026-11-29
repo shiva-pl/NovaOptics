@@ -350,6 +350,7 @@ def psf(surfs, system, spec, wl=None, region=None, n_r=None, nmax=None, n_u=48, 
         rd = r_of_u(ud)
         dens = ud / np.maximum(rd * np.abs(r_of_u(ud, 1)), 1e-300)  # |dA_e / dA_p|
         dens[0] = dens[1]
+        dens = dens * np.asarray(spec.amplitude(ud)) ** 2  # apodization (entrance pupil)
         inside = rho <= rd[-1]
         ui = np.interp(rho[inside], rd, ud)
         amp = np.sqrt(np.interp(ui, ud, dens))
@@ -360,7 +361,12 @@ def psf(surfs, system, spec, wl=None, region=None, n_r=None, nmax=None, n_u=48, 
     F = np.fft.fft(P, axis=1) / N  # in the entrance azimuth
     peak = np.abs(F).max()
     if nmax is None:
-        big = np.nonzero(np.abs(F).max(0) > 1e-9 * peak)[0]
+        # from the interior: a rim that is not quite a circle (an off-axis section) steps
+        # the amplitude at slightly different radii and has harmonics of every order,
+        # with a negligible effect on the field
+        inner = rho < 0.97 * np.min([np.max(rho_p[ok[:, m], m]) if ok[:, m].any() else a
+                                     for m in range(n_phi)])
+        big = np.nonzero(np.abs(F[inner]).max(0) > 1e-7 * peak)[0]
         nmax = int(np.max(np.abs(n_all[big]))) if len(big) else 0
     if nmax >= N // 2:
         warnings.warn(f"the pupil needs more than {N // 2} angular harmonics; increase n_phi")

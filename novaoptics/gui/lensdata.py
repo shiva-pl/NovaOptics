@@ -1,11 +1,12 @@
-"""Lens data editor for surface-engine designs: surfaces, configurations, specification.
+"""System editor for surface-engine designs: specification and configurations.
 
-Rows are surfaces (the object at infinity is implied, the last row is the image).
-Radius and thickness can be marked variable for "Optimize".  Configurations
-(multi-configuration / zoom / per-wavelength focus) are rows of the second table:
-each operand column is a surface parameter that the configuration overrides
-("3:t" = thickness after surface 3), with optional own wavelengths and focal length.
-"Apply" rebuilds the design from the tables.
+The optical objects are edited under the layout (gui/objects.py); surfaces appear only
+in .zmx files.  This tab holds what belongs to the system as a whole: entrance pupil,
+fields, wavelengths (and their weights, e.g. a spectral quadrature), pupil
+apodization, focal-length / track targets, and the configurations (multi-configuration
+/ zoom / per-wavelength focus): each operand column is an object parameter that the
+configurations override (e.g. "L1 gap after"), with optional own wavelengths and focal
+length.  "Apply" updates the design.
 """
 
 from __future__ import annotations
@@ -13,59 +14,15 @@ from __future__ import annotations
 import dataclasses
 
 import jax.numpy as jnp
-import numpy as np
 from PySide6 import QtWidgets
 from PySide6.QtCore import Qt, Signal
 
 from ..engine import merit as EM
-from ..engine.system import Spec, Surface, System, surface_params
+from ..engine import objects as OB
 from . import runner as R
 
-KINDS = ["standard", "even asphere", "odd asphere", "Qbfs (type 0)", "Qcon (type 1)", "mirror", "stop",
-         "coord break", "image"]
-SHAPE = {"standard": "conic", "even asphere": "even", "odd asphere": "odd",
-         "Qbfs (type 0)": "qbfs",
-         "Qcon (type 1)": "qcon", "mirror": "conic", "stop": "conic", "coord break": "cb",
-         "image": "conic"}
-COLS = ["label", "type", "radius [mm]", "thickness [mm]", "material", "conic", "vary R",
-        "vary t", "norm. radius", "aspheric terms", "vary asph."]
-ASPHERIC = ("even", "odd", "qbfs", "qcon")
-TERMS_TIP = ("even asphere: r² coefficient, then u⁴, u⁶, … ;  odd asphere: u¹, u², u³, … ;  "
-             "Q types: Forbes coefficients.  u = r / norm. radius; space-separated")
-
-
-def _terms_text(s, p):
-    if s.shape not in ASPHERIC:
-        return ""
-    coef = [float(c) for c in np.asarray(p["coef"], float)]
-    if s.shape == "even":
-        coef = [float(p["a2"])] + coef
-    return " ".join(f"{c:.12g}" for c in coef)
-
-
-def _kind(s: Surface):
-    if s.shape == "cb":
-        return "coord break"
-    if s.interact == "reflect":
-        return "mirror"
-    if s.stop and s.interact == "none":
-        return "stop"
-    if s.interact == "none":
-        return "image"
-    return {"conic": "standard", "even": "even asphere", "odd": "odd asphere",
-            "qbfs": "Qbfs (type 0)",
-            "qcon": "Qcon (type 1)"}[s.shape]
-
-
-def _fmt_r(c):
-    return "inf" if abs(c) < 1e-12 else f"{1.0 / c:.12g}"
-
-
-def _parse_r(text):
-    t = text.strip().lower()
-    if t in ("", "inf", "infinity", "0"):
-        return 0.0
-    return 1.0 / float(t)
+APOD = [("none", "none"), ("cosine: cos(π/2 · a · ρ)ⁿ", "cosine"), ("Gaussian: exp(−g ρ²)",
+                                                                      "gaussian")]
 
 
 def _floats(text):
@@ -73,7 +30,8 @@ def _floats(text):
 
 
 class LensDataEditor(QtWidgets.QWidget):
-    """Edits an EngineDesign in place; emits `changed(design)` after Apply."""
+    """Edits an EngineDesign's specification and configurations; emits `changed(design)`
+    after Apply."""
 
     changed = Signal(object)
     convert_requested = Signal(object)
@@ -81,12 +39,11 @@ class LensDataEditor(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.design = None
-        self.rows = []  # source surface index per row (None: new)
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(4, 4, 4, 4)
         self.info = QtWidgets.QLabel("Select a design.")
         self.info.setWordWrap(True)
-        self.convert_btn = QtWidgets.QPushButton("Edit as surfaces (copy)")
+        self.convert_btn = QtWidgets.QPushButton("Edit as objects (copy)")
         self.convert_btn.clicked.connect(lambda: self.convert_requested.emit(self.design))
         self.convert_btn.hide()
         top = QtWidgets.QHBoxLayout()
@@ -94,7 +51,8 @@ class LensDataEditor(QtWidgets.QWidget):
         top.addWidget(self.convert_btn)
         v.addLayout(top)
 
-        form = QtWidgets.QHBoxLayout()
+        g = QtWidgets.QGroupBox("Specification")
+        f = QtWidgets.QGridLayout(g)
         self.epd = QtWidgets.QLineEdit()
         self.fields = QtWidgets.QLineEdit()
         self.fields.setToolTip("field angles x,y [deg] separated by ';'  e.g. 0,0; 0,14; 0,20")
@@ -108,39 +66,33 @@ class LensDataEditor(QtWidgets.QWidget):
         self.efl = QtWidgets.QLineEdit()
         self.efl.setToolTip("focal-length target [mm] (empty: none)")
         self.track = QtWidgets.QLineEdit()
-        for lab, w in (("EPD", self.epd), ("fields [deg]", self.fields),
-                       ("wavelengths [µm]", self.wls), ("weights", self.wlw),
-                       ("", self.quad_btn), ("EFL", self.efl), ("max track", self.track)):
-            if lab:
-                form.addWidget(QtWidgets.QLabel(lab))
-            form.addWidget(w, 2 if lab in ("fields [deg]", "wavelengths [µm]", "weights") else 1)
-        v.addLayout(form)
+        self.apod = QtWidgets.QComboBox()
+        for text, key in APOD:
+            self.apod.addItem(text, key)
+        self.apod.setToolTip("pupil amplitude apodization; ρ = normalized entrance-pupil radius")
+        self.apod_a = QtWidgets.QLineEdit("1")
+        self.apod_a.setToolTip("a in [0, 1] (1: zero amplitude at the rim)")
+        self.apod_n = QtWidgets.QLineEdit("2")
+        self.apod_n.setToolTip("exponent n (>= 1)")
+        self.apod_g = QtWidgets.QLineEdit("1")
+        self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
+        rows = [[("entrance pupil diameter [mm]", self.epd), ("fields [deg]", self.fields)],
+                [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
+                [("apodization", self.apod), ("a", self.apod_a), ("n", self.apod_n),
+                 ("g", self.apod_g)],
+                [("focal-length target [mm]", self.efl), ("max track [mm]", self.track)]]
+        for r, items in enumerate(rows):
+            c = 0
+            for lab, w in items:
+                if lab:
+                    f.addWidget(QtWidgets.QLabel(lab), r, c)
+                f.addWidget(w, r, c + 1)
+                c += 2
+        v.addWidget(g)
 
-        v.addWidget(QtWidgets.QLabel("Components (grouped from the surfaces below)"))
-        self.comps = QtWidgets.QTableWidget(0, 5)
-        self.comps.setHorizontalHeaderLabels(["component", "label", "surfaces", "power [1/m]",
-                                              "details"])
-        self.comps.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
-        self.comps.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.comps.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.comps.verticalHeader().setVisible(False)
-        v.addWidget(self.comps, 2)
-        v.addWidget(QtWidgets.QLabel("Surfaces"))
-        self.table = QtWidgets.QTableWidget(0, len(COLS))
-        self.table.setHorizontalHeaderLabels(COLS)
-        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-        self.table.verticalHeader().setDefaultSectionSize(24)
-        v.addWidget(self.table, 3)
-        row = QtWidgets.QHBoxLayout()
-        for text, fn in (("Insert surface", self.insert_row), ("Delete surface", self.delete_row)):
-            b = QtWidgets.QPushButton(text)
-            b.clicked.connect(fn)
-            row.addWidget(b)
-        row.addStretch(1)
-        v.addLayout(row)
-
-        v.addWidget(QtWidgets.QLabel("Configurations (operand columns: surface:parameter, "
-                                     "e.g. 6:t; wavelengths per configuration optional)"))
+        v.addWidget(QtWidgets.QLabel("Configurations: each operand column is an object "
+                                     "parameter the configurations override; wavelengths per "
+                                     "configuration optional"))
         self.ctable = QtWidgets.QTableWidget(0, 0)
         self.ctable.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         v.addWidget(self.ctable, 1)
@@ -160,86 +112,43 @@ class LensDataEditor(QtWidgets.QWidget):
         self._set_enabled(False)
 
     def _set_enabled(self, on):
-        for w in (self.table, self.ctable, self.apply_btn, self.epd, self.fields, self.wls,
-                  self.wlw, self.quad_btn, self.efl, self.track):
+        for w in (self.ctable, self.apply_btn, self.epd, self.fields, self.wls, self.wlw,
+                  self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
+                  self.apod_g):
             w.setEnabled(on)
 
     # ------------------------------------------------------------------ load
     def show_design(self, d):
         self.design = d
         if not isinstance(d, R.EngineDesign):
-            self.info.setText(f"{d.name}: a phase-first element design.  Edit a copy as a "
-                              "surface system to change surfaces, cement elements or add "
-                              "configurations.")
+            self.info.setText(f"{d.name}: a phase-first element design.  Edit a copy as "
+                              "objects to change it, cement elements or add configurations.")
             self.convert_btn.show()
             self._set_enabled(False)
-            self.table.setRowCount(0)
             self.ctable.setRowCount(0)
             return
         self.convert_btn.hide()
         self._set_enabled(True)
         self.info.setText(f"{d.name}  ({d.note})" if d.note else d.name)
-        prob, P, spec = d.problem, d.params, d.spec
+        prob, spec = d.problem, d.spec
         self.epd.setText(f"{spec.epd:.10g}")
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
         self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
         ww = spec.wl_weights
         self.wlw.setText("" if len(set(ww)) <= 1 else " ".join(f"{w:.8g}" for w in ww))
+        self.apod.setCurrentIndex([k for _, k in APOD].index(spec.apodization))
+        self.apod_a.setText(f"{spec.apod_a:g}")
+        self.apod_n.setText(f"{spec.apod_n:g}")
+        self.apod_g.setText(f"{spec.apod_g:g}")
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
-        free = d.free or {"s": [{} for _ in prob.system.surfaces]}
-        self.table.setRowCount(0)
-        self.rows = []
-        for i, (s, p) in enumerate(zip(prob.system.surfaces, P["s"])):
-            self._add_row(i, s, p, free["s"][i] if i < len(free["s"]) else {})
         self._load_configs()
-        self._load_components()
 
-    def _load_components(self):
-        from ..engine.components import rows
-
+    def _header(self, col, i, k):
         d = self.design
-        rs = rows(d.problem.system, d.params["s"])
-        self.comps.setRowCount(len(rs))
-        for r, row in enumerate(rs):
-            vals = [row["kind"], row["label"], row["surfaces"],
-                    "" if row["power"] is None else f"{row['power']:+.2f}",
-                    row["details"] + ("" if row["space"] is None else
-                                      f"   (space after {row['space']:.3f} mm)")]
-            for k, val in enumerate(vals):
-                self.comps.setItem(r, k, QtWidgets.QTableWidgetItem(val))
-
-    def selected_component(self):
-        r = self.comps.currentRow()
-        return r if r >= 0 else None
-
-    def _add_row(self, at, s: Surface, p, fr, src=None):
-        self.table.insertRow(at)
-        self.rows.insert(at, at if src is None else src)
-        self.table.setItem(at, 0, QtWidgets.QTableWidgetItem(s.label))
-        kind = QtWidgets.QComboBox()
-        kind.addItems(KINDS)
-        kind.setCurrentText(_kind(s))
-        self.table.setCellWidget(at, 1, kind)
-        cb = s.shape == "cb"
-        mat = s.material
-        if mat == "model":
-            mat = f"{float(p['nd']):.10g}/{float(p['vd']):.10g}"
-        vals = ["" if cb else _fmt_r(float(p["c"])), f"{float(p['t']):.12g}",
-                "" if s.interact != "refract" else ("" if mat == "air" else mat),
-                "" if cb else f"{float(p['k']):.12g}"]
-        for c, val in enumerate(vals, start=2):
-            self.table.setItem(at, c, QtWidgets.QTableWidgetItem(val))
-        asph = s.shape in ASPHERIC
-        self.table.setItem(at, 8, QtWidgets.QTableWidgetItem(f"{s.r_norm:g}" if asph else ""))
-        it = QtWidgets.QTableWidgetItem(_terms_text(s, p))
-        it.setToolTip(TERMS_TIP)
-        self.table.setItem(at, 9, it)
-        for c, key in ((6, "c"), (7, "t"), (10, "coef")):
-            it = QtWidgets.QTableWidgetItem()
-            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            it.setCheckState(Qt.Checked if fr.get(key) else Qt.Unchecked)
-            self.table.setItem(at, c, it)
+        it = QtWidgets.QTableWidgetItem(OB.param_label(d.problem.system, d.params["s"], i, k))
+        it.setData(Qt.UserRole, (i, k))
+        self.ctable.setHorizontalHeaderItem(col, it)
 
     def _load_configs(self):
         prob, P = self.design.problem, self.design.params
@@ -248,37 +157,24 @@ class LensDataEditor(QtWidgets.QWidget):
             for o in conf.overrides:
                 if o not in ops:
                     ops.append(o)
-        heads = ["name"] + [f"{i}:{k}" for i, k in ops] + ["wavelengths [µm]", "EFL"]
+        heads = ["name"] + [""] * len(ops) + ["wavelengths [µm]", "EFL"]
         self.ctable.setColumnCount(len(heads))
         self.ctable.setHorizontalHeaderLabels(heads)
+        for j, (i, k) in enumerate(ops, start=1):
+            self._header(j, i, k)
         self.ctable.setRowCount(len(prob.configs))
         for r, conf in enumerate(prob.configs):
             self.ctable.setItem(r, 0, QtWidgets.QTableWidgetItem(conf.name or f"{r + 1}"))
             for j, (i, k) in enumerate(ops, start=1):
-                key = EM.key_name(i, k)
-                v = P["mc"][r].get(key)
+                val = P["mc"][r].get(EM.key_name(i, k))
                 self.ctable.setItem(r, j, QtWidgets.QTableWidgetItem(
-                    "" if v is None else f"{float(v):.12g}"))
+                    "" if val is None else f"{float(val):.12g}"))
             wl = "" if conf.wavelengths is None else " ".join(f"{w:g}" for w in conf.wavelengths)
             self.ctable.setItem(r, len(ops) + 1, QtWidgets.QTableWidgetItem(wl))
             self.ctable.setItem(r, len(ops) + 2, QtWidgets.QTableWidgetItem(
                 "" if conf.efl is None else f"{conf.efl:g}"))
 
     # ------------------------------------------------------------------ edits
-    def insert_row(self):
-        if not self.design or not isinstance(self.design, R.EngineDesign):
-            return
-        at = max(self.table.currentRow(), 0)
-        s = Surface(label="new")
-        self._add_row(at, s, surface_params(s), {}, src=None)
-        self.rows[at] = None
-
-    def delete_row(self):
-        r = self.table.currentRow()
-        if r >= 0 and self.table.rowCount() > 2:
-            self.table.removeRow(r)
-            del self.rows[r]
-
     def add_config(self):
         r = self.ctable.rowCount()
         if self.ctable.columnCount() == 0:
@@ -295,22 +191,34 @@ class LensDataEditor(QtWidgets.QWidget):
         if r >= 0:
             self.ctable.removeRow(r)
 
-    def add_operand(self):
-        text, ok = QtWidgets.QInputDialog.getText(
-            self, "Add operand", "surface:parameter (parameter: t, c, k, dx, dy, tx, ty, tz, "
-            "nd, vd)", text="0:t")
-        if not ok or ":" not in text:
-            return
-        i, k = text.split(":")
-        i = int(i)
+    def operand_choices(self):
+        d = self.design
+        out = []
+        for o in OB.objects(d.problem.system, d.params["s"]):
+            for lab, i, k in OB.parameters(o, d.problem.system):
+                if k != "coef":
+                    out.append((f"{o.label or o.kind} {lab}", i, k))
+        return out
+
+    def add_operand(self, choice=None):
+        """A configuration operand: an object parameter overridden per configuration."""
+        choices = self.operand_choices()
+        if choice is None:
+            items = [c[0] for c in choices]
+            item, ok = QtWidgets.QInputDialog.getItem(self, "Add operand", "Parameter:", items,
+                                                      0, False)
+            if not ok:
+                return
+            choice = choices[items.index(item)][1:]
+        i, k = choice
         if self.ctable.columnCount() == 0:
             self.add_config()
         col = self.ctable.columnCount() - 2  # before wavelengths and EFL
         self.ctable.insertColumn(col)
-        self.ctable.setHorizontalHeaderItem(col, QtWidgets.QTableWidgetItem(f"{i}:{k.strip()}"))
-        base = self.design.params["s"][i][k.strip()] if i < len(self.design.params["s"]) else 0
+        self._header(col, i, k)
+        base = self.design.params["s"][i][k]
         for r in range(self.ctable.rowCount()):
-            self.ctable.setItem(r, col, QtWidgets.QTableWidgetItem(f"{float(base):.6g}"))
+            self.ctable.setItem(r, col, QtWidgets.QTableWidgetItem(f"{float(base):.10g}"))
 
     # ------------------------------------------------------------------ apply
     def spectral_quadrature(self):
@@ -325,102 +233,33 @@ class LensDataEditor(QtWidgets.QWidget):
         self.wlw.setText(" ".join(f"{x:.8g}" for x in w))
 
     def build(self):
-        """(problem, params, spec, free) from the tables."""
+        """(problem, params, spec, free) from the tables (the objects are unchanged)."""
         d = self.design
-        old_S, old_P = d.problem.system.surfaces, d.params["s"]
-        S, P, free_s = [], [], []
-        n = self.table.rowCount()
-        for r in range(n):
-            src = self.rows[r]
-            base = old_S[src] if src is not None else Surface()
-            bp = old_P[src] if src is not None else surface_params(base)
-            kind = self.table.cellWidget(r, 1).currentText()
-            label = (self.table.item(r, 0).text() if self.table.item(r, 0) else "")
-            txt = [(self.table.item(r, c).text() if self.table.item(r, c) else "")
-                   for c in range(2, 6)]
-            shape = SHAPE[kind]
-            interact = {"mirror": "reflect", "stop": "none", "image": "none",
-                        "coord break": "none"}.get(kind, "refract")
-            mat_text = txt[2].strip()
-            prev_mat = S[-1].material if S else "air"
-            vals = {}
-            if interact == "refract":
-                if "/" in mat_text:
-                    nd, vd = (float(x) for x in mat_text.split("/"))
-                    material, vals = "model", {"nd": nd, "vd": vd}
-                else:
-                    material = mat_text or "air"
-            else:
-                material = prev_mat
-            terms = []
-            if shape in ASPHERIC:
-                terms = _floats(self.table.item(r, 9).text() if self.table.item(r, 9) else "")
-            a2 = terms.pop(0) if shape == "even" and terms else 0.0
-            rn_text = self.table.item(r, 8).text().strip() if self.table.item(r, 8) else ""
-            r_norm = float(rn_text) if rn_text and shape in ASPHERIC else base.r_norm
-            s = dataclasses.replace(
-                base, shape=shape, interact=interact, material=material, label=label,
-                stop=(kind == "stop") or (base.stop and kind not in ("image", "coord break")
-                                          and interact != "none"),
-                n_terms=len(terms), r_norm=r_norm, cb_order=base.cb_order)
-            if r == n - 1:
-                s = dataclasses.replace(s, interact="none", stop=False)
-            p = surface_params(s)
-            for k_, v_ in bp.items():
-                if k_ in p and np.shape(p[k_]) == np.shape(v_):
-                    p[k_] = v_
-            if shape != "cb":
-                p["c"] = jnp.asarray(_parse_r(txt[0]))
-                p["k"] = jnp.asarray(float(txt[3] or 0.0))
-            p["t"] = jnp.asarray(float(txt[1] or 0.0))
-            if shape in ASPHERIC:
-                p["coef"] = jnp.asarray(terms, float)
-                p["a2"] = jnp.asarray(a2)
-            for k_, v_ in vals.items():
-                p[k_] = jnp.asarray(v_)
-            if s.medium == "catalog" and (src is None or base.material != material):
-                from ..engine.materials import disp
-
-                p["disp"] = jnp.asarray(disp(material))  # a new glass: its data
-            S.append(s)
-            P.append(p)
-            fr = {}
-            if self.table.item(r, 6).checkState() == Qt.Checked and shape != "cb":
-                fr["c"] = True
-            if self.table.item(r, 7).checkState() == Qt.Checked and r < n - 1:
-                fr["t"] = True
-            if self.table.item(r, 10).checkState() == Qt.Checked and s.n_terms:
-                fr["coef"] = True
-            if material == "model":
-                fr["nd"] = fr["vd"] = True
-            free_s.append(fr)
-        stops = [i for i, s in enumerate(S) if s.stop]
-        if len(stops) != 1:
-            raise ValueError(f"exactly one stop is needed (found {len(stops)})")
-        system = System(tuple(S), d.problem.system.z_launch)
-
-        # configurations
-        heads = [self.ctable.horizontalHeaderItem(c).text()
-                 for c in range(self.ctable.columnCount())]
-        ops = [h for h in heads if ":" in h]
+        n_col = self.ctable.columnCount()
+        keys = {c: self.ctable.horizontalHeaderItem(c).data(Qt.UserRole) for c in range(n_col)
+                if self.ctable.horizontalHeaderItem(c) is not None}
+        heads = [self.ctable.horizontalHeaderItem(c).text() if self.ctable.horizontalHeaderItem(c)
+                 else "" for c in range(n_col)]
         configs, mc = [], []
         for r in range(self.ctable.rowCount()):
             cell = lambda c: (self.ctable.item(r, c).text().strip()
                               if self.ctable.item(r, c) else "")
             over, vals = [], {}
-            for h in ops:
-                c = heads.index(h)
-                if cell(c):
-                    i, k = h.split(":")
+            for c, key in keys.items():
+                if key and cell(c):
+                    i, k = key
                     over.append((int(i), k))
                     vals[EM.key_name(int(i), k)] = jnp.asarray(float(cell(c)))
             wl = _floats(cell(heads.index("wavelengths [µm]"))) if "wavelengths [µm]" in heads \
                 else []
             efl = cell(heads.index("EFL")) if "EFL" in heads else ""
-            configs.append(EM.Config(name=cell(0), overrides=tuple(over),
-                                     wavelengths=tuple(wl) or None,
-                                     wl_weights=(1.0,) * len(wl) if wl else None,
-                                     efl=float(efl) if efl else None))
+            base = d.problem.configs[r] if r < len(d.problem.configs) else EM.Config()
+            same_wl = base.wavelengths is not None and tuple(wl) == tuple(base.wavelengths)
+            configs.append(dataclasses.replace(
+                base, name=cell(0), overrides=tuple(over), wavelengths=tuple(wl) or None,
+                wl_weights=(base.wl_weights if same_wl else (1.0,) * len(wl)) if wl else None,
+                efl=float(efl) if efl else None,
+                fixed=tuple(x for x in base.fixed if x in over)))
             mc.append(vals)
         if not configs:
             configs, mc = [EM.Config()], [{}]
@@ -428,24 +267,29 @@ class LensDataEditor(QtWidgets.QWidget):
                        for f in self.fields.text().split(";") if f.strip())
         wls = tuple(_floats(self.wls.text())) or (0.5875618,)
         ww = tuple(_floats(self.wlw.text()))
-        spec = Spec(epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
-                    wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls))
+        spec = dataclasses.replace(
+            d.spec, epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
+            wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls),
+            field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,
+            ref=None if len(wls) != len(d.spec.wavelengths) else d.spec.ref,
+            apodization=self.apod.currentData(), apod_a=float(self.apod_a.text() or 1),
+            apod_n=float(self.apod_n.text() or 2), apod_g=float(self.apod_g.text() or 1))
         t = d.problem.targets
         targets = dataclasses.replace(
             t, efl=float(self.efl.text()) if self.efl.text().strip() else None,
             max_track=float(self.track.text()) if self.track.text().strip() else None)
-        same = len(system.surfaces) == len(d.problem.system.surfaces)
-        prob = EM.Problem(system, tuple(configs), targets, merit=d.problem.merit,
-                          pickups=d.problem.pickups if same else ())
-        params = {"s": P, "mc": mc}
-        free = {"s": free_s, "mc": [{k: True for k in m} for m in mc]}
+        prob = dataclasses.replace(d.problem, configs=tuple(configs), targets=targets)
+        params = {"s": d.params["s"], "mc": mc}
+        free = d.free
+        if free is not None:
+            free = {"s": free["s"], "mc": [{k: True for k in m} for m in mc]}
         return prob, params, spec, free
 
     def apply(self):
         try:
             prob, params, spec, free = self.build()
         except Exception as e:  # noqa: BLE001 - shown to the user
-            QtWidgets.QMessageBox.warning(self, "Lens data", str(e))
+            QtWidgets.QMessageBox.warning(self, "System", str(e))
             return
         d = self.design
         d.problem, d.params, d.spec, d.free = prob, params, spec, free

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PySide6.QtCore import Qt
 
 from novaoptics import continuation as C
 from novaoptics import progress
@@ -85,37 +86,69 @@ def test_window_smoke():
     app.processEvents()
 
 
-@needs_results
-def test_lens_data_editor_round_trip():
+def test_system_and_object_editors():
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6 import QtWidgets
 
-    from novaoptics.engine import design as ED
+    from novaoptics.engine import Builder
+    from novaoptics.engine import Spec as ESpec
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import objects as OB
     from novaoptics.gui.lensdata import LensDataEditor
+    from novaoptics.gui.objects import ObjectEditor
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    d = R.engine_from_design(R.from_json(json.loads(RESULTS.read_text())[1]))
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=1 / 40.0, t=4.0, material="N-BK7", label="L1 front")
+    b.add(c=-1 / 200.0, t=40.0, label="L1 rear")
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    d = R.EngineDesign("t", prob, EM.make_params(prm, prob),
+                       ESpec(epd=8.0, fields=((0.0, 0.0), (0.0, 3.0)), wavelengths=(0.55,),
+                             wl_weights=(1.0,)))
+    # system tab: a configuration operand named after the object parameter
     w = LensDataEditor()
     w.show_design(d)
-    prob, params, spec, free = w.build()
-    assert prob.system == d.problem.system
-    assert spec.fields == d.spec.fields and spec.wavelengths == pytest.approx(d.spec.wavelengths)
-    assert ED.mean_wfe(prob, params, spec) == pytest.approx(ED.mean_wfe(d.problem, d.params,
-                                                                        d.spec), rel=1e-9)
-    # a zoom-like operand: the back focal distance per configuration (the table starts
-    # with the design's one configuration)
-    assert w.ctable.rowCount() == 1
     w.add_config()
-    col = 1
-    w.ctable.insertColumn(col)
-    w.ctable.setHorizontalHeaderItem(col, QtWidgets.QTableWidgetItem("6:t"))
-    for r, v in enumerate(("40.5", "40.7")):
-        w.ctable.setItem(r, col, QtWidgets.QTableWidgetItem(v))
-    prob, params, spec, free = w.build()
-    assert [c.overrides for c in prob.configs] == [((6, "t"),), ((6, "t"),)]
-    assert float(params["mc"][1]["6:t"]) == pytest.approx(40.7)
-    w.close()
+    w.add_operand((2, "t"))
+    assert w.ctable.horizontalHeaderItem(1).text() == "L1 gap after"
+    w.ctable.item(1, 1).setText("41")
+    w.apod.setCurrentIndex(1)
+    prob2, params, spec, free = w.build()
+    assert [c.overrides for c in prob2.configs] == [((2, "t"),), ((2, "t"),)]
+    assert float(params["mc"][1]["2:t"]) == pytest.approx(41.0)
+    assert spec.apodization == "cosine" and prob2.system == prob.system
+    # objects: add a mirror after the lens, tilt it, vary its radius
+    ed = ObjectEditor()
+    ed.show_design(d)
+    assert ed.table.rowCount() == 3
+    ed.table.setCurrentCell(1, 0)
+    ed._add("mirror")
+    assert [o.kind for o in OB.objects(d.problem.system, d.params["s"])] == \
+        ["stop", "lens", "mirror", "image"]
+    ed.table.setCurrentCell(2, 0)
+    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
+    r_tilt = rows.index("tilt x [deg]")
+    ed.props.item(r_tilt, 1).setText("10")
+    assert OB.pose_values(d.problem, d.params, 2)[1]["tx"] == pytest.approx(10.0)
+    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
+    r_R = rows.index("R [mm]")
+    ed.props.item(r_R, 1).setText("-200")
+    m = OB.objects(d.problem.system, d.params["s"])[2]
+    assert float(d.params["s"][m.first]["c"]) == pytest.approx(-1 / 200)
+    assert ed.props.item(r_R, 2).checkState() == Qt.Checked  # variable by default
+    ed.props.item(r_R, 2).setCheckState(Qt.Unchecked)
+    assert "c" not in d.free["s"][m.first]
+    ed.props.item(r_R, 2).setCheckState(Qt.Checked)
+    assert d.free["s"][m.first]["c"]
+    ed._remove()
+    assert len(OB.objects(d.problem.system, d.params["s"])) == 3
+    for x in (w, ed):
+        x.close()
+        x.deleteLater()
     app.processEvents()
 
 

@@ -37,6 +37,7 @@ from .. import progress  # noqa: E402
 from ..continuation import PATTERNS  # noqa: E402
 from . import runner as R  # noqa: E402
 from .lensdata import LensDataEditor  # noqa: E402
+from .objects import ObjectEditor  # noqa: E402
 from .meriteditor import MeritEditor  # noqa: E402
 
 ARCH_NOTES = {"+-+": "Cooke-like", "-++": "negative front", "++-": "telephoto-like",
@@ -301,7 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_stop = m.addAction("&Stop", self.stop_run)
         self.act_stop.setShortcut("Ctrl+.")
         m = self.menuBar().addMenu("&Design")
-        m.addAction("Edit as &surfaces (copy)", lambda: self.edit_as_surfaces())
+        m.addAction("Edit as &objects (copy)", lambda: self.edit_as_surfaces())
         m.addSeparator()
         m.addAction("&Optimize", self.optimize_selected)
         m.addAction("&Add an element", self.add_element_selected)
@@ -442,6 +443,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_tabs(self):
         self.tabs = QtWidgets.QTabWidget()
+        split = QtWidgets.QSplitter(Qt.Vertical)
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -468,7 +470,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.layout_config.currentIndexChanged.connect(self._config_changed)
         row.addWidget(self.layout_config)
         lay.addLayout(row)
-        self.tabs.addTab(w, "Layout")
+        split.addWidget(w)
+        self.objecteditor = ObjectEditor()
+        self.objecteditor.changed.connect(self._lensdata_changed)
+        self.objecteditor.convert_requested.connect(self.edit_as_surfaces)
+        split.addWidget(self.objecteditor)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setSizes([500, 400])
+        self.tabs.addTab(split, "Layout")
 
         self.merit_plot = PlotPanel((9, 4))
         self.tabs.addTab(self.merit_plot, "Merit")
@@ -538,7 +548,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lensdata = LensDataEditor()
         self.lensdata.changed.connect(self._lensdata_changed)
         self.lensdata.convert_requested.connect(self.edit_as_surfaces)
-        self.tabs.addTab(self.lensdata, "Lens data")
+        self.tabs.addTab(self.lensdata, "System")
         self.meriteditor = MeritEditor()
         self.meriteditor.applied.connect(lambda d: self.status.setText(
             f"merit function of {d.name} applied"))
@@ -773,6 +783,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_wavelengths(d)
         self._refresh_analysis()
         self.lensdata.show_design(d)
+        self.objecteditor.show_design(d)
         self.meriteditor.show_design(d)
 
     # ------------------------------------------------------------------ image analysis
@@ -1008,7 +1019,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else d
         if e is not d:
             self.add_design(e)
-        self.tabs.setCurrentWidget(self.lensdata)
+        self.tabs.setCurrentIndex(0)
 
     def _action(self, label, fn):
         """Run fn() -> EngineDesign in the background; the result is added as a design."""
@@ -1112,8 +1123,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                               "component in this design.")
             return None
         items = [f"{k}: {c.kind} {c.label} (surfaces {c.start}-{c.end})" for k, c in comps]
-        pre = self.lensdata.selected_component()
-        cur = next((i for i, (k, _) in enumerate(comps) if k == pre), 0)
+        pre = self.objecteditor.selected_surface()
+        cur = next((i for i, (_, c) in enumerate(comps) if c.start <= (pre or -1) <= c.end), 0)
         item, ok = QtWidgets.QInputDialog.getItem(self, title, "Component:", items, cur, False)
         return comps[items.index(item)][0] if ok else None
 
@@ -1184,7 +1195,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def job():
             try:
                 R.evaluate_engine(d)
-                self.bridge.log.emit(f"lens data of {d.name} applied")
+                self.bridge.log.emit(f"changes to {d.name} applied")
             except Exception:  # noqa: BLE001
                 self.bridge.log.emit(traceback.format_exc())
             self.bridge.refresh.emit(d)

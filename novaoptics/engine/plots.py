@@ -226,10 +226,17 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
 
             pts, loc = jax.vmap(per_field)(fields)
             sd = jnp.sqrt(jnp.max(loc[..., 0] ** 2 + loc[..., 1] ** 2, axis=(0, 1))) * 1.02
+            # the part of each surface the rays use (an off-axis section, not its parent)
+            lo = jnp.min(loc[..., 1], axis=(0, 1))
+            hi = jnp.max(loc[..., 1], axis=(0, 1))
+            centered = jnp.abs(lo + hi) < 0.2 * (hi - lo) + 1e-9
+            pad = 0.02 * (hi - lo) + 1e-3
+            lo = jnp.where(centered, -sd, lo - pad)
+            hi = jnp.where(centered, sd, hi + pad)
             curves = []
             for i, s in enumerate(system.surfaces):
                 O, R = fr[i]
-                y = jnp.linspace(-1.0, 1.0, n_pts) * jnp.maximum(sd[i], 1e-3)
+                y = lo[i] + (hi[i] - lo[i]) * jnp.linspace(0.0, 1.0, n_pts)
                 if s.shape == "cb":
                     z = jnp.zeros_like(y)
                 else:
@@ -289,7 +296,7 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
             ax.plot(c[[-1, -1], 2], [c[-1, 1] * 1.05, c[-1, 1] * 1.6], color=INK, lw=1.5)
         if s.phase and np.any(np.abs(np.asarray(surfs[i]["pcoef"])) > 1e-9):
             ax.plot(c[:, 2], c[:, 1], color=PHASE, lw=1.8, ls=(0, (2, 1.5)))
-    hi = np.max(np.abs(pts[:, :, -1, 1])) * 1.15 + 1e-3
+    hi = np.max(np.abs((pts[:, :, -1, :] - O_img) @ R_img[:, 1])) * 1.15 + 1e-3  # along the image
     yy = np.array([-hi, hi])
     ax.plot(O_img[2] + R_img[2, 1] * yy, O_img[1] + R_img[1, 1] * yy, color=INK, lw=1.0)
     ax.set_aspect("equal")

@@ -343,6 +343,14 @@ def from_text(text):
 
 # --------------------------------------------------------------------------- export
 
+def _euler_xyz(R):
+    """Angles (deg) with R = Rx(a) Ry(b) Rz(c) (Zemax coordinate break, order 0)."""
+    b = np.arcsin(np.clip(R[0, 2], -1.0, 1.0))
+    a = np.arctan2(-R[1, 2], R[2, 2])
+    c = np.arctan2(-R[0, 1], R[0, 0])
+    return np.degrees([a, b, c])
+
+
 def to_text(system, params, spec: Spec, name="NovaOptics design"):
     """Sequential .zmx text (lens units mm) for a single-configuration engine system."""
     L = ["VERS 190513 80 123457 L123457", "MODE SEQ", f"NAME {name}", "PFIL 0 0 0",
@@ -355,13 +363,40 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
         L.append(f"WAVM {k} {w:.10g} {wt:.10g}")
     L.append(f"PWAV {spec.iref + 1}")
     L += ["SURF 0", "  TYPE STANDARD", "  CURV 0.0", "  DISZ INFINITY"]
-    for i, (s, p) in enumerate(zip(system.surfaces, params), start=1):
-        L.append(f"SURF {i}")
+    fr = None
+    if any(s.shape == "cb" and s.cb_order > 1 for s in system.surfaces):
+        from .system import frames
+
+        fr = [(np.asarray(O, float), np.asarray(R, float)) for O, R in frames(params, system)]
+    num = 0
+    for i, (s, p) in enumerate(zip(system.surfaces, params)):
+        num += 1
+        t = float(p["t"])
+        if s.shape == "cb" and s.cb_order > 1:
+            # object placement: the equivalent standard break(s) from the frames
+            if i:
+                O0, R0 = fr[i - 1]
+                O0 = O0 + R0[:, 2] * float(params[i - 1]["t"])
+            else:
+                O0, R0 = np.zeros(3), np.eye(3)
+            O1, R1 = fr[i]
+            dx, dy, dz = R0.T @ (O1 - O0)
+            a, b, c = _euler_xyz(R0.T @ R1)
+            if abs(dz) > 1e-12:  # an axial shift: a plain break moving along z first
+                L += [f"SURF {num}", "  TYPE COORDBRK", f"  DISZ {dz:.12g}"]
+                num += 1
+            L += [f"SURF {num}", "  TYPE COORDBRK"]
+            if s.label:
+                L.append(f'  COMM "{s.label}"')
+            for k, v in enumerate((dx, dy, a, b, c), start=1):
+                L.append(f"  PARM {k} {float(v):.12g}")
+            L += ["  PARM 6 0", f"  DISZ {t:.12g}"]
+            continue
+        L.append(f"SURF {num}")
         if s.label:
             L.append(f'  COMM "{s.label}"')
         if s.stop:
             L.append("  STOP")
-        t = float(p["t"])
         if s.shape == "cb":
             L.append("  TYPE COORDBRK")
             for k, key in enumerate(("dx", "dy", "tx", "ty", "tz"), start=1):

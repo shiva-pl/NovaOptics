@@ -39,10 +39,10 @@ class MeritEditor(QtWidgets.QWidget):
         self.contrib = None
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(4, 4, 4, 4)
-        self.info = QtWidgets.QLabel("Select a surface design (Design → Edit as surfaces).")
+        self.info = QtWidgets.QLabel("Select a surface design (Design → Edit as objects).")
         v.addWidget(self.info)
 
-        g = QtWidgets.QGroupBox("Performance: RMS wavefront error")
+        g = QtWidgets.QGroupBox("Performance")
         g.setCheckable(True)
         g.setChecked(True)
         self.default_box = g
@@ -72,7 +72,16 @@ class MeritEditor(QtWidgets.QWidget):
         self.spot = QtWidgets.QCheckBox("ray errors too")
         self.dweight = QtWidgets.QLineEdit("1")
         self.dweight.setMaximumWidth(60)
-        for lab, w in (("reference", self.reference), ("wavelengths", self.waves),
+        self.target = QtWidgets.QComboBox()
+        self.target.addItems(["point focus (RMS wavefront)", "ring focus (axicon)"])
+        self.target.setToolTip("ring focus: radial and azimuthal ray errors about a ring "
+                               "around the chief ray")
+        self.ring_radius = QtWidgets.QLineEdit("")
+        self.ring_radius.setPlaceholderText("free")
+        self.ring_radius.setToolTip("ring radius [mm] (empty: the bundle's own mean radius)")
+        self.ring_radius.setMaximumWidth(80)
+        for lab, w in (("target", self.target), ("ring radius [mm]", self.ring_radius),
+                       ("reference", self.reference), ("wavelengths", self.waves),
                        ("rings", self.rings), ("arms", self.arms), ("", self.spot),
                        ("weight", self.dweight)):
             if lab:
@@ -129,7 +138,7 @@ class MeritEditor(QtWidgets.QWidget):
         self.design = d
         if not isinstance(d, R.EngineDesign):
             self.info.setText(f"{d.name}: an element design; its merit is the pipeline's. Use "
-                              "Design → Edit as surfaces to give it a merit function.")
+                              "Design → Edit as objects to give it a merit function.")
             self.setEnabled(False)
             return
         self.setEnabled(True)
@@ -158,6 +167,8 @@ class MeritEditor(QtWidgets.QWidget):
         self.arms.setValue(dm.arms)
         self.spot.setChecked(dm.spot)
         self.dweight.setText(f"{dm.weight:g}")
+        self.target.setCurrentIndex(1 if dm.target == "ring" else 0)
+        self.ring_radius.setText("" if dm.ring_radius is None else f"{dm.ring_radius:g}")
         n = len(self.design.problem.configs) if self.design is not None else None
         self.dm_info.setText(dm.describe(n))
         self.dm_reset.setVisible(dm.fields is not None or dm.weights is not None)
@@ -306,7 +317,10 @@ class MeritEditor(QtWidgets.QWidget):
             self._dm, reference="centroid" if self.reference.currentIndex() == 0 else "chief",
             wavelengths=(self._dm.wavelengths if wl == 2 else "own" if wl == 1 else "all"),
             rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
-            weight=float(self.dweight.text() or 1))
+            weight=float(self.dweight.text() or 1),
+            target="ring" if self.target.currentIndex() == 1 else "point",
+            ring_radius=float(self.ring_radius.text()) if self.ring_radius.text().strip()
+            else None)
 
     def merit_function(self):
         dm = self._default() if self.default_box.isChecked() else None

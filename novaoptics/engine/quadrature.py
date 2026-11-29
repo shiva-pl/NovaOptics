@@ -37,6 +37,18 @@ def pupil(rings, arms, phase=0.0):
     return px, py, wt
 
 
+def apodize(spec, px, py, wt):
+    """Quadrature weights times the pupil intensity of the spec's apodization (the same
+    total weight): wavefront statistics weighted by where the light is."""
+    if getattr(spec, "apodization", "none") == "none":
+        return wt
+    import jax.numpy as jnp
+
+    a2 = spec.amplitude(jnp.sqrt(px * px + py * py)) ** 2
+    w = wt * a2
+    return w * (jnp.sum(wt) / jnp.sum(w))
+
+
 def fields_equal_area(max_field, n):
     return np.sqrt(np.linspace(0.0, max_field**2, n))
 

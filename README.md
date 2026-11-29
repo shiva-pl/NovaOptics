@@ -587,7 +587,29 @@ EFFL, AXCL, CENX/CENY, RAIN, MAXX/MINN/DIFF, the mechanical bounds CTGT/CTLT,
 MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT/DMGT, and **CWPV**, the centroid wander across
 the configurations: for every field, the image centroid in each configuration (at its
 own wavelengths) minus its mean over the configurations, and the peak-to-valley of these
-deviations over all fields. CWPV needs no rows to work on. Your own operands go in a
+deviations over all fields. CWPV needs no rows to work on.
+
+**Asphere operands.** ASIN (smallest tangential curvature across the clear aperture,
+signed by the vertex curvature: below 0 there is an inflection point), ASCR (largest
+rate of change of the tangential curvature, |dκ_t/dr|) and ASTI, a single
+testability index for a sub-aperture interferometer with a spherical transmission
+sphere (no null optics). At caps along the meridian, the transmission sphere (F-number
+F, focal length f) focused at the local center of curvature covers a cap of diameter
+D = |R_local| / F (at most the clear aperture); an exact best-fit sphere is fitted over
+the cap (piston, tilts and curvature in the cap's normal frame) and its departure d,
+double-passed, makes the fringes. The fringe load of a cap is its peak fringe density
+times D, (2/λ) max|∇d| D: the fringes across the sub-aperture at that density, which
+the camera has to resolve. ASTI = max over the caps of (load / max fringes), or of
+|R_local| / f for a convex cap (the transmission sphere must reach its center of
+curvature): ≤ 1 is testable. *max fringes* is the calibration against a real
+instrument (about half the pixels across the sub-aperture image for an ideal one, less
+in practice). For a 24 mm F/1 paraboloid (R 50) and an F/3.3 sphere the worst cap
+carries 170 fringes; a k = −0.5 ellipse half that.
+
+**Ring focus.** The performance block can target a ring instead of a point (axicons,
+odd aspheres with an r¹ term): the radial and azimuthal ray errors about a ring of
+given radius around the chief ray (or about the bundle's own mean radius). RING and
+RINW give the ring's mean radius and RMS radial width as operands. Your own operands go in a
 file loaded in the editor (`examples/zemax_operands.py` is a template):
 
 ```python
@@ -699,10 +721,22 @@ tracers agree to 1e-14 mm on all four example designs.
 * **Interactions:** one law for refraction, reflection and phase,
   `tangential(n'd') = tangential(n d) + ∇W`. Misses, total internal reflection and
   evanescent orders are flagged, never NaN.
-* **Geometry:** coordinate breaks (decenter/tilt, either order) and signed thicknesses
-  after mirrors, as in common lens design programs; 2-D fields; chief-ray aiming to an
+* **Geometry:** objects are placed along the beam axis (at a distance after the
+  previous object, optionally decentered and tilted about their vertex) or in global
+  coordinates (position and rotation). After a tilted lens the axis continues where it
+  was; after a mirror it is the reflected beam, taken where the incoming axis meets
+  the mirror surface, so distances after mirrors stay positive and an off-axis
+  paraboloid section (a decentered parent) folds its axis through the parent focus.
+  The placements are hidden coordinate breaks the tracer differentiates like any other
+  parameter (`Builder.pose / place / ret / fold`); imported Zemax coordinate breaks
+  (either order, signed thicknesses after mirrors) are kept as they are, and .zmx
+  export writes the placements as standard breaks. 2-D fields; chief-ray aiming to an
   aiming point on the stop, so off-axis apertures of coaxial parents work. The aiming
   is differentiated implicitly.
+* **Apodization** (`Spec.apodization`): pupil amplitude cos(π/2 · a · ρ)ⁿ (a in [0, 1],
+  n ≥ 1) or exp(−g ρ²), ρ the normalized entrance-pupil radius. It shapes the FFT and
+  Rayleigh–Sommerfeld PSFs (and so the MTF; Strehl is relative to the apodized perfect
+  pupil) and weights the wavefront RMS of the merit by the pupil intensity.
 * **Analysis** (`engine.analysis`): OPD maps; spot diagrams with RMS, GEO and Airy
   radius; FFT PSF (polychromatic, with Strehl ratio), sampled from the real image-space
   direction cosines; and sagittal/tangential MTF against the diffraction limit. These
@@ -763,7 +797,18 @@ trajectory (one line per architecture while running), **Performance** compares t
 selected designs on a dense field grid (RMS wavefront error, spot, AD field curves,
 distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of the
 selected design at a chosen field, and **Prescription** and **Log** show the details. **Stop** takes
-effect within one optimizer step. Designs can be saved and reopened as JSON, including
+effect within one optimizer step.
+
+Surface designs are edited as **objects** under the layout: a table of the lenses,
+mirrors, the stop and the image, and the selected object's parameters (radii, conics,
+shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
+the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup:
+scale × another parameter + offset). *Add lens* / *Add mirror* insert an object after
+the selected one (a lens splits the space, a mirror folds the beam); *Remove* takes one
+out; references to surfaces (configuration operands, solves, merit rows) follow. The
+**System** tab holds the specification (pupil, fields, wavelengths and weights,
+apodization, targets) and the configurations, whose operands are object parameters.
+Surface-by-surface data is used only for Zemax files. Designs can be saved and reopened as JSON, including
 their layout and catalog, and figures can be exported.
 
 ![GUI during a run](docs/gui_live_morph.png)
@@ -792,7 +837,8 @@ novaoptics/
   plot.py          layouts, film strips, merit trajectory, performance plots
   progress.py      snapshot listeners and cooperative cancel (for front ends)
   gui/runner.py    Qt-free run options, jobs, evaluation, JSON save/load
-  gui/app.py       PySide6 main window; gui/lensdata.py lens data / configuration editor;
+  gui/app.py       PySide6 main window; gui/objects.py object editor (under the layout);
+                   gui/lensdata.py system editor (specification, configurations);
                    gui/meriteditor.py merit function editor
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
@@ -802,7 +848,8 @@ novaoptics/
                    dematerialize, glass snap, per-wavelength focus), zmx.py,
                    meritfn.py (merit functions, Zemax operands), operands.py (registry),
                    oplib.py (standard operands), quadrature.py (pupil, field, spectrum),
-                   rs.py (Rayleigh-Sommerfeld PSF)
+                   rs.py (Rayleigh-Sommerfeld PSF), objects.py (native objects:
+                   placement, add / remove, vary flags, solves)
   polar.py         polar <-> cartesian image resampling
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures

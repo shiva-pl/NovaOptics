@@ -15,6 +15,18 @@ follow common lens design programs:
   for all following surfaces.  With
   order 0 it decenters then tilts (x, y, z); with order 1 it tilts (z, y, x) then
   decenters, which undoes an order-0 break with the opposite values.
+  Native objects are placed with four more kinds (cb_order), which the object layer
+  inserts and the user never edits as surfaces:
+    2  pose: decenter and tilt the object relative to the beam axis (as order 0),
+       remembering the axis;
+    4  global pose: put the object at (dx, dy, dz) with the rotation Rx(tx) Ry(ty)
+       Rz(tz) in global coordinates, remembering the axis;
+    3  return (`order` = index of its pose break): back on the remembered axis, at the
+       depth of the current point projected onto it (after a decentered / tilted lens);
+    5  fold (`order` = index of its pose break, right after a mirror): the remembered
+       axis reflected at the point where it meets the mirror surface, z along the
+       reflected beam (so distances after a mirror stay positive; for an off-axis
+       paraboloid the reflected axis passes through the parent focus).
 * Shapes: "conic" (c, k), "even" (conic + a2 r^2 + sum coef_j u^(2j+4)), "odd" (conic +
   sum coef_j u^(j+1), j = 0 .., all powers from u^1, as Zemax's odd asphere), "qbfs"
   (Forbes type 0), "qcon" (Forbes type 1), with u = r / r_norm.  See qpoly.py.
@@ -80,6 +92,22 @@ class Spec:
     wl_weights: tuple = (1.0, 1.0, 1.0)
     field_weights: tuple = None
     ref: int = None  # index of the reference wavelength (default: middle)
+    # pupil apodization (amplitude, rho = normalized entrance-pupil radius):
+    #   "cosine"   cos(pi/2 a rho)^n, a in [0, 1] (1: zero at the rim), n >= 1
+    #   "gaussian" exp(-g rho^2)
+    apodization: str = "none"
+    apod_a: float = 1.0
+    apod_n: float = 2.0
+    apod_g: float = 1.0
+
+    def amplitude(self, rho):
+        """Pupil amplitude at normalized radius rho (numpy or jax arrays)."""
+        if self.apodization == "cosine":
+            c = jnp.cos(0.5 * jnp.pi * self.apod_a * jnp.clip(rho, 0.0, 1.0))
+            return jnp.maximum(c, 0.0) ** self.apod_n
+        if self.apodization == "gaussian":
+            return jnp.exp(-self.apod_g * rho * rho)
+        return jnp.ones_like(rho)
 
     @property
     def iref(self):
@@ -115,7 +143,8 @@ class System:
 
 # sd: a fixed semi-diameter [mm] (0: automatic, from the rays), used by edge-thickness and
 # diameter operands
-KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd")
+KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd",
+        "dz")
 
 
 def surface_params(s: Surface, **values):
@@ -153,18 +182,49 @@ def frames(params, system: System):
     O = jnp.zeros(3)
     R = jnp.eye(3)
     out = []
-    for s, p in zip(system.surfaces, params):
+    axis = {}  # pose break index -> the beam axis frame in front of it
+    ez = jnp.array([0.0, 0.0, 1.0])
+    for i, (s, p) in enumerate(zip(system.surfaces, params)):
         if s.shape == "cb":
             dec = jnp.array([p["dx"], p["dy"], 0.0])
-            if s.cb_order == 0:
+            tilt = _rot(0, p["tx"]) @ _rot(1, p["ty"]) @ _rot(2, p["tz"])
+            o = s.cb_order
+            if o in (2, 4):
+                axis[i] = (O, R)
+            if o in (0, 2):
                 O = O + R @ dec
-                R = R @ _rot(0, p["tx"]) @ _rot(1, p["ty"]) @ _rot(2, p["tz"])
-            else:
+                R = R @ tilt
+            elif o == 1:
                 R = R @ _rot(2, p["tz"]) @ _rot(1, p["ty"]) @ _rot(0, p["tx"])
                 O = O + R @ dec
+            elif o == 4:
+                O = jnp.array([p["dx"], p["dy"], p["dz"]])
+                R = tilt
+            elif o == 3:
+                O0, R0 = axis[s.order]
+                a = R0 @ ez
+                O, R = O0 + a * jnp.dot(O - O0, a), R0
+            elif o == 5:
+                O, R = _fold(axis[s.order], system.surfaces[i - 1], params[i - 1], out[i - 1])
         out.append((O, R))
-        O = O + R @ jnp.array([0.0, 0.0, 1.0]) * p["t"]
+        O = O + R @ ez * p["t"]
     return out
+
+
+def _fold(axis_frame, mirror, mp, mirror_frame):
+    """Frame of the beam axis reflected by `mirror`: origin where the incoming axis meets
+    the mirror surface, z along the reflected axis, right-handed."""
+    from .trace import _intersect, _normal
+
+    O0, R0 = axis_frame
+    Om, Rm = mirror_frame
+    pl = Rm.T @ (O0 - Om)
+    dl = Rm.T @ R0[:, 2]
+    t, _ = _intersect(mirror, mp, pl, dl)
+    q = pl + t * dl
+    N = Rm @ _normal(mirror, mp, q[0], q[1])
+    H = jnp.eye(3) - 2.0 * jnp.outer(N, N)
+    return Om + Rm @ q, H @ R0 @ jnp.diag(jnp.array([1.0, -1.0, 1.0]))
 
 
 @dataclass
@@ -202,6 +262,25 @@ class Builder:
     def cb(self, dx=0.0, dy=0.0, tx=0.0, ty=0.0, tz=0.0, t=0.0, order=0, label=""):
         return self.add(shape="cb", interact="none", cb_order=order, dx=dx, dy=dy, tx=tx,
                         ty=ty, tz=tz, t=t, label=label)
+
+    def pose(self, dx=0.0, dy=0.0, tx=0.0, ty=0.0, tz=0.0, label=""):
+        """Decenter / tilt the next object relative to the beam axis (close it with
+        `ret` after a lens or `fold` after a mirror)."""
+        return self.add(shape="cb", interact="none", cb_order=2, dx=dx, dy=dy, tx=tx, ty=ty,
+                        tz=tz, t=0.0, label=label)
+
+    def place(self, x=0.0, y=0.0, z=0.0, tx=0.0, ty=0.0, tz=0.0, label=""):
+        """Put the next object at global (x, y, z) with rotation Rx(tx) Ry(ty) Rz(tz)."""
+        return self.add(shape="cb", interact="none", cb_order=4, dx=x, dy=y, dz=z, tx=tx,
+                        ty=ty, tz=tz, t=0.0, label=label)
+
+    def ret(self, pose, t=0.0):
+        """Back on the beam axis after the object opened by `pose`; then `t` along it."""
+        return self.add(shape="cb", interact="none", cb_order=3, order=pose, t=t)
+
+    def fold(self, pose, t=0.0):
+        """After a mirror opened by `pose`: the reflected axis; then `t` along the beam."""
+        return self.add(shape="cb", interact="none", cb_order=5, order=pose, t=t)
 
     def stop(self, t=0.0, **kw):
         return self.add(interact="none", stop=True, t=t, **kw)

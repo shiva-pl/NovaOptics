@@ -115,3 +115,61 @@ def test_polar_cartesian_round_trip():
     X, Y = np.meshgrid(x, y)
     ring = (np.hypot(X, Y) > 0.43) & (np.hypot(X, Y) < 0.77)
     assert np.isnan(img[50, 50]) and np.nanmax(np.abs(img - f(X, Y))[ring]) < 1e-4
+
+
+def test_apodization_in_both_psfs_and_the_merit_weights():
+    import dataclasses
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import quadrature as Q
+
+    system, P, spec = _singlet(4.0)
+    cos = dataclasses.replace(spec, apodization="cosine", apod_a=1.0, apod_n=2.0)
+    widths = []
+    for sp in (spec, cos):
+        r = rs.psf(P, system, sp, 0.55)
+        rr, I = r.profile(600)
+        p = A.psf(P, system, sp, (0.0, 0.0), 0.55, n=96, pad=4)
+        N = p["I"].shape[0]
+        y = np.abs(p["y_um"] * 1e-3)
+        fft = p["I"][:, N // 2] / p["I_ideal"].max()
+        sel = y < rr[-1]
+        assert np.max(np.abs(np.interp(y[sel], rr, I) - fft[sel])) < 5e-3
+        widths.append(rr[np.argmax(I < 0.5 * I[0])])  # half-maximum radius
+    assert widths[1] > 1.3 * widths[0]  # the apodized core is wider
+    # merit weights: proportional to the pupil intensity, same total
+    px, py, wt = EM.pupil_quadrature(6, 12)
+    g = dataclasses.replace(spec, apodization="gaussian", apod_g=1.5)
+    w = np.asarray(Q.apodize(g, px, py, wt))
+    assert w.sum() == pytest.approx(wt.sum())
+    ratio = w / wt
+    np.testing.assert_allclose(ratio / ratio.max(),
+                               np.exp(-3.0 * (px**2 + py**2)) / np.exp(-3.0 * (px**2 + py**2)).max(),
+                               rtol=1e-12)
+
+
+def test_ring_focus_merit_optimizes_an_axicon():
+    import dataclasses
+
+    from novaoptics.engine import design as ED
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import meritfn as MF
+
+    system, P, spec = _singlet(8.0, 82.5, rear=dict(shape="odd", r_norm=1.0, coef=[-0.01]))
+    dm = MF.DefaultMerit(target="ring", ring_radius=0.5, spot=False, rings=6, arms=8)
+    ops = (MF.Operand("RING", 0, 0, 1), MF.Operand("RINW", 0, 0, 1))
+    prob = EM.Problem(system, (EM.Config(),),
+                      merit=MF.MeritFunction(default=dm, operands=ops, constraints=False,
+                                             first_order=False))
+    Pm = EM.make_params(P, prob)
+    q = dataclasses.replace(prob, merit=MF.MeritFunction(operands=ops))
+    r0, w0 = np.asarray(MF.operand_values(Pm, q, spec))
+    free = {"s": [{}, {"c": True}, {"coef": True}, {}], "mc": [{}]}
+    P2, info = ED.optimize_design(prob, Pm, spec, free, iters=60)
+    r1, w1 = np.asarray(MF.operand_values(P2, q, spec))
+    assert abs(r0 - 0.5) > 0.05 and r1 == pytest.approx(0.5, abs=2e-3)
+    assert w1 < 0.5 * w0  # a sharper ring
+    # the exact diffraction pattern agrees: the RS ring peaks there
+    rr = rs.psf(P2["s"], system, spec, 0.55, region=("annulus", 0.5, 0.04))
+    r_, I = rr.profile(400)
+    assert r_[np.nanargmax(I)] == pytest.approx(0.5, abs=3e-3)

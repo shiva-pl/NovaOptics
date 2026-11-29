@@ -160,7 +160,10 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
 
     fields / wls / ref_wl may be arrays (e.g. per-configuration data in a vmap); by
     default they come from `spec`, which otherwise only supplies the entrance pupil."""
+    from .quadrature import apodize
+
     px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(targets.n_rings, targets.n_arms))
+    wt = apodize(spec, px, py, wt)
     fields = jnp.asarray(spec.fields, float) if fields is None else fields
     wls = jnp.asarray(spec.wavelengths, float) if wls is None else wls
     ref = spec.ref_wavelength if ref_wl is None else ref_wl

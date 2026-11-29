@@ -88,6 +88,11 @@ class DefaultMerit:
     # weight x configuration weight x normalized field and wavelength weights
     fields: tuple = None
     weights: tuple = None
+    # "point": RMS wavefront (above); "ring": a ring focus (axicons): the radial and
+    # azimuthal ray errors about a ring of `ring_radius` [mm] centered on the chief ray
+    # (None: about the bundle's own mean ring radius), in um per um of wavelength
+    target: str = "point"
+    ring_radius: float = None
 
     def describe(self, n_configs=None):
         nc = len(self.configs) if self.configs is not None else n_configs
@@ -95,7 +100,10 @@ class DefaultMerit:
         w = {"all": "all wavelengths", "own": "own wavelength per configuration"}.get(
             self.wavelengths, "listed wavelengths") if isinstance(self.wavelengths, str) \
             else "listed wavelengths per configuration"
-        return (f"RMS wavefront ({self.reference}), {nc or 'all'} configurations, {f}, {w}, "
+        what = f"RMS wavefront ({self.reference})" if self.target != "ring" else (
+            "ring focus, radius " + ("free" if self.ring_radius is None else
+                                     f"{self.ring_radius:g} mm"))
+        return (f"{what}, {nc or 'all'} configurations, {f}, {w}, "
                 f"pupil {self.rings} rings x {self.arms} arms"
                 + (", imported weights" if self.weights else ""))
 
@@ -288,6 +296,7 @@ def default_residuals(params, problem, spec, cfg, spot=True):
 
     dm = problem.merit.default
     px, py, wt = (jnp.asarray(a) for a in Q.pupil(dm.rings, dm.arms, dm.arm_phase))
+    wt = Q.apodize(spec, px, py, wt)
     fields = jnp.asarray(_default_fields(dm, spec))
     configs = list(_default_configs(dm, problem))
     with_spot = dm.spot and spot
@@ -305,6 +314,9 @@ def default_residuals(params, problem, spec, cfg, spot=True):
 
             opd, img, chief = jax.vmap(per_field)(fields)
             w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
+            if dm.target == "ring":
+                out.append(_ring_residuals(img, chief, px, py, wt, w, dm.ring_radius, wl))
+                continue
             out.append((w * opd).ravel())
             if with_spot:
                 if dm.reference == "centroid":
@@ -327,6 +339,29 @@ def default_residuals(params, problem, spec, cfg, spot=True):
     out = [one(EM.config_surfaces(params, problem, c), {k: jnp.asarray(v) for k, v in d.items()})
            for c, d in zip(configs, data)]
     return jnp.concatenate(out) if out else jnp.zeros(0)
+
+
+def ring_coordinates(img, chief, px, py, wt):
+    """Radial (signed toward the ray's pupil azimuth, flipped when the bundle crosses the
+    axis) and azimuthal image coordinates of rays about the chief ray [mm], and the
+    bundle's mean ring radius; img [F, P, 2], chief [F, 2]."""
+    phi = jnp.arctan2(py, px)
+    er = jnp.stack([jnp.cos(phi), jnp.sin(phi)], 1)
+    et = jnp.stack([-jnp.sin(phi), jnp.cos(phi)], 1)
+    rel = img - chief[:, None, :]
+    sr = jnp.sum(rel * er[None], -1)
+    st = jnp.sum(rel * et[None], -1)
+    sgn = jnp.where(jnp.sum(sr * wt[None], 1, keepdims=True) >= 0, 1.0, -1.0)
+    sr = sgn * sr
+    mean = jnp.sum(sr * wt[None], 1) / jnp.sum(wt)
+    return sr, st, mean
+
+
+def _ring_residuals(img, chief, px, py, wt, w, radius, wl):
+    sr, st, mean = ring_coordinates(img, chief, px, py, wt)
+    R0 = mean[:, None] if radius is None else radius
+    scale = 1e3 / wl  # um per um of wavelength
+    return jnp.concatenate([(w * (sr - R0) * scale).ravel(), (w * st * scale).ravel()])
 
 
 def evaluations(problem):
