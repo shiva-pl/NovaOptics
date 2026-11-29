@@ -15,8 +15,9 @@ follow common lens design programs:
   for all following surfaces.  With
   order 0 it decenters then tilts (x, y, z); with order 1 it tilts (z, y, x) then
   decenters, which undoes an order-0 break with the opposite values.
-* Shapes: "conic" (c, k), "even" (conic + a2 r^2 + sum coef_j u^(2j+4)), "qbfs" (Forbes type 0),
-  "qcon" (Forbes type 1), with u = r / r_norm.  See qpoly.py.
+* Shapes: "conic" (c, k), "even" (conic + a2 r^2 + sum coef_j u^(2j+4)), "odd" (conic +
+  sum coef_j u^(j+1), j = 0 .., all powers from u^1, as Zemax's odd asphere), "qbfs"
+  (Forbes type 0), "qcon" (Forbes type 1), with u = r / r_norm.  See qpoly.py.
 * Phase (OPD, mm, added on the surface; the interface law turns its gradient into a
   change of the tangential ray momentum):
     "ideal"        W = sum pcoef_k rho^k, rho = r^2 / r_norm^2, achromatic
@@ -36,7 +37,7 @@ from dataclasses import dataclass, field
 import jax.numpy as jnp
 import numpy as np
 
-SHAPES = ("conic", "even", "qbfs", "qcon", "cb")
+SHAPES = ("conic", "even", "odd", "qbfs", "qcon", "cb")
 PHASES = ("", "ideal", "glass", "diffractive", "grating")
 
 

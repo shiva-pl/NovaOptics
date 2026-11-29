@@ -29,24 +29,39 @@ from .system import Spec, System
 from .trace import bundle
 
 
-@lru_cache(maxsize=32)
+def _key(spec: Spec):
+    """The part of a Spec the compiled traces depend on (the entrance pupil); the
+    reference wavelength is an argument, so configurations with their own wavelengths
+    share the compiled programs."""
+    return Spec(epd=spec.epd, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+
+
 def _grid_fn(system: System, spec: Spec, n: int):
+    return _grid_fn_k(system, _key(spec), n)
+
+
+@lru_cache(maxsize=32)
+def _grid_fn_k(system: System, spec: Spec, n: int):
     """Compiled trace of an n x n pupil grid (all points, masked later)."""
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     px, py = jnp.asarray(X.ravel()), jnp.asarray(Y.ravel())
 
-    def f(params, field, wl):
-        b = bundle(params, system, spec, field, wl, px, py)
+    def f(params, field, wl, ref):
+        b = bundle(params, system, spec, field, wl, px, py, ref_wl=ref)
         return b["opd"], b["img"], b["dir"], b["ok"], b["chief_ref_img"]
 
     return jax.jit(f)
 
 
-@lru_cache(maxsize=32)
 def _points_fn(system: System, spec: Spec, n_pts: int):
-    def f(params, field, wl, px, py):
-        b = bundle(params, system, spec, field, wl, px, py)
+    return _points_fn_k(system, _key(spec), n_pts)
+
+
+@lru_cache(maxsize=32)
+def _points_fn_k(system: System, spec: Spec, n_pts: int):
+    def f(params, field, wl, px, py, ref):
+        b = bundle(params, system, spec, field, wl, px, py, ref_wl=ref)
         return b["img"], b["ok"], b["chief_ref_img"]
 
     return jax.jit(f)
@@ -63,7 +78,8 @@ def opd_map(params, system: System, spec: Spec, field, wl=None, n=65, remove_til
     """Wavefront error map [waves] on an n x n grid (NaN outside the pupil)."""
     wl = spec.ref_wavelength if wl is None else wl
     f = _grid_fn(system, spec, n)
-    opd, _, _, ok, _ = f(params, jnp.asarray(field, float), jnp.asarray(wl, float))
+    opd, _, _, ok, _ = f(params, jnp.asarray(field, float), jnp.asarray(wl, float),
+                         jnp.asarray(spec.ref_wavelength, float))
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     mask = (X**2 + Y**2 <= 1.0) & np.asarray(ok).reshape(n, n)
@@ -88,16 +104,17 @@ def hexapolar(rings=6):
     return np.array(px), np.array(py)
 
 
-def spot_diagram(params, system: System, spec: Spec, field, rings=8):
+def spot_diagram(params, system: System, spec: Spec, field, rings=8, wl=None):
     """Spot diagram (image-surface local coordinates relative to the reference chief
-    image point, um) for every wavelength, plus RMS / geometric radius [um]."""
+    image point, um) for every wavelength (wl=None) or one, plus RMS / geometric
+    radius [um]."""
     px, py = hexapolar(rings)
     f = _points_fn(system, spec, px.size)
     spots, centroid_acc, wsum = [], np.zeros(2), 0.0
-    wls, wts = _wl_list(spec, None)
+    wls, wts = _wl_list(spec, wl)
     for wl, w in zip(wls, wts):
         img, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(wl, float),
-                         jnp.asarray(px), jnp.asarray(py))
+                         jnp.asarray(px), jnp.asarray(py), jnp.asarray(spec.ref_wavelength, float))
         xy = (np.asarray(img) - np.asarray(ref)) * 1e3
         xy = xy[np.asarray(ok)]
         spots.append(xy)
@@ -108,7 +125,7 @@ def spot_diagram(params, system: System, spec: Spec, field, rings=8):
     rmax = max(float(np.max(np.linalg.norm(s - c, axis=1))) for s in spots)
     fno = working_fnumber(params, system, spec, field)
     return {"spots": spots, "wavelengths": wls, "centroid": c, "rms_um": float(np.sqrt(r2)),
-            "geo_um": rmax, "airy_um": 1.22 * spec.ref_wavelength * fno,
+            "geo_um": rmax, "airy_um": 1.22 * (spec.ref_wavelength if wl is None else wl) * fno,
             "fno_working": fno}
 
 
@@ -133,15 +150,21 @@ def working_fnumber(params, system: System, spec: Spec, field):
 
 @lru_cache(maxsize=32)
 def _dirs_fn(system: System, spec: Spec, n_pts: int):
+    return _dirs_fn_k(system, _key(spec), n_pts)
+
+
+@lru_cache(maxsize=32)
+def _dirs_fn_k(system: System, spec: Spec, n_pts: int):
     return jax.jit(lambda params, field, wl, px, py: bundle(params, system, spec, field, wl,
-                                                            px, py)["dir"])
+                                                            px, py, ref_wl=wl)["dir"])
 
 
 def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
     from .system import frames
 
     f = _grid_fn(system, spec, n)
-    opd, img, dirs, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(wl, float))
+    opd, img, dirs, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(wl, float),
+                                jnp.asarray(spec.ref_wavelength, float))
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     mask = (X**2 + Y**2 <= 1.0) & np.asarray(ok).reshape(n, n)
@@ -194,7 +217,8 @@ def psf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4):
     c = np.arange(N) - N // 2
     norm = total.sum()
     return {"I": total / norm, "I_ideal": ideal / ideal.sum(), "x_um": c * dx0 * 1e3,
-            "y_um": c * dy0 * 1e3, "strehl": strehl, "dx_um": dx0 * 1e3, "dy_um": dy0 * 1e3}
+            "y_um": c * dy0 * 1e3, "strehl": strehl, "dx_um": dx0 * 1e3, "dy_um": dy0 * 1e3,
+            "wavelengths": list(wls)}
 
 
 def _resample(I, dx, dy, dx0, dy0):
@@ -221,6 +245,59 @@ def mtf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, p=None)
     out["fx"] = np.arange(N // 2) / (N * p["dx_um"] * 1e-3)
     out["fy"] = np.arange(N // 2) / (N * p["dy_um"] * 1e-3)
     out["strehl"] = p["strehl"]
+    return out
+
+
+VIEWS = ("spot", "opd", "psf", "mtf", "rs")
+
+
+def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
+            wl=None, rs_region=None, rs_ring=False, n=64, pad=4):
+    """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
+    OPD map then uses the reference wavelength).  "rs": the Rayleigh-Sommerfeld PSF of
+    the on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`."""
+    out = {}
+    if "spot" in views:
+        out["spot"] = spot_diagram(params, system, spec, field, wl=wl)
+    if "opd" in views:
+        out["opd"] = opd_map(params, system, spec, field, wl)
+    if "psf" in views or "mtf" in views:
+        out["psf"] = psf(params, system, spec, field, wl, n, pad)
+        if "mtf" in views:
+            out["mtf"] = mtf(params, system, spec, field, p=out["psf"])
+    if "rs" in views:
+        out["rs"] = rs_psf(params, system, spec, wl, rs_region, rs_ring)
+    return out
+
+
+def rs_psf(params, system: System, spec: Spec, wl=None, region=None, ring=False, n=161):
+    """Rayleigh-Sommerfeld PSF (rs.py) on the axis or on an annulus, monochromatic or
+    polychromatic (intensities of the wavelengths summed with their weights on a common
+    grid; Strehl units of each wavelength).  Returns the cartesian image, the profile
+    and the per-wavelength results."""
+    from . import rs
+
+    wls, wts = _wl_list(spec, wl)
+    if region is None:  # a disc for the longest wavelength
+        region = rs.psf(params, system, spec, max(wls)).region
+    res = [rs.psf(params, system, spec, w_l, region) for w_l in wls]
+    out = {"region": res[0].region, "results": res, "wavelengths": wls,
+           "backend": res[0].backend}
+    x, y, img = res[0].cartesian(n)
+    img = wts[0] * img
+    rr, prof = res[0].profile()
+    prof = wts[0] * prof
+    for r_, w in zip(res[1:], wts[1:]):
+        img = img + w * r_.cartesian(n)[2]
+        prof = prof + w * r_.profile()[1]
+    out.update(x_um=x * 1e3, y_um=y * 1e3, I=img, r_um=rr * 1e3, profile=prof,
+               peak=float(np.nanmax(img)))
+    if ring and res[0].region[0] == "annulus":
+        xr, yr, ir = res[0].ring(401)
+        ir = wts[0] * ir
+        for r_, w in zip(res[1:], wts[1:]):
+            ir = ir + w * r_.ring(401)[2]
+        out["ring"] = (xr, yr, ir)
     return out
 
 

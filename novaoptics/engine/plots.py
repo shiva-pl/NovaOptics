@@ -73,7 +73,9 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
     ax.set_xlabel("x [µm]", fontsize=8, color=INK)
     ax.set_ylabel("y [µm]", fontsize=8, color=INK)
-    _label(ax, f"PSF (FFT, polychromatic)  Strehl {p['strehl']:.3f}")
+    wls = p.get("wavelengths", [])
+    kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
+    _label(ax, f"PSF (FFT, {kind})  Strehl {p['strehl']:.3f}")
 
 
 def draw_mtf(ax, m, max_freq=None):
@@ -89,6 +91,90 @@ def draw_mtf(ax, m, max_freq=None):
     ax.set_ylabel("MTF", fontsize=8, color=INK)
     ax.legend(frameon=False, fontsize=7, labelcolor=INK)
     _label(ax, "MTF (from the PSF)")
+
+
+def draw_rs(fig, ax, r, log=True):
+    """Rayleigh-Sommerfeld PSF (analysis.rs_psf): the cartesian image (a disc around the
+    axis, a window on the annulus, or the whole ring)."""
+    if "ring" in r:
+        x, y, I = r["ring"]
+        x, y, unit = x, y, "mm"
+    else:
+        x, y, I, unit = r["x_um"], r["y_um"], r["I"], "µm"
+    img = np.log10(np.maximum(I, 1e-6)) if log else I
+    im = ax.imshow(img, origin="lower", extent=(x[0], x[-1], y[0], y[-1]), cmap="magma",
+                   vmin=-4 if log else 0, vmax=0 if log else None)
+    cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
+    cb.ax.tick_params(labelsize=7)
+    cb.set_label(("log10 " if log else "") + "relative to the perfect peak", fontsize=7)
+    ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
+    ax.set_xlabel(f"x [{unit}]", fontsize=8, color=INK)
+    ax.set_ylabel(f"y [{unit}]", fontsize=8, color=INK)
+    wls = r["wavelengths"]
+    kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
+    reg = r["region"]
+    where = "on axis" if reg[0] == "disc" else f"annulus r = {reg[1]:g} mm"
+    _label(ax, f"RS PSF ({kind}, {where})  peak {r['peak']:.3f}")
+
+
+def draw_view(fig, ax, data, view, title=None):
+    """One analysis panel: view in ("spot", "opd", "psf", "mtf", "rs")."""
+    if view == "spot":
+        draw_spots(ax, data["spot"])
+    elif view == "opd":
+        draw_opd(fig, ax, data["opd"])
+    elif view == "psf":
+        draw_psf(fig, ax, data["psf"])
+    elif view == "mtf":
+        draw_mtf(ax, data["mtf"])
+    elif view == "rs":
+        draw_rs(fig, ax, data["rs"])
+    if title:
+        ax.set_title(title + "\n" + ax.get_title(loc="left"), fontsize=8, color=INK,
+                     loc="left")
+
+
+def analysis_views(fig, panels, view, title=""):
+    """Analysis figure.  panels: [(label, data)], one per configuration evaluated (one:
+    the usual layout; several: a matrix, one column per configuration / wavelength).
+    view: "overview" (spot, OPD, PSF, MTF; with several panels: spots and PSFs) or one of
+    the analyses."""
+    fig.clear()
+    if len(panels) == 1:
+        label, data = panels[0]
+        if view == "overview":
+            analysis_figure(fig, data["spot"], data["opd"], data["psf"], data["mtf"], title)
+            return
+        ax = fig.subplots(1, 1)
+        draw_view(fig, ax, data, view)
+    else:
+        rows_of = ("spot", "psf") if view == "overview" else (view,)
+        if view == "mtf":  # one plot: a pair of curves per configuration
+            ax = fig.subplots(1, 1)
+            _style(ax)
+            for j, (label, data) in enumerate(panels):
+                m = data["mtf"]
+                col = SERIES[j % len(SERIES)]
+                ax.plot(m["fx"], m["mtf_x"], color=col, lw=1.6, label=f"{label} (x)")
+                ax.plot(m["fy"], m["mtf_y"], color=col, lw=1.2, ls="--", label=f"{label} (y)")
+            m = panels[0][1]["mtf"]
+            ax.plot(m["fx"], m["ideal_x"], color=MUTED, lw=1, label="diffraction limit")
+            cut = max(m["fx"][m["ideal_x"] > 1e-2][-1], m["fy"][m["ideal_y"] > 1e-2][-1])
+            ax.set_xlim(0, cut)
+            ax.set_ylim(0, 1.02)
+            ax.grid(color=GRID, lw=0.5)
+            ax.set_xlabel("spatial frequency [cycles/mm]", fontsize=8, color=INK)
+            ax.set_ylabel("MTF", fontsize=8, color=INK)
+            ax.legend(frameon=False, fontsize=7, labelcolor=INK, ncol=2)
+            _label(ax, "MTF per configuration, each on its own image plane")
+        else:
+            n = len(panels)
+            a = np.atleast_2d(fig.subplots(len(rows_of), n, squeeze=False))
+            for i, v in enumerate(rows_of):
+                for j, (label, data) in enumerate(panels):
+                    draw_view(fig, a[i, j], data, v, label if i == 0 else None)
+    if title:
+        fig.suptitle(title, fontsize=9, color=INK, x=0.01, ha="left")
 
 
 def analysis_figure(fig, sp, o, p, m, title=""):

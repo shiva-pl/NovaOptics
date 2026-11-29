@@ -61,6 +61,14 @@ def sag(s, p, x, y):
     elif s.shape == "qcon" and s.n_terms:
         u2 = r2 / s.r_norm**2
         z = z + u2 * u2 * jnp.dot(p["coef"], qpoly.qcon(u2, s.n_terms))
+    elif s.shape == "odd" and s.n_terms:
+        # all powers u^1 .. u^n (Zemax ODDASPH); the tiny offset keeps the gradient finite
+        # on the axis, where a u^1 term has a cone tip
+        u = jnp.sqrt(r2 + 1e-30) / s.r_norm
+        pw = [u]
+        for _ in range(s.n_terms - 1):
+            pw.append(pw[-1] * u)
+        z = z + jnp.dot(p["coef"], jnp.stack(pw))
     return z
 
 
@@ -81,7 +89,7 @@ def _intersect(s, p, pos, d, newton=6):
     t = t0 - C / jnp.where(jnp.abs(den) > _EPS, den, _EPS)
     pos = start
     ok = disc > 0
-    if s.shape == "even" or s.shape in ("qcon", "qbfs") and s.n_terms:
+    if s.shape == "even" or s.shape in ("qcon", "qbfs", "odd") and s.n_terms:
         def step(_, t):
             f = lambda tt: (pos[2] + tt * d[2]) - sag(s, p, pos[0] + tt * d[0],
                                                        pos[1] + tt * d[1])

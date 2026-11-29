@@ -21,13 +21,26 @@ from ..engine import merit as EM
 from ..engine.system import Spec, Surface, System, surface_params
 from . import runner as R
 
-KINDS = ["standard", "even asphere", "Qbfs (type 0)", "Qcon (type 1)", "mirror", "stop",
+KINDS = ["standard", "even asphere", "odd asphere", "Qbfs (type 0)", "Qcon (type 1)", "mirror", "stop",
          "coord break", "image"]
-SHAPE = {"standard": "conic", "even asphere": "even", "Qbfs (type 0)": "qbfs",
+SHAPE = {"standard": "conic", "even asphere": "even", "odd asphere": "odd",
+         "Qbfs (type 0)": "qbfs",
          "Qcon (type 1)": "qcon", "mirror": "conic", "stop": "conic", "coord break": "cb",
          "image": "conic"}
 COLS = ["label", "type", "radius [mm]", "thickness [mm]", "material", "conic", "vary R",
-        "vary t"]
+        "vary t", "norm. radius", "aspheric terms", "vary asph."]
+ASPHERIC = ("even", "odd", "qbfs", "qcon")
+TERMS_TIP = ("even asphere: r² coefficient, then u⁴, u⁶, … ;  odd asphere: u¹, u², u³, … ;  "
+             "Q types: Forbes coefficients.  u = r / norm. radius; space-separated")
+
+
+def _terms_text(s, p):
+    if s.shape not in ASPHERIC:
+        return ""
+    coef = [float(c) for c in np.asarray(p["coef"], float)]
+    if s.shape == "even":
+        coef = [float(p["a2"])] + coef
+    return " ".join(f"{c:.12g}" for c in coef)
 
 
 def _kind(s: Surface):
@@ -39,7 +52,8 @@ def _kind(s: Surface):
         return "stop"
     if s.interact == "none":
         return "image"
-    return {"conic": "standard", "even": "even asphere", "qbfs": "Qbfs (type 0)",
+    return {"conic": "standard", "even": "even asphere", "odd": "odd asphere",
+            "qbfs": "Qbfs (type 0)",
             "qcon": "Qcon (type 1)"}[s.shape]
 
 
@@ -216,7 +230,12 @@ class LensDataEditor(QtWidgets.QWidget):
                 "" if cb else f"{float(p['k']):.12g}"]
         for c, val in enumerate(vals, start=2):
             self.table.setItem(at, c, QtWidgets.QTableWidgetItem(val))
-        for c, key in ((6, "c"), (7, "t")):
+        asph = s.shape in ASPHERIC
+        self.table.setItem(at, 8, QtWidgets.QTableWidgetItem(f"{s.r_norm:g}" if asph else ""))
+        it = QtWidgets.QTableWidgetItem(_terms_text(s, p))
+        it.setToolTip(TERMS_TIP)
+        self.table.setItem(at, 9, it)
+        for c, key in ((6, "c"), (7, "t"), (10, "coef")):
             it = QtWidgets.QTableWidgetItem()
             it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             it.setCheckState(Qt.Checked if fr.get(key) else Qt.Unchecked)
@@ -333,12 +352,17 @@ class LensDataEditor(QtWidgets.QWidget):
                     material = mat_text or "air"
             else:
                 material = prev_mat
-            same = shape == base.shape
+            terms = []
+            if shape in ASPHERIC:
+                terms = _floats(self.table.item(r, 9).text() if self.table.item(r, 9) else "")
+            a2 = terms.pop(0) if shape == "even" and terms else 0.0
+            rn_text = self.table.item(r, 8).text().strip() if self.table.item(r, 8) else ""
+            r_norm = float(rn_text) if rn_text and shape in ASPHERIC else base.r_norm
             s = dataclasses.replace(
                 base, shape=shape, interact=interact, material=material, label=label,
                 stop=(kind == "stop") or (base.stop and kind not in ("image", "coord break")
                                           and interact != "none"),
-                n_terms=base.n_terms if same else 0, cb_order=base.cb_order)
+                n_terms=len(terms), r_norm=r_norm, cb_order=base.cb_order)
             if r == n - 1:
                 s = dataclasses.replace(s, interact="none", stop=False)
             p = surface_params(s)
@@ -349,6 +373,9 @@ class LensDataEditor(QtWidgets.QWidget):
                 p["c"] = jnp.asarray(_parse_r(txt[0]))
                 p["k"] = jnp.asarray(float(txt[3] or 0.0))
             p["t"] = jnp.asarray(float(txt[1] or 0.0))
+            if shape in ASPHERIC:
+                p["coef"] = jnp.asarray(terms, float)
+                p["a2"] = jnp.asarray(a2)
             for k_, v_ in vals.items():
                 p[k_] = jnp.asarray(v_)
             if s.medium == "catalog" and (src is None or base.material != material):
@@ -362,6 +389,8 @@ class LensDataEditor(QtWidgets.QWidget):
                 fr["c"] = True
             if self.table.item(r, 7).checkState() == Qt.Checked and r < n - 1:
                 fr["t"] = True
+            if self.table.item(r, 10).checkState() == Qt.Checked and s.n_terms:
+                fr["coef"] = True
             if material == "model":
                 fr["nd"] = fr["vd"] = True
             free_s.append(fr)

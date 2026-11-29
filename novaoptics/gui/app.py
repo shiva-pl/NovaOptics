@@ -118,15 +118,22 @@ def _geometry(view):
     return P.layout_geometry(view.params, view.layout, view.spec, view.beta)
 
 
-def _engine_model(d, config=0):
+def _engine_model(d, config=0, common=False):
     """(system, surface params, spec) of a design as a surface-engine system (element
-    designs are converted once and cached on the design)."""
+    designs are converted once and cached on the design).  common=True: the design's
+    wavelengths on this configuration's image plane, even if the configuration
+    evaluates its own wavelengths."""
     if isinstance(d, R.EngineDesign):
+        import dataclasses
+
         from ..engine import merit as EM
 
         c = min(config, len(d.problem.configs) - 1)
-        return (d.problem.system, EM.config_surfaces(d.params, d.problem, c),
-                EM.config_spec(d.spec, d.problem.configs[c]))
+        spec = EM.config_spec(d.spec, d.problem.configs[c])
+        if common:
+            spec = dataclasses.replace(spec, wavelengths=d.spec.wavelengths,
+                                       wl_weights=d.spec.wl_weights, ref=d.spec.ref)
+        return d.problem.system, EM.config_surfaces(d.params, d.problem, c), spec
     if getattr(d, "_engine", None) is None:
         from ..engine import convert
 
@@ -137,12 +144,58 @@ def _engine_model(d, config=0):
     return d._engine
 
 
+ANALYSIS_VIEWS = [("overview", "Overview (spot, OPD, PSF, MTF)"), ("spot", "Spot diagram"),
+                  ("psf", "PSF (FFT)"), ("mtf", "MTF"), ("opd", "OPD map"),
+                  ("rs", "PSF (Rayleigh-Sommerfeld, on axis / annulus)")]
+
+
 def _analysis(req):
+    """[(label, analysis data)] for an analysis request: one panel (the selected
+    configuration, all wavelengths on its image plane, polychromatic or one wavelength)
+    or, split by wavelength, one panel per configuration on its own image plane."""
     from ..engine import analysis as EA
 
-    d, k, c = req
-    system, params, spec = _engine_model(d, c)
-    return EA.analyze(params, system, spec, spec.fields[min(k, len(spec.fields) - 1)])
+    d, k, c, view, split, wl_idx, rs_R, rs_w, ring = req
+    if view == "overview":
+        views = ("spot", "psf") if split else ("spot", "opd", "psf", "mtf")
+    else:
+        views = (view,)
+    region = None
+    if rs_R > 0:
+        region = ("annulus", rs_R, (rs_w or 20.0) * 1e-3)
+    elif rs_w > 0:
+        region = ("disc", rs_w * 1e-3 / 2)
+    if split and isinstance(d, R.EngineDesign) and len(d.problem.configs) > 1:
+        panels = []
+        for ci, conf in enumerate(d.problem.configs):
+            system, params, spec = _engine_model(d, ci)
+            field = spec.fields[min(k, len(spec.fields) - 1)]
+            wl = ", ".join(f"{w * 1e3:.0f} nm" for w in spec.wavelengths)
+            panels.append((f"{conf.name or f'config {ci + 1}'} ({wl})",
+                           EA.compute(params, system, spec, field, views, None, region, ring)))
+        return panels
+    system, params, spec = _engine_model(d, c, common=True)
+    field = spec.fields[min(k, len(spec.fields) - 1)]
+    wl = None if wl_idx <= 0 else spec.wavelengths[min(wl_idx - 1, len(spec.wavelengths) - 1)]
+    return [(d.name, EA.compute(params, system, spec, field, views, wl, region, ring))]
+
+
+def _analysis_summary(panels):
+    out = []
+    for label, data in panels:
+        parts = []
+        if "psf" in data:
+            parts.append(f"Strehl {data['psf']['strehl']:.3f}")
+        if "spot" in data:
+            parts.append(f"RMS spot {data['spot']['rms_um']:.2f} µm")
+        if "rs" in data:
+            r = data["rs"]["results"][0]
+            parts.append(f"RS peak {data['rs']['peak']:.3f} ({data['rs']['backend']}, "
+                         f"{r.n_rho} radial nodes, {2 * r.nmax + 1} harmonics)")
+        if len(panels) == 1 and "spot" in data:
+            parts.append(f"working F/{data['spot']['fno_working']:.2f}")
+        out.append((label + ": " if len(panels) > 1 else "") + " · ".join(parts))
+    return "   |   ".join(out)
 
 
 class PlotPanel(QtWidgets.QWidget):
@@ -425,16 +478,54 @@ class MainWindow(QtWidgets.QMainWindow):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(4, 4, 4, 4)
         row = QtWidgets.QHBoxLayout()
+        self.view_box = QtWidgets.QComboBox()
+        for key, text in ANALYSIS_VIEWS:
+            self.view_box.addItem(text, key)
+        self.view_box.currentIndexChanged.connect(lambda _: self._analysis_controls())
+        row.addWidget(QtWidgets.QLabel("Show"))
+        row.addWidget(self.view_box)
         self.field_box = QtWidgets.QComboBox()
         self.field_box.currentIndexChanged.connect(lambda _: self._refresh_analysis())
         self.analysis_status = QtWidgets.QLabel("")
-        row.addWidget(QtWidgets.QLabel("Field"))
+        self.field_label = QtWidgets.QLabel("Field")
+        row.addWidget(self.field_label)
         row.addWidget(self.field_box)
         self.analysis_config = QtWidgets.QComboBox()
         self.analysis_config.currentIndexChanged.connect(self._config_changed)
         row.addWidget(self.analysis_config)
-        row.addWidget(self.analysis_status, 1)
+        self.split_box = QtWidgets.QComboBox()
+        self.split_box.addItems(["all wavelengths, common image plane",
+                                 "wavelength per configuration (own image planes)"])
+        self.split_box.setToolTip("own image planes: one panel per configuration, each "
+                                  "evaluating its own wavelengths (spectrum from defocus)")
+        self.split_box.currentIndexChanged.connect(lambda _: self._analysis_controls())
+        row.addWidget(self.split_box)
+        self.wl_box = QtWidgets.QComboBox()
+        self.wl_box.currentIndexChanged.connect(lambda _: self._refresh_analysis())
+        row.addWidget(self.wl_box)
+        row.addStretch(1)
         lay.addLayout(row)
+        self.analysis_status.setWordWrap(True)
+        lay.addWidget(self.analysis_status)
+        self.rs_row = QtWidgets.QWidget()
+        r2 = QtWidgets.QHBoxLayout(self.rs_row)
+        r2.setContentsMargins(0, 0, 0, 0)
+        self.rs_radius = _spin(0.0, 1000.0, 0.0, 0.1, 4, " mm")
+        self.rs_radius.setToolTip("radius of the annulus around the axis (0: the PSF on axis)")
+        self.rs_width = _spin(0.0, 1e5, 0.0, 5.0, 2, " µm")
+        self.rs_width.setToolTip("width of the annulus, or the diameter of the disc on axis "
+                                 "(0: automatic, 16 Airy radii)")
+        self.rs_ring = QtWidgets.QCheckBox("whole ring")
+        for lab, w_ in (("annulus radius", self.rs_radius), ("width", self.rs_width)):
+            r2.addWidget(QtWidgets.QLabel(lab))
+            r2.addWidget(w_)
+            w_.editingFinished.connect(self._refresh_analysis)
+        self.rs_ring.toggled.connect(lambda _: self._refresh_analysis())
+        r2.addWidget(self.rs_ring)
+        r2.addWidget(QtWidgets.QLabel("on-axis field; exact scalar diffraction (no Fresnel or "
+                                      "Debye approximation)"), 1)
+        self.rs_row.setVisible(False)
+        lay.addWidget(self.rs_row)
         self.analysis_plot = PlotPanel((9, 7))
         lay.addWidget(self.analysis_plot, 1)
         self.analysis_tab = w
@@ -679,6 +770,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_merit()
         self._sync_configs(d)
         self._sync_fields(d)
+        self._sync_wavelengths(d)
         self._refresh_analysis()
         self.lensdata.show_design(d)
         self.meriteditor.show_design(d)
@@ -698,11 +790,37 @@ class MainWindow(QtWidgets.QMainWindow):
             self.field_box.setCurrentIndex(min(max(k, 0), len(labels) - 1))
             self.field_box.blockSignals(False)
 
+    def _sync_wavelengths(self, d):
+        wls = d.spec.wavelengths if isinstance(d, R.EngineDesign) else d.spec.wavelengths
+        labels = ["polychromatic"] + [f"{w * 1e3:.1f} nm" for w in wls]
+        if [self.wl_box.itemText(i) for i in range(self.wl_box.count())] != labels:
+            self.wl_box.blockSignals(True)
+            self.wl_box.clear()
+            self.wl_box.addItems(labels)
+            self.wl_box.blockSignals(False)
+        multi = isinstance(d, R.EngineDesign) and len(d.problem.configs) > 1
+        self.split_box.setVisible(multi)
+
+    def _analysis_controls(self):
+        view = self.view_box.currentData()
+        split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
+        self.rs_row.setVisible(view == "rs")
+        self.field_box.setEnabled(view != "rs")
+        self.wl_box.setEnabled(not split)
+        self.analysis_config.setEnabled(not split)
+        self._refresh_analysis()
+
+    def _analysis_key(self, d):
+        split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
+        return (d, self.field_box.currentIndex(), max(self.analysis_config.currentIndex(), 0),
+                self.view_box.currentData(), split, max(self.wl_box.currentIndex(), 0),
+                self.rs_radius.value(), self.rs_width.value(), self.rs_ring.isChecked())
+
     def _refresh_analysis(self):
         sel = self.selected()
         if self.tabs.currentWidget() is not self.analysis_tab or not sel:
             return
-        key = (sel[0], self.field_box.currentIndex(), max(self.analysis_config.currentIndex(), 0))
+        key = self._analysis_key(sel[0])
         if key == self._analysis_shown or key[1] < 0:
             return
         self._analysis_shown = key
@@ -710,7 +828,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.analyzer.request(key)
 
     def _on_analysis(self, key, res):
-        d, k, _ = key
+        d, k, _, view, split = key[:5]
         if key != self._analysis_shown:
             return  # a newer request is on its way
         fig = self.analysis_plot.figure
@@ -718,14 +836,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.analysis_plot.message(f"analysis failed: {res}")
             self.analysis_status.setText("")
             return
-        from ..engine.plots import analysis_figure
+        from ..engine.plots import analysis_views
 
-        analysis_figure(fig, res["spot"], res["opd"], res["psf"], res["mtf"],
-                        f"{d.name} · field {self.field_box.itemText(k)}")
+        where = "on-axis field" if view == "rs" else f"field {self.field_box.itemText(k)}"
+        mode = " · each wavelength on its own image plane" if split else ""
+        analysis_views(fig, res, view, f"{d.name} · {where}{mode}")
         self.analysis_plot.canvas.draw_idle()
-        self.analysis_status.setText(
-            f"Strehl {res['psf']['strehl']:.3f} · RMS spot {res['spot']['rms_um']:.2f} µm · "
-            f"working F/{res['spot']['fno_working']:.2f}")
+        self.analysis_status.setText(_analysis_summary(res))
 
     def _refresh_rx(self, sel):
         out = []

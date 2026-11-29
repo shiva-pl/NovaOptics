@@ -7,7 +7,8 @@ Supported:
 * UNIT (lens units; everything is converted to mm), ENPD or FNUM (image-space F/#),
   WAVM / WAVL + WWGT (wavelengths, weights), PWAV, angle fields (FTYP 0: XFLN, YFLN,
   FWGN)
-* surfaces: STANDARD, EVENASPH (PARM 1..8: r^2 .. r^16), COORDBRK (PARM 1..6:
+* surfaces: STANDARD, EVENASPH (PARM 1..8: r^2 .. r^16), ODDASPH (PARM 1..8: r^1 ..
+  r^8), COORDBRK (PARM 1..6:
   decenter x, y, tilt x, y, z, order), DGRATING (PARM 1 lines/um, PARM 2 order),
   PARAXIAL (PARM 1 focal length, as a quadratic ideal phase); CURV, DISZ, CONI, GLAS
   (catalog name, MIRROR, or a model glass with n_d, V_d), STOP, DIAM, COMM
@@ -262,6 +263,13 @@ def from_text(text):
             kw.update(shape="even", r_norm=1.0)
             if coef:
                 values["coef"] = coef
+        elif s.type == "ODDASPH":
+            coef = [s.parm.get(k, 0.0) * scale ** (1 - k) for k in range(1, 9)]
+            while coef and coef[-1] == 0.0:
+                coef.pop()
+            kw.update(shape="odd", r_norm=1.0)
+            if coef:
+                values["coef"] = coef
         elif s.type == "DGRATING":
             kw.update(phase="grating", order=int(s.parm.get(2, 1)))
             values["freq"] = s.parm.get(1, 0.0) * 1000.0 / scale * 1.0  # lines/um -> /mm
@@ -373,6 +381,13 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
             coef = np.asarray(p["coef"], float)
             for k, a in enumerate(coef, start=2):
                 L.append(f"  PARM {k} {a / s.r_norm ** (2 * k):.12g}")
+        elif s.shape == "odd":
+            L.append("  TYPE ODDASPH")
+            coef = np.asarray(p["coef"], float)
+            if len(coef) > 8:
+                raise ZmxError(f"surface {i}: Zemax's odd asphere has 8 terms, not {len(coef)}")
+            for k, b in enumerate(coef, start=1):
+                L.append(f"  PARM {k} {b / s.r_norm ** k:.12g}")
         elif s.shape in ("qbfs", "qcon"):
             raise ZmxError(f"surface {i}: Q-type export is not implemented")
         else:

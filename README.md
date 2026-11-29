@@ -691,7 +691,8 @@ reflective and off-axis systems. The phase-first pipeline above still uses the e
 model, and `engine.convert.from_layout` turns its designs into engine systems; the two
 tracers agree to 1e-14 mm on all four example designs.
 
-* **Surfaces:** conic; even asphere; Forbes Q-type, type 0 = Qbfs (best-fit sphere,
+* **Surfaces:** conic; even asphere; odd asphere (all powers r¹ … rⁿ, Zemax ODDASPH;
+  an r¹ term is an axicon); Forbes Q-type, type 0 = Qbfs (best-fit sphere,
   slope-orthogonal) and type 1 = Qcon (conic plus sag-orthogonal); the polynomials
   match Forbes' published Q0–Q4 to 1e-13. Phase: ideal (achromatic OPD), diffractive
   (OPD ∝ order·λ), and linear gratings (lines/mm, any order).
@@ -708,6 +709,31 @@ tracers agree to 1e-14 mm on all four example designs.
   are checked against the Airy first zero, the closed-form diffraction-limited MTF
   (within 0.02), the exact Strehl ratio of quarter-wave defocus (0.81), and the ray
   centroid. In the GUI they appear in the **Image analysis** tab.
+* **Rayleigh–Sommerfeld PSF** (`engine.rs`, ported from FastRSPolar): the exact scalar
+  diffraction integral (first kind, with the 1/(kr) term; no Fresnel, Fraunhofer or
+  Debye approximation) for systems whose on-axis bundle is coaxial with the image plane
+  (rotationally symmetric, or straightened out). The pupil field is taken from real
+  rays on a plane just behind the last surface (optical path for the phase, ray density
+  for the amplitude); the kernel is diagonal in angular harmonics, so the azimuthal
+  integral is a short sum and the radial one composite Gauss–Legendre. The field is
+  computed on a disc around the axis (default) or on an annulus of given radius and
+  width (ring foci, axicons), and kept as angular harmonics on Chebyshev radii, so
+  cartesian images are synthesized exactly. The compiled FastRSPolar extension is used
+  when importable (`FASTRSPOLAR_PATH`), else the same algorithm in numpy; the two agree
+  to 1e-12. Checked against the brute-force 2-D integral (1e-9), the FFT PSF of a
+  singlet (Strehl 0.9995 / 0.9921 / 0.801 vs 0.9995 / 0.9921 / 0.803 from F/21 to F/7)
+  and the geometric ring radius of an odd-asphere axicon.
+* **Polar ↔ cartesian images** (`novaoptics.polar`): vectorized cubic-spline
+  resampling (periodic in φ, continued through the origin), 30–100× faster than the
+  former Pol2Cart / Cart2Pol and more accurate (1e-5 on a smooth test image).
+
+**Image analysis tab.** *Show* picks the overview (spot, OPD, PSF, MTF) or one of spot
+diagram, FFT PSF, MTF, OPD map and Rayleigh–Sommerfeld PSF. By default all wavelengths
+are evaluated on the selected configuration's image plane, polychromatic or one
+wavelength. For multi-configuration designs whose configurations evaluate their own
+wavelengths (spectrum from defocus), *wavelength per configuration* shows a matrix:
+one panel per configuration, each wavelength on its own image plane (spots and PSFs
+as separate rows, MTF curves in one plot).
 
 ```python
 from novaoptics.engine import Builder, Spec, analysis
@@ -775,7 +801,9 @@ novaoptics/
                    configuration), design.py (add element, cement, materialize,
                    dematerialize, glass snap, per-wavelength focus), zmx.py,
                    meritfn.py (merit functions, Zemax operands), operands.py (registry),
-                   oplib.py (standard operands), quadrature.py (pupil, field, spectrum)
+                   oplib.py (standard operands), quadrature.py (pupil, field, spectrum),
+                   rs.py (Rayleigh-Sommerfeld PSF)
+  polar.py         polar <-> cartesian image resampling
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures
 tests/                       physics and gradient checks
