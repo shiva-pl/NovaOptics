@@ -101,12 +101,18 @@ def draw_rs(fig, ax, r, log=True):
         x, y, unit = x, y, "mm"
     else:
         x, y, I, unit = r["x_um"], r["y_um"], r["I"], "µm"
+    # a ring spreads its light around the circumference: scale it to its own peak (the
+    # title keeps the peak relative to a perfect point focus)
+    ring = r["region"][0] == "annulus"
+    if ring:
+        I = I / np.nanmax(I)
     img = np.log10(np.maximum(I, 1e-6)) if log else I
     im = ax.imshow(img, origin="lower", extent=(x[0], x[-1], y[0], y[-1]), cmap="magma",
                    vmin=-4 if log else 0, vmax=0 if log else None)
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
     cb.ax.tick_params(labelsize=7)
-    cb.set_label(("log10 " if log else "") + "relative to the perfect peak", fontsize=7)
+    cb.set_label(("log10 " if log else "") + ("relative to the ring's peak" if ring else
+                                              "relative to the perfect peak"), fontsize=7)
     ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
     ax.set_xlabel(f"x [{unit}]", fontsize=8, color=INK)
     ax.set_ylabel(f"y [{unit}]", fontsize=8, color=INK)
