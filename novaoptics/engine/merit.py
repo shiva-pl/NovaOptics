@@ -155,11 +155,12 @@ def _hinge(x):
 
 
 def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=None, wls=None,
-                    ref_wl=None):
+                    ref_wl=None, own_ref=False):
     """Wavefronts and ray data of one configuration: dict of arrays [F, W, P, ...].
 
     fields / wls / ref_wl may be arrays (e.g. per-configuration data in a vmap); by
-    default they come from `spec`, which otherwise only supplies the entrance pupil."""
+    default they come from `spec`, which otherwise only supplies the entrance pupil.
+    own_ref: every wavelength referenced to its own chief ray (lateral color ignored)."""
     from .quadrature import apodize
 
     px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(targets.n_rings, targets.n_arms))
@@ -170,7 +171,7 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
 
     def per_field(f):
         def per_wl(wl):
-            b = bundle(surfs, system, spec, f, wl, px, py, ref_wl=ref)
+            b = bundle(surfs, system, spec, f, wl, px, py, ref_wl=wl if own_ref else ref)
             return b["opd"], b["img"], b["chief_ref_img"], b["local"], b["chief_img"]
 
         return jax.vmap(per_wl)(wls)
@@ -414,19 +415,23 @@ def compiled(name, problem, spec, fn):
     return f
 
 
-def rms_wfe(params, problem: Problem, spec: Spec, virtual_petzval_weight=0.0):
+def rms_wfe(params, problem: Problem, spec: Spec, virtual_petzval_weight=0.0,
+            ignore_lateral_color=False):
     """Polychromatic RMS wavefront error [waves] per configuration and field (with
     virtual_petzval_weight = 1: on the image surface the phase screens' glass will
-    curve, as the pipeline judges phase systems)."""
+    curve, as the pipeline judges phase systems; ignore_lateral_color: each wavelength
+    about its own chief ray)."""
     vp = float(virtual_petzval_weight)
-    f = compiled(f"rms_wfe {vp}", problem, spec, lambda p: _rms_wfe(p, problem, spec, vp))
+    own = bool(ignore_lateral_color)
+    f = compiled(f"rms_wfe {vp} {own}", problem, spec,
+                 lambda p: _rms_wfe(p, problem, spec, vp, own))
     return [np.asarray(a) for a in f(params)]
 
 
-def _rms_one(surfs, problem, spec, data, vp):
+def _rms_one(surfs, problem, spec, data, vp, own=False):
     surfs = virtual_petzval(surfs, problem.system, vp)
     ev = evaluate_config(surfs, problem.system, spec, problem.targets, data["fields"],
-                         data["wls"], data["ref"])
+                         data["wls"], data["ref"], own_ref=own)
     wl_mm = data["wls"][None, :, None] * 1e-3
     opd = ev["opd"] / wl_mm
     opd = opd - jnp.sum(opd * ev["wt"], -1, keepdims=True)
@@ -434,15 +439,15 @@ def _rms_one(surfs, problem, spec, data, vp):
     return jnp.sqrt(jnp.sum(ms * data["lw"][None, :], -1))
 
 
-def _rms_wfe(params, problem: Problem, spec: Spec, vp=0.0):
+def _rms_wfe(params, problem: Problem, spec: Spec, vp=0.0, own=False):
     b = _batch(problem, spec)
     if b is not None:
         R = _batched(params, problem, spec, b[0],
-                     lambda surfs, d: _rms_one(surfs, problem, spec, d, vp))
+                     lambda surfs, d: _rms_one(surfs, problem, spec, d, vp, own))
         return [R[c] for c in range(R.shape[0])]
     res = []
     for c, conf in enumerate(problem.configs):
         data, _ = config_data(spec, conf, problem.targets)
         data = {k: jnp.asarray(v) for k, v in data.items()}
-        res.append(_rms_one(config_surfaces(params, problem, c), problem, spec, data, vp))
+        res.append(_rms_one(config_surfaces(params, problem, c), problem, spec, data, vp, own))
     return res

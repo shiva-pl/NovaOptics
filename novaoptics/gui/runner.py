@@ -301,6 +301,9 @@ class EngineDesign:
     snaps: list = field(default_factory=list)
     perf: dict = field(default_factory=dict)
     free: dict = None  # variables marked in the lens data editor (None: the default set)
+    # design statistics options: scan (radial | x | y), split (own wavelengths per
+    # configuration), ignore_lateral_color
+    stats: dict = field(default_factory=dict)
 
     @property
     def system(self):
@@ -353,7 +356,11 @@ def engine_prescription(problem, params) -> str:
 
 
 def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
-    """Dense-field RMS wavefront error, RMS spot and distortion of every configuration."""
+    """Dense-field RMS wavefront error, RMS spot and distortion of every configuration,
+    with the design's statistics options (d.stats): "scan" (radial | x | y field scan),
+    "split" (configurations at their own wavelengths, else all wavelengths on each
+    configuration's image plane), "ignore_lateral_color" (each wavelength about its own
+    chief ray / centroid: for dispersing designs)."""
     import dataclasses as dc
 
     from ..engine import design as ED
@@ -361,54 +368,60 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
     from ..engine.trace import focal_length
 
     prob, P, spec = d.problem, d.params, d.spec
-    rep = ED.dense_report(prob, P, spec, n_field=n_field)
-    fields = None
+    st = d.stats or {}
+    scan, split = st.get("scan", "radial"), st.get("split", True)
+    ilc = bool(st.get("ignore_lateral_color", False))
+    rep = ED.dense_report(prob, P, spec, n_field=n_field, scan=scan, ignore_lateral_color=ilc,
+                          split=split)
+    fields, coord, label = rep["fields"], rep["field_deg"], rep["label"]
+    th_r = np.deg2rad(np.hypot(*np.asarray(fields).T))  # radial field angle of each point
     per = []
     for c, conf in enumerate(prob.configs):
-        sp = EM.config_spec(spec, conf)
-        fmax = max(sp.fields, key=lambda f: np.hypot(*f))
-        r = np.hypot(*fmax)
-        u = np.asarray(fmax) / r if r > 0 else np.array([0.0, 1.0])
-        fields = tuple(tuple(float(v) for v in u * a) for a in np.linspace(0, r, n_field))
+        sp = EM.config_spec(spec, conf if split else dc.replace(conf, wavelengths=None,
+                                                                 wl_weights=None))
         sp = dc.replace(sp, fields=fields, field_weights=None)
         surfs = EM.config_surfaces(P, prob, c)
-        f = EM.compiled(f"evaluate {c}", prob, sp,
+        f = EM.compiled(f"evaluate {c} {ilc}", prob, sp,
                         lambda p, c=c, sp=sp: EM.evaluate_config(
-                            EM.config_surfaces(p, prob, c), prob.system, sp, prob.targets))
+                            EM.config_surfaces(p, prob, c), prob.system, sp, prob.targets,
+                            own_ref=ilc))
         ev = {k: np.asarray(v) for k, v in f(P).items()}
         img = ev["img"]  # [F, W, P, 2]
         wt = ev["wt"]
         lw = np.asarray(sp.wl_weights) / np.sum(sp.wl_weights)
-        wgt = lw[None, :, None] * wt[None, None, :]
-        wgt = wgt / wgt.sum(axis=(1, 2), keepdims=True)
-        cen = np.sum(img * wgt[..., None], axis=(1, 2), keepdims=True)
-        spot = np.sqrt(np.sum(np.sum((img - cen) ** 2, -1) * wgt, axis=(1, 2))) * 1e3
+        if ilc:  # about each wavelength's own centroid
+            cen = np.sum(img * wt[None, None, :, None], 2, keepdims=True) / wt.sum()
+            ms = np.sum(np.sum((img - cen) ** 2, -1) * wt[None, None, :], 2) / wt.sum()
+            spot = np.sqrt(np.sum(ms * lw[None, :], 1)) * 1e3
+        else:
+            wgt = lw[None, :, None] * wt[None, None, :]
+            wgt = wgt / wgt.sum(axis=(1, 2), keepdims=True)
+            cen = np.sum(img * wgt[..., None], axis=(1, 2), keepdims=True)
+            spot = np.sqrt(np.sum(np.sum((img - cen) ** 2, -1) * wgt, axis=(1, 2))) * 1e3
         try:
             efl = float(focal_length(surfs, prob.system, sp))
         except Exception:  # noqa: BLE001 - e.g. afocal
             efl = float("nan")
         chief = np.linalg.norm(np.asarray(ev["chief"])[:, sp.iref], axis=-1)
-        th = np.deg2rad(np.linspace(0, r, n_field))
-        ideal = efl * np.tan(th)
-        dist = np.where(ideal > 1e-9, (chief - ideal) / np.where(ideal > 1e-9, ideal, 1), 0.0)
-        per.append({"name": conf.name or f"config {c + 1}", "field_deg": np.linspace(0, r, n_field),
+        ideal = efl * np.tan(th_r)
+        dist = np.where(np.abs(ideal) > 1e-9, (chief - np.abs(ideal)) /
+                        np.where(np.abs(ideal) > 1e-9, np.abs(ideal), 1), 0.0)
+        per.append({"name": conf.name or f"config {c + 1}", "field_deg": coord,
                     "rms_wfe": rep["per_config"][c], "rms_spot_um": spot, "distortion": dist,
-                    "efl": efl})
+                    "efl": efl, "radial_deg": np.degrees(th_r)})
     nanc = np.full(1, np.nan)
     p0 = per[0]
-    try:  # AD field curves of the first configuration
+    try:  # AD field curves of the first configuration, on the same scan
         from ..engine.analysis import focus_shifts
 
         sp0 = EM.config_spec(spec, prob.configs[0])
-        fmax = max(sp0.fields, key=lambda f: np.hypot(*f))
-        r0 = np.hypot(*fmax)
-        u0 = np.asarray(fmax) / r0 if r0 > 0 else np.array([0.0, 1.0])
-        cf = tuple(tuple(float(v) for v in u0 * a) for a in np.linspace(0, r0, 11))
-        st, ss = focus_shifts(EM.config_surfaces(P, prob, 0), prob.system, sp0, cf)
-        curve = (np.linspace(0, r0, 11), st, ss)
+        cf, cc, _ = ED.field_scan(sp0, scan, 11)
+        st_, ss = focus_shifts(EM.config_surfaces(P, prob, 0), prob.system, sp0, cf)
+        curve = (cc, st_, ss)
     except Exception:  # noqa: BLE001 - e.g. afocal or off-axis without a meaningful focus
         curve = (nanc, nanc, nanc)
-    d.perf = {"field_deg": p0["field_deg"], "rms_wfe": p0["rms_wfe"],
+    d.perf = {"field_deg": p0["field_deg"], "field_label": label, "rms_wfe": p0["rms_wfe"],
+              "radial_deg": p0["radial_deg"],
               "rms_spot_um": p0["rms_spot_um"], "distortion": p0["distortion"],
               "curve_deg": curve[0], "tangential": curve[1], "sagittal": curve[2],
               "mean_wfe": rep["mean_wfe"], "max_wfe": rep["max_wfe"],
@@ -441,6 +454,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "prescription": d.prescription,
         "merit": MF.to_dict(prob.merit),
         "free": d.free,
+        "stats": d.stats,
         "pickups": [list(p) for p in prob.pickups],
     }
 
@@ -480,7 +494,8 @@ def engine_from_json(row: dict) -> EngineDesign:
     params = {"s": [{k: jnp.asarray(v, float) for k, v in p.items()} for p in row["params"]["s"]],
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),
-                        row.get("note", ""), row.get("catalog"), free=row.get("free"))
+                        row.get("note", ""), row.get("catalog"), free=row.get("free"),
+                        stats=row.get("stats") or {})
 
 
 def engine_from_zmx(path, mf_path=None) -> EngineDesign:
@@ -527,7 +542,10 @@ def engine_from_zmx(path, mf_path=None) -> EngineDesign:
         note += f", {len(merit.operands)} merit operands"
     if default is not None:
         note += ", OPDX rows as the performance block"
-    return EngineDesign(name, prob, EM.make_params(params, prob, values), spec, note=note)
+    stats = {"ignore_lateral_color": True} if default is not None and \
+        default.ignore_lateral_color else {}
+    return EngineDesign(name, prob, EM.make_params(params, prob, values), spec, note=note,
+                        stats=stats)
 
 
 def engine_from_design(d: Design) -> EngineDesign:

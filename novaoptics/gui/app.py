@@ -146,7 +146,7 @@ def _engine_model(d, config=0, common=False):
 
 
 ANALYSIS_VIEWS = [("overview", "Overview (spot, OPD, PSF, MTF)"), ("spot", "Spot diagram"),
-                  ("psf", "PSF (FFT)"), ("mtf", "MTF"), ("opd", "OPD map"),
+                  ("psf", "PSF"), ("mtf", "MTF"), ("opd", "OPD map"),
                   ("rs", "PSF (Rayleigh-Sommerfeld, on axis / annulus)")]
 
 
@@ -156,7 +156,11 @@ def _analysis(req):
     or, split by wavelength, one panel per configuration on its own image plane."""
     from ..engine import analysis as EA
 
-    d, k, c, view, split, wl_idx, rs_R, rs_w, ring = req
+    d, k, c, view, split, wl_idx, rs_R, rs_w, ring = req[:9]
+    o = dict(req[9]) if len(req) > 9 else {}
+    opts = dict(opd_remove_tilt=o.get("opd_tilt", False), psf_remove_tilt=o.get("psf_tilt", True),
+                psf_pixel_um=o.get("pixel") or None, psf_size=int(o.get("grid", 128)),
+                mtf_sampling=int(o.get("sampling", 64)), n=int(o.get("sampling", 64)))
     if view == "overview":
         views = ("spot", "psf") if split else ("spot", "opd", "psf", "mtf")
     else:
@@ -173,12 +177,13 @@ def _analysis(req):
             field = spec.fields[min(k, len(spec.fields) - 1)]
             wl = ", ".join(f"{w * 1e3:.0f} nm" for w in spec.wavelengths)
             panels.append((f"{conf.name or f'config {ci + 1}'} ({wl})",
-                           EA.compute(params, system, spec, field, views, None, region, ring)))
+                           EA.compute(params, system, spec, field, views, None, region, ring,
+                                      **opts)))
         return panels
     system, params, spec = _engine_model(d, c, common=True)
     field = spec.fields[min(k, len(spec.fields) - 1)]
     wl = None if wl_idx <= 0 else spec.wavelengths[min(wl_idx - 1, len(spec.wavelengths) - 1)]
-    return [(d.name, EA.compute(params, system, spec, field, views, wl, region, ring))]
+    return [(d.name, EA.compute(params, system, spec, field, views, wl, region, ring, **opts))]
 
 
 def _analysis_summary(panels):
@@ -249,6 +254,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.running = False
         self.t_start = 0.0
         self._dirty = False
+        self._select_new = False
         self.bridge = Bridge()
         self.bridge.snap.connect(self._on_snap)
         self.bridge.design.connect(self._on_design)
@@ -498,8 +504,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.merit_plot = PlotPanel((9, 4))
         self.tabs.addTab(self.merit_plot, "Merit")
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        row = QtWidgets.QHBoxLayout()
+        self.scan_box = QtWidgets.QComboBox()
+        self.scan_box.addItem("radial (to the largest field)", "radial")
+        self.scan_box.addItem("x scan (across the fields' x range)", "x")
+        self.scan_box.addItem("y scan (across the fields' y range)", "y")
+        self.scan_box.setToolTip("field scan of the selected surface designs' statistics")
+        self.scan_box.activated.connect(lambda _: self._scan_changed())
+        row.addWidget(QtWidgets.QLabel("Field scan"))
+        row.addWidget(self.scan_box)
+        row.addStretch(1)
+        lay.addLayout(row)
         self.perf_plot = PlotPanel((9, 6))
-        self.tabs.addTab(self.perf_plot, "Performance")
+        lay.addWidget(self.perf_plot, 1)
+        self.tabs.addTab(w, "Performance")
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -552,6 +573,46 @@ class MainWindow(QtWidgets.QMainWindow):
                                       "Debye approximation)"), 1)
         self.rs_row.setVisible(False)
         lay.addWidget(self.rs_row)
+        # options of the analyses
+        self.opt_row = QtWidgets.QWidget()
+        r3 = QtWidgets.QHBoxLayout(self.opt_row)
+        r3.setContentsMargins(0, 0, 0, 0)
+        self.opd_tilt = QtWidgets.QCheckBox("OPD: remove tilt")
+        self.psf_tilt = QtWidgets.QCheckBox("PSF: remove tilt")
+        self.psf_tilt.setChecked(True)
+        self.psf_tilt.setToolTip("center each wavelength's PSF on its own image point (off: "
+                                 "around the reference chief ray, lateral color included)")
+        self.psf_pixel = _spin(0.0, 1000.0, 0.0, 0.1, 3, " µm")
+        self.psf_pixel.setToolTip("PSF pixel size (0: automatic, a quarter of λ / 2NA)")
+        self.psf_grid = _ispin(16, 1024, 128)
+        self.psf_grid.setToolTip("PSF grid size [pixels]")
+        self.sampling = QtWidgets.QComboBox()
+        for n_ in (32, 64, 128, 256):
+            self.sampling.addItem(f"{n_} × {n_}", n_)
+        self.sampling.setCurrentIndex(1)
+        self.sampling.setToolTip("pupil sampling of the PSF and MTF (more: a wider PSF window, "
+                                 "finer MTF)")
+        self._opt_widgets = {}
+        for w_, lab, views_ in ((self.opd_tilt, "", ("overview", "opd")),
+                                (self.psf_tilt, "", ("overview", "psf")),
+                                (self.psf_pixel, "pixel", ("overview", "psf")),
+                                (self.psf_grid, "grid", ("overview", "psf")),
+                                (self.sampling, "pupil sampling", ("overview", "psf", "mtf"))):
+            box = QtWidgets.QWidget()
+            hb = QtWidgets.QHBoxLayout(box)
+            hb.setContentsMargins(0, 0, 0, 0)
+            if lab:
+                hb.addWidget(QtWidgets.QLabel(lab))
+            hb.addWidget(w_)
+            r3.addWidget(box)
+            self._opt_widgets[box] = views_
+        r3.addStretch(1)
+        for w_ in (self.opd_tilt, self.psf_tilt):
+            w_.toggled.connect(lambda _: self._refresh_analysis())
+        for w_ in (self.psf_pixel, self.psf_grid):
+            w_.editingFinished.connect(self._refresh_analysis)
+        self.sampling.currentIndexChanged.connect(lambda _: self._refresh_analysis())
+        lay.addWidget(self.opt_row)
         self.analysis_plot = PlotPanel((9, 7))
         lay.addWidget(self.analysis_plot, 1)
         self.analysis_tab = w
@@ -647,6 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ running
     def start_run(self):
+        self._select_new = False
         if self.running:
             return
         opts = self.options()
@@ -705,7 +767,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dirty = True
 
     def _on_design(self, d):
-        self.add_design(d, select=not self.table.selectedItems())
+        # the result of a design operation (optimize, add element, ...) is shown at once;
+        # a pipeline run's designs only if nothing is selected
+        self.add_design(d, select=self._select_new or not self.table.selectedItems())
 
     def _on_log(self, line):
         self.log.appendPlainText(line)
@@ -832,6 +896,8 @@ class MainWindow(QtWidgets.QMainWindow):
         view = self.view_box.currentData()
         split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
         self.rs_row.setVisible(view == "rs")
+        for box, views_ in self._opt_widgets.items():
+            box.setVisible(view in views_)
         self.field_box.setEnabled(view != "rs")
         self.wl_box.setEnabled(not split)
         self.analysis_config.setEnabled(not split)
@@ -841,7 +907,10 @@ class MainWindow(QtWidgets.QMainWindow):
         split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
         return (d, self.field_box.currentIndex(), max(self.analysis_config.currentIndex(), 0),
                 self.view_box.currentData(), split, max(self.wl_box.currentIndex(), 0),
-                self.rs_radius.value(), self.rs_width.value(), self.rs_ring.isChecked())
+                self.rs_radius.value(), self.rs_width.value(), self.rs_ring.isChecked(),
+                (("opd_tilt", self.opd_tilt.isChecked()), ("psf_tilt", self.psf_tilt.isChecked()),
+                 ("pixel", self.psf_pixel.value()), ("grid", self.psf_grid.value()),
+                 ("sampling", self.sampling.currentData())))
 
     def _refresh_analysis(self):
         sel = self.selected()
@@ -889,8 +958,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rx.setPlainText("\n".join(out))
 
     def _refresh_perf(self, sel):
+        eng = [d for d in sel if isinstance(d, R.EngineDesign)]
+        if eng:
+            k = self.scan_box.findData((eng[0].stats or {}).get("scan", "radial"))
+            self.scan_box.setCurrentIndex(max(k, 0))
+        self.scan_box.setEnabled(bool(eng))
         draw_performance(self.perf_plot.figure, sel)
         self.perf_plot.canvas.draw_idle()
+
+    def _scan_changed(self):
+        """Re-evaluate the selected surface designs on the chosen field scan."""
+        mode = self.scan_box.currentData()
+        for d in self.selected():
+            if isinstance(d, R.EngineDesign) and (d.stats or {}).get("scan", "radial") != mode:
+                d.stats = dict(d.stats or {}, scan=mode)
+                self._lensdata_changed(d)
 
     def _refresh_merit(self):
         if self.tabs.currentWidget() is not self.merit_plot:
@@ -1049,6 +1131,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.running:
             return
         self.running = True
+        self._select_new = True
         self.t_start = time.time()
         self.busy.show()
         self._update_enabled()
@@ -1076,7 +1159,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _derived(self, d, prob, params, label, seconds):
         return R.EngineDesign(f"{d.name} · {label}", prob, params, d.spec, seconds,
-                              f"{label} (from {d.name})", d.catalog, free=None)
+                              f"{label} (from {d.name})", d.catalog, free=None,
+                              stats=dict(getattr(d, "stats", None) or {}))
 
     def optimize_selected(self):
         d = self._engine_selected()
@@ -1400,23 +1484,24 @@ def draw_performance(fig, designs):
         if np.all(np.isfinite(q["tangential"])):
             c.plot(q["tangential"], q["curve_deg"], color=col, lw=2)
             c.plot(q["sagittal"], q["curve_deg"], color=col, lw=2, ls="--")
-        nz = q["field_deg"] > 0  # distortion is undefined (0/0) on axis
+        nz = q.get("radial_deg", q["field_deg"]) > 1e-9  # distortion is 0/0 on axis
         e.plot(100 * q["distortion"][nz], q["field_deg"][nz], color=col, lw=2)
         for m, cq in enumerate(q.get("configs", [])[1:], start=1):  # further configurations
             ls = [":", "-.", (0, (5, 2)), (0, (1, 1))][(m - 1) % 4]
             a.plot(cq["field_deg"], cq["rms_wfe"], color=col, lw=1.5, ls=ls,
                    label=f"{d.name}: {cq['name']}")
             b.plot(cq["field_deg"], cq["rms_spot_um"], color=col, lw=1.5, ls=ls)
-            nz = cq["field_deg"] > 0
+            nz = cq.get("radial_deg", cq["field_deg"]) > 1e-9
             e.plot(100 * cq["distortion"][nz], cq["field_deg"][nz], color=col, lw=1.5, ls=ls)
     a.axhline(0.07, color=P.MUTED, lw=1, ls=":")
     a.text(0.2, 0.072, "Maréchal 0.07", fontsize=7.5, color=P.MUTED, va="bottom")
-    a.set(xlabel="field angle [deg]", ylabel="RMS wavefront error [waves]")
-    b.set(xlabel="field angle [deg]", ylabel="RMS spot radius [µm]")
+    lab = designs[0].perf.get("field_label", "field angle [deg]")
+    a.set(xlabel=lab, ylabel="RMS wavefront error [waves]")
+    b.set(xlabel=lab, ylabel="RMS spot radius [µm]")
     c.axvline(0, color=P.MUTED, lw=0.8)
-    c.set(xlabel="focus shift [mm] (solid T, dashed S)", ylabel="field angle [deg]")
+    c.set(xlabel="focus shift [mm] (solid T, dashed S)", ylabel=lab)
     e.axvline(0, color=P.MUTED, lw=0.8)
-    e.set(xlabel="distortion [%]", ylabel="field angle [deg]")
+    e.set(xlabel="distortion [%]", ylabel=lab)
     for ax in axes.flat:
         ax.xaxis.label.set_size(8)
         ax.yaxis.label.set_size(8)

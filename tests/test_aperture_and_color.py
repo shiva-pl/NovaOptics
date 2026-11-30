@@ -103,3 +103,48 @@ def test_lenses_drawn_whole_and_highlighted():
     from matplotlib.colors import to_rgba
 
     assert any(p.get_facecolor()[:3] == to_rgba(HIGHLIGHT)[:3] for p in ax.patches)
+
+
+def test_psf_on_a_pixel_grid_with_and_without_tilt():
+    from novaoptics.engine import analysis as A
+
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=1 / 51.68, t=4.0, material="N-BK7")
+    b.add(c=-1 / 300.0, t=83.0)
+    b.image()
+    system, P = b.build()
+    spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    fft = A.psf(P, system, spec, (0.0, 0.0), 0.55, n=96, pad=4)
+    grid = A.psf_grid(P, system, spec, (0.0, 0.0), 0.55, n=96, pixel_um=0.5, grid=81)
+    assert grid["strehl"] == pytest.approx(fft["strehl"], abs=2e-3)
+    assert grid["dx_um"] == pytest.approx(0.5) and grid["I"].shape == (81, 81)
+    # a dispersed wavelength: without tilt removal the PSF sits where its chief ray lands
+    system, P, sp = _grating_lens()
+    out = A.psf_grid(P, system, sp, (0.0, 0.0), 0.6, n=64, pixel_um=2.0, grid=701,
+                     remove_tilt=False)
+    b6 = bundle(P, system, sp, (0.0, 0.0), 0.6, jnp.array([0.0]), jnp.array([0.0]))
+    dy = float(b6["chief_img"][1] - b6["chief_ref_img"][1]) * 1e3  # um
+    iy, ix = np.unravel_index(np.argmax(out["I"]), out["I"].shape)
+    assert abs(out["y_um"][iy] - dy) < 3 * out["dy_um"] and abs(dy) > 50
+    centered = A.psf_grid(P, system, sp, (0.0, 0.0), 0.6, n=64, pixel_um=2.0, grid=41)
+    iy, ix = np.unravel_index(np.argmax(centered["I"]), centered["I"].shape)
+    assert (iy, ix) == (20, 20)
+
+
+def test_design_statistics_options():
+    from novaoptics.engine import design as ED
+    from novaoptics.gui import runner as R
+
+    system, P, spec = _grating_lens()
+    spec = dataclasses.replace(spec, fields=((-1.0, 0.5), (1.0, 0.5)))
+    prob = EM.Problem(system, (EM.Config(),))
+    d = R.EngineDesign("g", prob, EM.make_params(P, prob), spec)
+    R.evaluate_engine(d)
+    plain = d.perf["mean_spot_um"]
+    d.stats = {"ignore_lateral_color": True, "scan": "x"}
+    R.evaluate_engine(d)
+    assert d.perf["mean_spot_um"] < 0.02 * plain  # the dispersion was most of the "spot"
+    assert d.perf["field_label"].startswith("field x") and d.perf["field_deg"][0] == -1.0
+    fields, s, label = ED.field_scan(spec, "y", 5)  # all fields at y = 0.5: 0 .. 0.5
+    assert s[0] == 0.0 and s[-1] == 0.5 and all(f[0] == 0.0 for f in fields)

@@ -250,23 +250,94 @@ def mtf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, p=None)
     return out
 
 
+def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=None,
+             grid=128, remove_tilt=True):
+    """PSF on a pixel grid of your choice (matrix Fourier transform of the pupil: any
+    pixel size and grid, no padding), Fraunhofer with the image-space direction cosines
+    of the real rays.  remove_tilt: each wavelength's wavefront tilt removed, so its PSF
+    is centered on its own image point (otherwise the grid is centered on the reference
+    chief ray and lateral color / dispersion moves the PSF).  pixel_um None: a quarter of
+    lambda / (2 NA).  The pupil sampling n limits the image window to one period,
+    lambda / (NA * 2 / (n - 1)), around each wavelength's PSF (zero outside: raise n for
+    wider PSFs).  Strehl units per wavelength; polychromatic with the spectral weights.
+    Same result layout as `psf`."""
+    from .system import frames
+
+    wls, wts = _wl_list(spec, wl)
+    f = _grid_fn(system, spec, n)
+    g = np.linspace(-1.0, 1.0, n)
+    X, Y = np.meshgrid(g, g)
+    disc = X**2 + Y**2 <= 1.0
+    amp = np.asarray(spec.amplitude(np.sqrt(X**2 + Y**2))) if hasattr(spec, "amplitude") \
+        else np.ones_like(X)
+    R_img = np.asarray(frames(params, system)[-1][1])
+    total = ideal = None
+    x = None
+    for w_l, w in zip(wls, wts):
+        opd, img, dirs, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(w_l, float),
+                                    jnp.asarray(spec.ref_wavelength, float))
+        mask = disc & np.asarray(ok).reshape(n, n)
+        W = np.asarray(opd).reshape(n, n) / (w_l * 1e-3)
+        # the tilt is always taken out of the pupil (a large one, e.g. dispersion, would
+        # alias on the pupil grid); without remove_tilt it moves the grid instead
+        A = np.c_[np.ones(mask.sum()), X[mask], Y[mask]]
+        cf, *_ = np.linalg.lstsq(A, W[mask], rcond=None)
+        W = W - (cf[0] + cf[1] * X + cf[2] * Y)
+        P = np.where(mask, amp * np.exp(2j * np.pi * W), 0.0)
+        P0 = np.where(mask, amp, 0.0)
+        cL, cM = _dircos_fit(dirs, R_img, X, Y, mask)
+        lam = w_l * 1e-3
+        if x is None:
+            na = max(abs(cL[1]), abs(cM[2]), 1e-9)
+            px = (pixel_um * 1e-3) if pixel_um else spec.ref_wavelength * 1e-3 / (2 * na) / 4
+            x = (np.arange(grid) - grid // 2) * px
+        # field at image point x: sum over the pupil of P exp(-i k L x); a wavefront tilt
+        # of cf waves across the unit pupil puts the PSF at x = cf lambda / (dL/dX)
+        sx = 0.0 if remove_tilt else cf[1] * lam / cL[1]
+        sy = 0.0 if remove_tilt else cf[2] * lam / cM[2]
+        Ax = np.exp(-2j * np.pi / lam * np.outer(x - sx, cL[1] * g))  # [grid, n] (columns: X)
+        Ay = np.exp(-2j * np.pi / lam * np.outer(x - sy, cM[2] * g))  # rows: Y
+        Ax0 = np.exp(-2j * np.pi / lam * np.outer(x, cL[1] * g))
+        Ay0 = np.exp(-2j * np.pi / lam * np.outer(x, cM[2] * g))
+        # the pupil grid's step makes the image periodic: keep one period around the PSF
+        dg = g[1] - g[0]
+        win_x = np.abs(x - sx) <= 0.5 * lam / (abs(cL[1]) * dg)
+        win_y = np.abs(x - sy) <= 0.5 * lam / (abs(cM[2]) * dg)
+        win = win_y[:, None] & win_x[None, :]
+        s = np.abs(P0.sum()) ** 2  # the perfect pupil's peak
+        I = np.where(win, np.abs(Ay @ P @ Ax.T) ** 2 / s, 0.0)
+        I0 = np.abs(Ay0 @ P0 @ Ax0.T) ** 2 / s
+        total = w * I if total is None else total + w * I
+        ideal = w * I0 if ideal is None else ideal + w * I0
+    strehl = float(total.max() / ideal.max())
+    d_um = (x[1] - x[0]) * 1e3
+    return {"I": total / total.sum(), "I_ideal": ideal / ideal.sum(), "x_um": x * 1e3,
+            "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
+            "wavelengths": list(wls), "remove_tilt": remove_tilt}
+
+
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
 
 
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
-            wl=None, rs_region=None, rs_ring=False, n=64, pad=4):
+            wl=None, rs_region=None, rs_ring=False, n=64, pad=4, opd_remove_tilt=False,
+            psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64):
     """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
-    OPD map then uses the reference wavelength).  "rs": the Rayleigh-Sommerfeld PSF of
-    the on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`."""
+    OPD map then uses the reference wavelength).  The PSF is computed on a pixel grid
+    (psf_pixel_um, psf_size pixels; tilt removed by default, see psf_grid); the MTF from an FFT
+    PSF with a pupil grid of mtf_sampling.  "rs": the Rayleigh-Sommerfeld PSF of the
+    on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`."""
     out = {}
     if "spot" in views:
         out["spot"] = spot_diagram(params, system, spec, field, wl=wl)
     if "opd" in views:
-        out["opd"] = opd_map(params, system, spec, field, wl)
-    if "psf" in views or "mtf" in views:
-        out["psf"] = psf(params, system, spec, field, wl, n, pad)
-        if "mtf" in views:
-            out["mtf"] = mtf(params, system, spec, field, p=out["psf"])
+        out["opd"] = opd_map(params, system, spec, field, wl, remove_tilt=opd_remove_tilt)
+    if "psf" in views:
+        out["psf"] = psf_grid(params, system, spec, field, wl, n, psf_pixel_um, psf_size,
+                              psf_remove_tilt)
+    if "mtf" in views:
+        p = psf(params, system, spec, field, wl, int(mtf_sampling), pad)
+        out["mtf"] = mtf(params, system, spec, field, p=p)
     if "rs" in views:
         out["rs"] = rs_psf(params, system, spec, wl, rs_region, rs_ring)
     return out

@@ -460,21 +460,51 @@ def per_wavelength_focus(problem: EM.Problem, params, spec: Spec, weights=None):
     return prob, EM.make_params(params["s"], prob)
 
 
-def dense_report(problem: EM.Problem, params, spec: Spec, n_field=21, n_rings=8, n_arms=16):
-    """RMS wavefront error on a dense field grid (0 .. the largest field, along the
-    direction of the largest field) and a denser pupil, per configuration."""
+def field_scan(spec: Spec, mode="radial", n=21):
+    """Field points for performance plots: (fields, coordinate [deg], axis label).
+
+    radial: 0 .. the largest field along its direction; x / y: across the defined fields'
+    x (y) range at their mean y (x) (a slit, for instance), or 0 .. the value when they
+    all share it."""
+    F = np.asarray(spec.fields, float)
+    if mode in ("x", "y"):
+        k = 0 if mode == "x" else 1
+        lo, hi = F[:, k].min(), F[:, k].max()
+        if hi - lo < 1e-12:
+            lo, hi = min(0.0, lo), max(0.0, hi)
+            if hi - lo < 1e-12:
+                hi = float(np.abs(F).max()) or 1.0
+        other = float(F[:, 1 - k].mean())
+        s = np.linspace(lo, hi, n)
+        pts = np.zeros((n, 2))
+        pts[:, k], pts[:, 1 - k] = s, other
+        label = f"field {mode} [deg]" + (f" at {'y' if k == 0 else 'x'} = {other:g}°"
+                                          if abs(other) > 1e-12 else "")
+        return tuple(tuple(float(v) for v in p) for p in pts), s, label
     fmax = max(spec.fields, key=lambda f: np.hypot(*f))
     r = np.hypot(*fmax)
     u = np.asarray(fmax) / r if r > 0 else np.array([0.0, 1.0])
-    fields = tuple(tuple(float(v) for v in u * a) for a in np.linspace(0, r, n_field))
-    configs = tuple(dataclasses.replace(c, fields=fields) for c in problem.configs)
+    s = np.linspace(0, r, n)
+    return tuple(tuple(float(v) for v in u * a) for a in s), s, "field angle [deg]"
+
+
+def dense_report(problem: EM.Problem, params, spec: Spec, n_field=21, n_rings=8, n_arms=16,
+                 scan="radial", ignore_lateral_color=False, split=True):
+    """RMS wavefront error on a dense field scan (see field_scan) and a denser pupil, per
+    configuration.  split: each configuration at its own wavelengths (if it has them);
+    otherwise every configuration at the design's wavelengths (one common image plane
+    each).  ignore_lateral_color: each wavelength about its own chief ray."""
+    fields, s, label = field_scan(spec, scan, n_field)
+    configs = tuple(dataclasses.replace(c, fields=fields, **({} if split else
+                                        {"wavelengths": None, "wl_weights": None}))
+                    for c in problem.configs)
     prob = dataclasses.replace(problem, configs=configs,
                                targets=dataclasses.replace(problem.targets, n_rings=n_rings,
                                                            n_arms=n_arms))
-    per = EM.rms_wfe(params, prob, spec)
+    per = EM.rms_wfe(params, prob, spec, ignore_lateral_color=ignore_lateral_color)
     allw = np.concatenate(per)
     return {"per_config": per, "mean_wfe": float(allw.mean()), "max_wfe": float(allw.max()),
-            "field_deg": np.linspace(0, r, n_field)}
+            "field_deg": s, "fields": fields, "label": label}
 
 
 # --------------------------------------------------------------------------- components

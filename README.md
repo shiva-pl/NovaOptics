@@ -773,7 +773,14 @@ tracers agree to 1e-14 mm on all four example designs.
   former Pol2Cart / Cart2Pol and more accurate (1e-5 on a smooth test image).
 
 **Image analysis tab.** *Show* picks the overview (spot, OPD, PSF, MTF) or one of spot
-diagram, FFT PSF, MTF, OPD map and Rayleigh–Sommerfeld PSF. By default all wavelengths
+diagram, PSF, MTF, OPD map and Rayleigh–Sommerfeld PSF. Options: OPD with tilt removed;
+the PSF on a pixel grid of your choice (pixel size, grid size; a matrix Fourier
+transform of the pupil, so any sampling works without padding), with each wavelength's
+tilt removed by default (centered on its own image point) or placed where it lands
+around the reference chief ray (dispersion and lateral color visible; the tilt moves
+the grid instead of being sampled on the pupil, so a far-off PSF does not alias); the
+pupil sampling of the PSF and MTF (it sets the image window, λ / (NA · 2/(n − 1)), and
+the MTF's resolution). By default all wavelengths
 are evaluated on the selected configuration's image plane, polychromatic or one
 wavelength. For multi-configuration designs whose configurations evaluate their own
 wavelengths (spectrum from defocus), *wavelength per configuration* shows a matrix:
@@ -819,7 +826,11 @@ scale × another parameter + offset). *Add lens* / *Add mirror* insert an object
 the selected one (a lens splits the space, a mirror folds the beam); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
 **System** tab holds the specification (aperture: entrance pupil or stop size, fields,
-wavelengths and weights, apodization, targets) and the configurations, whose operands are object parameters.
+wavelengths and weights, apodization, targets), the options of the design statistics
+(ignore lateral color: each wavelength about its own chief ray / centroid, for
+dispersing designs; configurations at their own wavelengths or all wavelengths on each
+image plane; the Performance tab adds the field scan: radial, or across the fields' x
+or y range, e.g. along a slit) and the configurations, whose operands are object parameters.
 Surface-by-surface data is used only for Zemax files. Designs can be saved and reopened as JSON, including
 their layout and catalog, and figures can be exported.
 

@@ -99,6 +99,21 @@ class LensDataEditor(QtWidgets.QWidget):
                 c += 2
         v.addWidget(g)
 
+        g = QtWidgets.QGroupBox("Design statistics (the design table and the Performance tab)")
+        h = QtWidgets.QHBoxLayout(g)
+        self.st_ilc = QtWidgets.QCheckBox("ignore lateral color")
+        self.st_ilc.setToolTip("RMS wavefront and spot of each wavelength about its own chief "
+                               "ray / centroid: for dispersing designs (spectrometers)")
+        self.st_split = QtWidgets.QCheckBox("configurations at their own wavelengths "
+                                            "(split image planes)")
+        self.st_split.setToolTip("off: every configuration evaluated at all the design's "
+                                 "wavelengths on its image plane")
+        self.st_split.setChecked(True)
+        h.addWidget(self.st_ilc)
+        h.addWidget(self.st_split)
+        h.addStretch(1)
+        v.addWidget(g)
+
         v.addWidget(QtWidgets.QLabel("Configurations: each operand column is an object "
                                      "parameter the configurations override; wavelengths per "
                                      "configuration optional"))
@@ -122,6 +137,7 @@ class LensDataEditor(QtWidgets.QWidget):
 
     def _set_enabled(self, on):
         for w in (self.ctable, self.apply_btn, self.aperture, self.stop_sd, self.epd,
+                  self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
                   self.apod_g):
@@ -156,6 +172,9 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_g.setText(f"{spec.apod_g:g}")
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
+        st = d.stats or {}
+        self.st_ilc.setChecked(bool(st.get("ignore_lateral_color", False)))
+        self.st_split.setChecked(bool(st.get("split", True)))
         self._load_configs()
 
     def _aperture_changed(self, *_):
@@ -328,6 +347,8 @@ class LensDataEditor(QtWidgets.QWidget):
             return
         d = self.design
         d.problem, d.params, d.spec, d.free = prob, params, spec, free
+        d.stats = dict(d.stats or {}, ignore_lateral_color=self.st_ilc.isChecked(),
+                       split=self.st_split.isChecked())
         self.changed.emit(d)
 
 

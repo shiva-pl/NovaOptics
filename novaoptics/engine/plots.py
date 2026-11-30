@@ -54,6 +54,8 @@ def draw_opd(fig, ax, o):
 def draw_psf(fig, ax, p, half_width_um=None, log=True):
     I = p["I"] / p["I"].max() * p["strehl"]
     x, y = p["x_um"], p["y_um"]
+    if half_width_um is None and "remove_tilt" in p:  # a chosen pixel grid: all of it
+        half_width_um = max(abs(x[0]), abs(x[-1]))
     if half_width_um is None:  # show where the light is
         prof = I.sum(0)
         keep = np.where(prof > prof.max() * 1e-3)[0]
@@ -75,7 +77,9 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     ax.set_ylabel("y [µm]", fontsize=8, color=INK)
     wls = p.get("wavelengths", [])
     kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
-    _label(ax, f"PSF (FFT, {kind})  Strehl {p['strehl']:.3f}")
+    how = "FFT" if "remove_tilt" not in p else ("tilt removed" if p["remove_tilt"] else
+                                                 "at the reference chief ray")
+    _label(ax, f"PSF ({kind}, {how}, {p['dx_um']:.3g} µm px)  Strehl {p['strehl']:.3f}")
 
 
 def draw_mtf(ax, m, max_freq=None):
