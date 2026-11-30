@@ -368,6 +368,19 @@ def parameters(o: Obj, system):
     return out
 
 
+def visible_free(problem, params, free):
+    """The variables of `free` that the object editor shows (and can switch off), plus
+    the configuration values: parameters without an object row are not varied."""
+    shown = set()
+    for o in objects(problem.system, params["s"]):
+        for _, i, k in parameters(o, problem.system):
+            shown.add((i, k))
+            if k == "nd":
+                shown.add((i, "vd"))
+    return {"s": [{k: v for k, v in d.items() if (i, k) in shown}
+                  for i, d in enumerate(free["s"])], "mc": free["mc"]}
+
+
 def param_label(system, params, i, key):
     """'L2 gap after', 'M1 R' ... for surface parameter (i, key)."""
     for o in objects(system, params):

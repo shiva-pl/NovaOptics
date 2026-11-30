@@ -88,3 +88,34 @@ def test_parameters_labels_and_vary():
     q = OB.set_pickup(prob, 2, "c", (1, "c"), -1.0)
     assert q.pickups == ((2, "c", 1, "c", -1.0, 0.0),)
     assert OB.set_pickup(q, 2, "c").pickups == ()
+
+
+def test_dummies_are_not_variables_and_misses_are_penalized():
+    import dataclasses
+
+    from novaoptics.engine import Spec
+    from novaoptics.engine import design as ED
+    from novaoptics.engine import meritfn as MF
+
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=0.0, t=5.0, label="dummy")  # air to air: no optical effect
+    b.add(c=1 / 40.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 200.0, t=40.0)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    free = ED.variables(prob)
+    assert "c" not in free["s"][1] and free["s"][2]["c"] and free["s"][1]["t"]
+    # only what the object editor shows is varied (no hidden parameters)
+    P = EM.make_params(prm, prob)
+    hidden = {"s": [dict(d) for d in free["s"]], "mc": free["mc"]}
+    hidden["s"][1]["c"] = True
+    assert "c" not in OB.visible_free(prob, P, hidden)["s"][1]
+    # a ray that misses a surface is a large merit error
+    spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    q = dataclasses.replace(prob, merit=MF.MeritFunction(default=MF.DefaultMerit(spot=False)))
+    ok = np.asarray(MF.default_residuals(P, q, spec, EM.make_cfg()))
+    P["s"][1]["c"] = np.asarray(1.0)  # a 1 mm radius: the 8 mm beam misses it
+    bad = np.asarray(MF.default_residuals(P, q, spec, EM.make_cfg()))
+    assert np.sum(bad**2) - np.sum(ok**2) > 1e5  # MISS per failed ray (weighted)

@@ -38,6 +38,7 @@ import numpy as np
 from . import operands as OPS
 
 SEPARATORS = ("BLNK", "CONF", "DMFS")
+MISS = 1e3  # residual of a ray that fails (in units of the block's residuals)
 
 
 @dataclass(frozen=True)
@@ -327,9 +328,13 @@ def default_residuals(params, problem, spec, cfg, spot=True):
                 ref = wl if dm.ignore_lateral_color else d["ref"]
                 b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=ref)
                 opd = _remove_reference(b["opd"] / (wl * 1e-3), wt, px, py, dm.reference)
-                return opd, b["img"], b["chief_ref_img"]
+                return opd, b["img"], b["chief_ref_img"], b["ok"]
 
-            opd, img, chief = jax.vmap(per_field)(fields)
+            opd, img, chief, ok = jax.vmap(per_field)(fields)
+            # rays that miss a surface (or are totally reflected) are a large error, so a
+            # step that breaks the system is never accepted
+            out.append((jnp.where(ok, 0.0, MISS) * jnp.sqrt(d["w"][j][:, None] *
+                                                           wt[None, :])).ravel())
             w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
             if dm.target == "ring":
                 out.append(_ring_residuals(img, chief, px, py, wt, w, dm.ring_radius, wl))

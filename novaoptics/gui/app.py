@@ -1170,7 +1170,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def fn():
             t = time.time()
-            free = d.free or ED.variables(d.problem)
+            from ..engine.objects import visible_free
+
+            free = visible_free(d.problem, d.params, d.free or ED.variables(d.problem))
             p, info = ED.optimize_design(d.problem, d.params, d.spec, free, iters=200)
             print(f"cost {info['history'][0]:.4g} -> {info['cost']:.4g} in {info['iters']} "
                   f"iterations")

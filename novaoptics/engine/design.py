@@ -64,13 +64,22 @@ def variables(problem: EM.Problem, curvatures=True, thicknesses=True, glasses=Tr
     """Free-variable tree: curvatures, thicknesses (every space but the image's),
     model glasses, aspheric coefficients and configuration values.  Base values that
     every configuration overrides are not free (they would have no effect)."""
+    from .materials import AIR
+
     S = problem.system.surfaces
     over = _overridden_everywhere(problem)
     surf = []
+    before = "air"
     for i, s in enumerate(S):
         d = {}
+        # a dummy (air on both sides, no phase) has no optical effect: its shape is not a
+        # variable (bent, it would only make rays miss it)
+        dummy = (s.interact == "refract" and not s.phase and before in AIR and
+                 s.material in AIR)
+        if s.interact == "refract" or s.shape == "cb":
+            before = s.material if s.interact == "refract" else before
         if i not in exclude:
-            if s.interact in ("refract", "reflect"):
+            if s.interact in ("refract", "reflect") and not dummy:
                 if curvatures:
                     d["c"] = True
                 if conics and s.shape != "qbfs":
