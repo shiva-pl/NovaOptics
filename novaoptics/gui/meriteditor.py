@@ -70,6 +70,10 @@ class MeritEditor(QtWidgets.QWidget):
         self.arms.setRange(4, 48)
         self.arms.setValue(12)
         self.spot = QtWidgets.QCheckBox("ray errors too")
+        self.ignore_lc = QtWidgets.QCheckBox("ignore lateral color")
+        self.ignore_lc.setToolTip("each wavelength referenced to its own chief ray on the "
+                                  "common image plane: lateral color does not count (for "
+                                  "dispersing systems, e.g. spectrometers)")
         self.dweight = QtWidgets.QLineEdit("1")
         self.dweight.setMaximumWidth(60)
         self.target = QtWidgets.QComboBox()
@@ -80,13 +84,18 @@ class MeritEditor(QtWidgets.QWidget):
         self.ring_radius.setPlaceholderText("free")
         self.ring_radius.setToolTip("ring radius [mm] (empty: the bundle's own mean radius)")
         self.ring_radius.setMaximumWidth(80)
-        for lab, w in (("target", self.target), ("ring radius [mm]", self.ring_radius),
-                       ("reference", self.reference), ("wavelengths", self.waves),
-                       ("rings", self.rings), ("arms", self.arms), ("", self.spot),
-                       ("weight", self.dweight)):
-            if lab:
-                f.addWidget(QtWidgets.QLabel(lab))
-            f.addWidget(w)
+        f2 = QtWidgets.QHBoxLayout()
+        gv.insertLayout(1, f2)
+        for row_, items in ((f, (("target", self.target), ("ring radius [mm]", self.ring_radius),
+                                 ("reference", self.reference), ("wavelengths", self.waves))),
+                            (f2, (("pupil rings", self.rings), ("arms", self.arms),
+                                  ("", self.spot), ("", self.ignore_lc),
+                                  ("weight", self.dweight)))):
+            for lab, w in items:
+                if lab:
+                    row_.addWidget(QtWidgets.QLabel(lab))
+                row_.addWidget(w)
+            row_.addStretch(1)
         v.addWidget(g)
 
         row = QtWidgets.QHBoxLayout()
@@ -168,6 +177,7 @@ class MeritEditor(QtWidgets.QWidget):
         self.spot.setChecked(dm.spot)
         self.dweight.setText(f"{dm.weight:g}")
         self.target.setCurrentIndex(1 if dm.target == "ring" else 0)
+        self.ignore_lc.setChecked(dm.ignore_lateral_color)
         self.ring_radius.setText("" if dm.ring_radius is None else f"{dm.ring_radius:g}")
         n = len(self.design.problem.configs) if self.design is not None else None
         self.dm_info.setText(dm.describe(n))
@@ -319,6 +329,7 @@ class MeritEditor(QtWidgets.QWidget):
             rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
             weight=float(self.dweight.text() or 1),
             target="ring" if self.target.currentIndex() == 1 else "point",
+            ignore_lateral_color=self.ignore_lc.isChecked(),
             ring_radius=float(self.ring_radius.text()) if self.ring_radius.text().strip()
             else None)
 

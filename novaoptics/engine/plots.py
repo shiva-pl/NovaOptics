@@ -208,31 +208,47 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
 
     key = (system, spec, n_rays, n_pts)
     if key not in _GEOM:
+        from .components import group
+
         if len(_GEOM) > 16:
             _GEOM.clear()
+        # lenses (and cemented groups) are drawn whole: one semi-diameter for all their
+        # surfaces
+        lens_groups = [list(c.surfaces) for c in group(system)
+                       if c.kind in ("lens", "screen") and c.end > c.start]
         wl = spec.ref_wavelength
         py = jnp.linspace(-1, 1, n_rays)
         fields = jnp.asarray(spec.fields, float)
 
         def geom(surfs):
+            from .trace import pupil_diameter
+
             fr = frames(surfs, system)
+            epd = pupil_diameter(surfs, system, spec)
 
             def per_field(f):
                 xy = aim_chief(surfs, system, f, wl)
                 one = lambda b: trace_ray(surfs, system, wl,
-                                          *launch(xy, f, 0.0, b, spec.epd, system), fr)
+                                          *launch(xy, f, 0.0, b, epd, system), fr)
                 r = jax.vmap(one)(py)
                 return r["pts"], r["local"]
 
             pts, loc = jax.vmap(per_field)(fields)
             sd = jnp.sqrt(jnp.max(loc[..., 0] ** 2 + loc[..., 1] ** 2, axis=(0, 1))) * 1.02
-            # the part of each surface the rays use (an off-axis section, not its parent)
+            # surfaces whose used part contains the vertex are drawn whole (symmetric);
+            # others are off-axis sections (e.g. of a paraboloid) and drawn as used
             lo = jnp.min(loc[..., 1], axis=(0, 1))
             hi = jnp.max(loc[..., 1], axis=(0, 1))
-            centered = jnp.abs(lo + hi) < 0.2 * (hi - lo) + 1e-9
+            centered = (lo <= 1e-9) & (hi >= -1e-9)
+            half = jnp.maximum(jnp.abs(lo), jnp.abs(hi)) * 1.02 + 1e-3
+            for g in lens_groups:
+                idx = jnp.asarray(g)
+                whole = jnp.all(centered[idx])
+                half = half.at[idx].set(jnp.where(whole, jnp.max(half[idx]), half[idx]))
             pad = 0.02 * (hi - lo) + 1e-3
-            lo = jnp.where(centered, -sd, lo - pad)
-            hi = jnp.where(centered, sd, hi + pad)
+            lo = jnp.where(centered, -half, lo - pad)
+            hi = jnp.where(centered, half, hi + pad)
+            sd = jnp.where(centered, half, sd)
             curves = []
             for i, s in enumerate(system.surfaces):
                 O, R = fr[i]
@@ -249,15 +265,19 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
     return tuple(np.asarray(a) for a in out)
 
 
+HIGHLIGHT = "#e8590c"
+
+
 def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, problem=None,
-                geometry=None):
+                geometry=None, highlight=None):
     """Meridional (y-z) drawing of an engine system: surfaces as sag curves placed with
     their coordinate frames, glass shaded between consecutive refracting surfaces,
     mirrors as thick lines, rays of every field at the reference wavelength.
 
     `params` is a list of surface dicts, or a design tree {"s", "mc"} with `problem`
     and `config` (configuration index) to draw one configuration.  `geometry`: a
-    precomputed system_geometry() result (e.g. from a worker thread)."""
+    precomputed system_geometry() result (e.g. from a worker thread).  `highlight`:
+    (first, last) surface indices of an object to emphasize (the selected one)."""
     from matplotlib.patches import Polygon
 
     from ..plot import GLASS, GLASS_EDGE, PHASE
@@ -278,6 +298,7 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     S = system.surfaces
     drawn = [s.shape != "cb" and not (i == system.n - 1 and s.interact == "none")
              for i, s in enumerate(S)]
+    hl = (lambda i: highlight[0] <= i <= highlight[1]) if highlight else (lambda i: False)
     for i, s in enumerate(S):
         if not drawn[i]:
             continue
@@ -287,18 +308,29 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
                      None)
             if j is not None:
                 poly = np.r_[c[:, [2, 1]], curves[j][::-1][:, [2, 1]]]
-                ax.add_patch(Polygon(poly, closed=True, fc=GLASS, ec=GLASS_EDGE, lw=0.8,
-                                     zorder=0))
+                on = hl(i) and hl(j)
+                ax.add_patch(Polygon(poly, closed=True, fc=HIGHLIGHT if on else GLASS,
+                                     ec=HIGHLIGHT if on else GLASS_EDGE, lw=1.6 if on else 0.8,
+                                     alpha=0.45 if on else 1.0, zorder=0))
+        col = HIGHLIGHT if hl(i) else None
         if s.interact == "reflect":
-            ax.plot(c[:, 2], c[:, 1], color=GLASS_EDGE, lw=2.2)
+            ax.plot(c[:, 2], c[:, 1], color=col or GLASS_EDGE, lw=3.2 if col else 2.2)
         elif s.stop:
-            ax.plot(c[[0, 0], 2], [c[0, 1] * 1.05, c[0, 1] * 1.6], color=INK, lw=1.5)
-            ax.plot(c[[-1, -1], 2], [c[-1, 1] * 1.05, c[-1, 1] * 1.6], color=INK, lw=1.5)
+            # the stop: marks outside the beam (along the stop plane, both sides)
+            e = (c[-1] - c[0]) / max(np.linalg.norm(c[-1] - c[0]), 1e-12)
+            L = 0.6 * np.linalg.norm(c[-1] - c[0]) / 2
+            for p0, sgn in ((c[0], -1.0), (c[-1], 1.0)):
+                p1 = p0 + sgn * e * L
+                ax.plot([p0[2], p1[2]], [p0[1], p1[1]], color=col or INK, lw=2.4 if col else 1.5)
+        elif col is not None:
+            ax.plot(c[:, 2], c[:, 1], color=col, lw=2.0)
         if s.phase and np.any(np.abs(np.asarray(surfs[i]["pcoef"])) > 1e-9):
             ax.plot(c[:, 2], c[:, 1], color=PHASE, lw=1.8, ls=(0, (2, 1.5)))
     hi = np.max(np.abs((pts[:, :, -1, :] - O_img) @ R_img[:, 1])) * 1.15 + 1e-3  # along the image
     yy = np.array([-hi, hi])
-    ax.plot(O_img[2] + R_img[2, 1] * yy, O_img[1] + R_img[1, 1] * yy, color=INK, lw=1.0)
+    on = hl(len(S) - 1)
+    ax.plot(O_img[2] + R_img[2, 1] * yy, O_img[1] + R_img[1, 1] * yy,
+            color=HIGHLIGHT if on else INK, lw=2.4 if on else 1.0)
     ax.set_aspect("equal")
     ax.axis("off")
     if title:

@@ -261,6 +261,26 @@ def launch(xy_chief, field_deg, px, py, epd, system: System):
     return o, d
 
 
+def pupil_diameter(params, system: System, spec, wl_um=None):
+    """Entrance pupil diameter [mm]: spec.epd, or with spec.aperture == "stop" the
+    diameter that fills the stop (its semi-diameter params[stop]["sd"]) by the paraxial
+    pupil magnification of the on-axis bundle (differentiable: lenses in front of the
+    stop may change it)."""
+    if getattr(spec, "aperture", "epd") != "stop":
+        return spec.epd
+    i = system.stop
+    wl = spec.ref_wavelength if wl_um is None else wl_um
+    f0 = jnp.zeros(2)
+    xy = aim_chief(params, system, f0, wl)
+
+    def y_stop(h):
+        o, d = launch(xy, f0, 0.0, 1.0, 2.0 * h, system)
+        return trace_ray(params, system, wl, o, d)["local"][i, 1]
+
+    _, m = jax.jvp(y_stop, (jnp.asarray(0.0),), (jnp.asarray(1.0),))
+    return 2.0 * params[i]["sd"] / jnp.abs(m)
+
+
 def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chief=None,
            ref_wl=None):
     """Trace a pupil sample (px, py arrays) at one field and wavelength.
@@ -274,9 +294,10 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
     if xy_chief is None:
         xy_chief = aim_chief(params, system, field_deg, ref_wl)
     fr = frames(params, system)
+    epd = pupil_diameter(params, system, spec)
 
     def one(a, b, wl):
-        o, d = launch(xy_chief, field_deg, a, b, spec.epd, system)
+        o, d = launch(xy_chief, field_deg, a, b, epd, system)
         return trace_ray(params, system, wl, o, d, fr)
 
     chief_ref = one(0.0, 0.0, ref_wl)

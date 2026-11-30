@@ -337,6 +337,14 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Spectrum", wl)
         v.addWidget(g)
 
+        # the start-design procedure: its own tab
+        self.start_panel = QtWidgets.QWidget()
+        sv = QtWidgets.QVBoxLayout(self.start_panel)
+        note = QtWidgets.QLabel("How a new design is started from the specification (left): "
+                                "phase-first (ideal phase screens morphed into glass) or a "
+                                "conventional multi-start.  Run with Run (Ctrl+R).")
+        note.setWordWrap(True)
+        sv.addWidget(note)
         g = QtWidgets.QGroupBox("Workflow")
         f = QtWidgets.QVBoxLayout(g)
         self.wf_phase = QtWidgets.QRadioButton("Phase-first (no starting design)")
@@ -355,7 +363,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f.addWidget(w)
             if isinstance(w, QtWidgets.QAbstractButton):
                 w.toggled.connect(self._update_enabled)
-        v.addWidget(g)
+        sv.addWidget(g)
 
         self.arch_box = QtWidgets.QGroupBox("Architectures (power patterns)")
         f = QtWidgets.QGridLayout(self.arch_box)
@@ -374,7 +382,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                "phase space until the design has this many elements")
         f.addWidget(QtWidgets.QLabel("Elements"), 3, 0)
         f.addWidget(self.n_elem, 3, 1)
-        v.addWidget(self.arch_box)
+        sv.addWidget(self.arch_box)
 
         self.conv_box = QtWidgets.QGroupBox("Conventional multi-start")
         f = QtWidgets.QFormLayout(self.conv_box)
@@ -382,7 +390,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.seed = _ispin(0, 2**31 - 1, o.seed)
         f.addRow("Starts", self.n_starts)
         f.addRow("Seed", self.seed)
-        v.addWidget(self.conv_box)
+        sv.addWidget(self.conv_box)
 
         g = QtWidgets.QGroupBox("Glass")
         f = QtWidgets.QVBoxLayout(g)
@@ -422,7 +430,8 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("LM iterations per morph step", self.morph_iters)
         f.addRow("Glass pull during morph", self.glass_pull)
         f.addRow("Threads", self.threads)
-        v.addWidget(g)
+        sv.addWidget(g)
+        sv.addStretch(1)
         v.addStretch(1)
 
         row = QtWidgets.QHBoxLayout()
@@ -443,6 +452,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_tabs(self):
         self.tabs = QtWidgets.QTabWidget()
+        start = QtWidgets.QScrollArea()
+        start.setWidgetResizable(True)
+        start.setWidget(self.start_panel)
+        self.tabs.addTab(start, "Start design")
         split = QtWidgets.QSplitter(Qt.Vertical)
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
@@ -474,10 +487,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.objecteditor = ObjectEditor()
         self.objecteditor.changed.connect(self._lensdata_changed)
         self.objecteditor.convert_requested.connect(self.edit_as_surfaces)
+        self.objecteditor.selected.connect(lambda _: self._redraw_layout())
+        self._last_geo = None
         split.addWidget(self.objecteditor)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 1)
         split.setSizes([500, 400])
+        self.layout_tab = split
         self.tabs.addTab(split, "Layout")
 
         self.merit_plot = PlotPanel((9, 4))
@@ -656,7 +672,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.setText("Starting… (the first run compiles; later runs reuse the cache)")
         self.busy.show()
         self._update_enabled()
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentWidget(self.layout_tab)
         threading.Thread(target=self._job, args=(opts,), daemon=True,
                          name="novaoptics-run").start()
 
@@ -943,7 +959,12 @@ class MainWindow(QtWidgets.QMainWindow):
         n = len(self.paths.get(self.source.currentText(), []))
         self.step_label.setText(f"{min(self.slider.value() + 1, n)} / {n}")
 
+    def _redraw_layout(self):
+        if self._last_geo is not None:
+            self._on_geometry(*self._last_geo)
+
     def _on_geometry(self, view, geo):
+        self._last_geo = (view, geo)
         fig = self.layout_plot.figure
         fig.clear()
         ax = fig.add_subplot()
@@ -956,7 +977,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 from ..engine.plots import draw_system
 
                 system, surfs, spec = _engine_model(view.engine, view.config)
-                draw_system(ax, surfs, system, spec, title=view.title, geometry=geo)
+                hl = self.objecteditor.selected_range() \
+                    if view.engine is self.objecteditor.design else None
+                draw_system(ax, surfs, system, spec, title=view.title, geometry=geo, highlight=hl)
                 labels = [f"{np.hypot(*f):.0f}°" for f in spec.fields]
             else:
                 P.draw_layout(ax, view.params, view.layout, view.spec, view.beta,
@@ -1019,7 +1042,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else d
         if e is not d:
             self.add_design(e)
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentWidget(self.layout_tab)
 
     def _action(self, label, fn):
         """Run fn() -> EngineDesign in the background; the result is added as a design."""

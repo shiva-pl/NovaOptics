@@ -93,6 +93,11 @@ class DefaultMerit:
     # (None: about the bundle's own mean ring radius), in um per um of wavelength
     target: str = "point"
     ring_radius: float = None
+    # every wavelength referenced to its own chief ray on the common image plane (as
+    # Zemax's "ignore lateral color"): the reference sphere (and the ray errors of the
+    # chief reference) follow each wavelength's image point, so lateral color does not
+    # count, axial color does.  For dispersing systems (spectrometers, gratings, prisms).
+    ignore_lateral_color: bool = False
 
     def describe(self, n_configs=None):
         nc = len(self.configs) if self.configs is not None else n_configs
@@ -100,7 +105,9 @@ class DefaultMerit:
         w = {"all": "all wavelengths", "own": "own wavelength per configuration"}.get(
             self.wavelengths, "listed wavelengths") if isinstance(self.wavelengths, str) \
             else "listed wavelengths per configuration"
-        what = f"RMS wavefront ({self.reference})" if self.target != "ring" else (
+        what = f"RMS wavefront ({self.reference}" + (
+            ", lateral color ignored)" if self.ignore_lateral_color else ")") \
+            if self.target != "ring" else (
             "ring focus, radius " + ("free" if self.ring_radius is None else
                                      f"{self.ring_radius:g} mm"))
         return (f"{what}, {nc or 'all'} configurations, {f}, {w}, "
@@ -308,7 +315,8 @@ def default_residuals(params, problem, spec, cfg, spot=True):
             wl = d["wls"][j]
 
             def per_field(f):
-                b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=d["ref"])
+                ref = wl if dm.ignore_lateral_color else d["ref"]
+                b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=ref)
                 opd = _remove_reference(b["opd"] / (wl * 1e-3), wt, px, py, dm.reference)
                 return opd, b["img"], b["chief_ref_img"]
 

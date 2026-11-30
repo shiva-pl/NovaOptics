@@ -121,6 +121,12 @@ class Context:
         self.cache = {} if cache is None else cache
         self._primary = primary  # primary wavelength (when config is not a Python int)
 
+    def epd(self):
+        """Entrance pupil diameter (from the stop size if the aperture floats with it)."""
+        from .trace import pupil_diameter
+
+        return pupil_diameter(self.surfs, self.system, self.spec)
+
     def in_config(self, k):
         """The context of configuration k (0-based)."""
         from .merit import config_surfaces
@@ -169,7 +175,7 @@ class Context:
         from .trace import aim_chief, launch, trace_ray
 
         xy = aim_chief(self.surfs, self.system, field_deg, wl)
-        o, d = launch(xy, field_deg, px, py, self.spec.epd, self.system)
+        o, d = launch(xy, field_deg, px, py, self.epd(), self.system)
         return trace_ray(self.surfs, self.system, wl, o, d)
 
     def image_xy(self, field_deg, wl, px, py, surface=-1):
@@ -186,7 +192,7 @@ class Context:
         fr = frames(self.surfs, self.system)
 
         def one(a, b):
-            o, d = launch(xy, field_deg, a, b, self.spec.epd, self.system)
+            o, d = launch(xy, field_deg, a, b, self.epd(), self.system)
             return trace_ray(self.surfs, self.system, wl, o, d, fr)["local"][surface, :2]
 
         pts = jax.vmap(one)(px, py)
@@ -221,7 +227,7 @@ class Context:
                 xy = aim_chief(self.surfs, self.system, f, w)
 
                 def one(pp):
-                    o, d = launch(xy, f, pp[0], pp[1], self.spec.epd, self.system)
+                    o, d = launch(xy, f, pp[0], pp[1], self.epd(), self.system)
                     return jnp.linalg.norm(
                         trace_ray(self.surfs, self.system, w, o, d, fr)["local"][:, :2], axis=1)
 

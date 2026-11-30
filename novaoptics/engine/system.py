@@ -95,6 +95,10 @@ class Spec:
     # pupil apodization (amplitude, rho = normalized entrance-pupil radius):
     #   "cosine"   cos(pi/2 a rho)^n, a in [0, 1] (1: zero at the rim), n >= 1
     #   "gaussian" exp(-g rho^2)
+    # system aperture: "epd" (entrance pupil diameter `epd`) or "stop" (float by stop
+    # size: the stop surface's semi-diameter `sd` sets the beam; the entrance pupil
+    # follows from the paraxial pupil magnification, see trace.pupil_diameter)
+    aperture: str = "epd"
     apodization: str = "none"
     apod_a: float = 1.0
     apod_n: float = 2.0

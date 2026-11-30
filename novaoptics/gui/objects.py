@@ -46,6 +46,7 @@ def _terms(s, p):
 
 class ObjectEditor(QtWidgets.QWidget):
     changed = Signal(object)  # the design, after an edit (re-evaluate, redraw)
+    selected = Signal(object)  # (first, last) surfaces of the selected object, or None
     convert_requested = Signal(object)
 
     def __init__(self, parent=None):
@@ -145,7 +146,14 @@ class ObjectEditor(QtWidgets.QWidget):
         d = self.design
         return d.free or variables(d.problem)
 
+    def selected_range(self):
+        r = self.table.currentRow()
+        if not (0 <= r < len(self.obs)):
+            return None
+        return self.obs[r].first, self.obs[r].last
+
     def _show_props(self, r):
+        self.selected.emit(self.selected_range())
         self.props.blockSignals(True)
         self.props.setRowCount(0)
         self.rows = []

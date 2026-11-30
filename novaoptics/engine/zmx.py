@@ -23,6 +23,7 @@ of imported systems.
 from __future__ import annotations
 
 import shlex
+import dataclasses
 from dataclasses import dataclass, field
 
 import jax.numpy as jnp
@@ -155,8 +156,10 @@ def parse(text: str):
             g["enpd"] = float(args[0])
         elif key == "FNUM":
             g["fnum"] = float(args[0])
-        elif key in ("OBNA", "FLOA"):
-            raise ZmxError(f"aperture type {key} is not supported (use ENPD or FNUM)")
+        elif key == "FLOA":
+            g["floa"] = True
+        elif key == "OBNA":
+            raise ZmxError(f"aperture type {key} is not supported (use ENPD, FNUM or FLOA)")
         elif key == "WAVM":
             g["waves"].append((int(args[0]), float(args[1]), float(args[2]) if len(args) > 2
                                else 1.0))
@@ -247,8 +250,8 @@ def from_text(text):
             else:
                 material = s.glass
         values = dict(common, c=c, k=s.conic)
-        if s.diam_fixed and s.diam:
-            values["sd"] = s.diam * scale
+        if (s.diam_fixed or (s.stop and g.get("floa"))) and s.diam:
+            values["sd"] = s.diam * scale  # fixed, or the stop size of a floating aperture
         kw = {}
         if material == "model":
             values.update(nd=s.nd or 1.5, vd=s.vd or 50.0)
@@ -292,7 +295,8 @@ def from_text(text):
         raise ZmxError("no stop surface")
     system, params = b.build()
     spec = Spec(epd=(g["enpd"] or 1.0) * scale, fields=fields, wavelengths=wls,
-                wl_weights=wts, field_weights=tuple(fw), ref=ref)
+                wl_weights=wts, field_weights=tuple(fw), ref=ref,
+                aperture="stop" if g.get("floa") else "epd")
 
     # pickup solves (curvature): engine surface = Zemax surface - 1
     pickups = []
@@ -325,7 +329,11 @@ def from_text(text):
     info = {"name": g["name"], "fnum": g["fnum"], "unit": g["unit"], "configs": configs,
             "config_values": {key: v for key, (v, _) in values.items()},
             "pickups": tuple(pickups), "merit_operands": merit}
-    if g["enpd"] is None and g["fnum"]:
+    if g.get("floa"):
+        from .trace import pupil_diameter
+
+        spec = dataclasses.replace(spec, epd=float(pupil_diameter(params, system, spec)))
+    elif g["enpd"] is None and g["fnum"]:
         from .trace import focal_length
 
         p1 = [dict(p) for p in params]  # configuration 1 decides the aperture
@@ -354,7 +362,9 @@ def _euler_xyz(R):
 def to_text(system, params, spec: Spec, name="NovaOptics design"):
     """Sequential .zmx text (lens units mm) for a single-configuration engine system."""
     L = ["VERS 190513 80 123457 L123457", "MODE SEQ", f"NAME {name}", "PFIL 0 0 0",
-         "UNIT MM X W X CM MR CPMM", f"ENPD {spec.epd:.10g}", "GCAT SCHOTT", "RAIM 0 0 1 1 0 0 0 0 0",
+         "UNIT MM X W X CM MR CPMM",
+         "FLOA" if getattr(spec, "aperture", "epd") == "stop" else f"ENPD {spec.epd:.10g}",
+         "GCAT SCHOTT", "RAIM 0 0 1 1 0 0 0 0 0",
          f"FTYP 0 0 {len(spec.fields)} {len(spec.wavelengths)} 0 0 0",
          "XFLN " + " ".join(f"{f[0]:.10g}" for f in spec.fields),
          "YFLN " + " ".join(f"{f[1]:.10g}" for f in spec.fields),
@@ -397,6 +407,8 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
             L.append(f'  COMM "{s.label}"')
         if s.stop:
             L.append("  STOP")
+        if float(p["sd"]) > 0:  # a fixed semi-diameter (the stop size of a floating aperture)
+            L.append(f"  DIAM {float(p['sd']):.12g} 1 0 0 1 \"\"")
         if s.shape == "cb":
             L.append("  TYPE COORDBRK")
             for k, key in enumerate(("dx", "dy", "tx", "ty", "tz"), start=1):

@@ -575,6 +575,10 @@ settings instead of thousands of rows.
   The parameter columns are named after the selected row's operand. Rows refer to
   other rows by reference number; an imported row keeps its Zemax row number, so MAXX /
   DIFF rows and macros still find their rows after the CONF and BLNK rows are gone.
+* *Ignore lateral color* (as in Zemax) references every wavelength of the
+  performance block to its own chief ray on the common image plane: lateral color does
+  not count, axial color does, so dispersing systems (imaging spectrometers, gratings,
+  prisms) are optimized with each wavelength sharp where it lands.
 * The built-in thickness / air-space / glass-map constraints and the design's
   focal-length targets, each switchable.
 
@@ -733,6 +737,13 @@ tracers agree to 1e-14 mm on all four example designs.
   export writes the placements as standard breaks. 2-D fields; chief-ray aiming to an
   aiming point on the stop, so off-axis apertures of coaxial parents work. The aiming
   is differentiated implicitly.
+* **Aperture** (`Spec.aperture`): the entrance pupil diameter, or the stop size
+  ("float by stop size"): the stop's semi-diameter sets the beam and the entrance pupil
+  follows from the paraxial pupil magnification of the on-axis bundle
+  (`trace.pupil_diameter`), differentiably, so lenses in front of the stop may change
+  it during optimization. .zmx FLOA is read and written. The phase-first start keeps
+  its F-number / entrance-pupil definition, so the stop size is offered for surface
+  designs only (the System tab).
 * **Apodization** (`Spec.apodization`): pupil amplitude cos(π/2 · a · ρ)ⁿ (a in [0, 1],
   n ≥ 1) or exp(−g ρ²), ρ the normalized entrance-pupil radius. It shapes the FFT and
   Rayleigh–Sommerfeld PSFs (and so the MTF; Strehl is relative to the apodized perfect
@@ -787,9 +798,9 @@ novaoptics-gui                                   # or: python -m novaoptics.gui
 novaoptics-gui examples/output/results.json      # open saved designs
 ```
 
-A PySide6 front end for the pipeline. Set the specification, the workflow
-(phase-first or conventional multi-start), architectures, catalog, manufacturing
-limits and threads, then **Run**. The run happens in a background thread, and every
+A PySide6 front end for the pipeline. Set the specification, catalog and
+manufacturing limits (left) and, in the **Start design** tab, the workflow
+(phase-first or conventional multi-start), architectures and threads, then **Run**. The run happens in a background thread, and every
 recorded pipeline step streams into the **Layout** tab while it runs: the phase
 screens turn into glass live (dashed magenta = ideal phase that remains). After the
 run, the slider scrubs through every step of a design's path. **Merit** shows the
@@ -799,15 +810,16 @@ distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of 
 selected design at a chosen field, and **Prescription** and **Log** show the details. **Stop** takes
 effect within one optimizer step.
 
-Surface designs are edited as **objects** under the layout: a table of the lenses,
+Surface designs are edited as **objects** under the layout (the selected object is
+highlighted in the drawing; lenses are drawn whole, off-axis mirror sections as used): a table of the lenses,
 mirrors, the stop and the image, and the selected object's parameters (radii, conics,
 shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
 the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup:
 scale × another parameter + offset). *Add lens* / *Add mirror* insert an object after
 the selected one (a lens splits the space, a mirror folds the beam); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
-**System** tab holds the specification (pupil, fields, wavelengths and weights,
-apodization, targets) and the configurations, whose operands are object parameters.
+**System** tab holds the specification (aperture: entrance pupil or stop size, fields,
+wavelengths and weights, apodization, targets) and the configurations, whose operands are object parameters.
 Surface-by-surface data is used only for Zemax files. Designs can be saved and reopened as JSON, including
 their layout and catalog, and figures can be exported.
 

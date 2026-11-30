@@ -262,17 +262,19 @@ def _plane_rays(surfs, system, spec, wl, n_u, n_phi):
     u = np.r_[0.0, np.sqrt((u + 1) / 2), 1.0]  # nodes in u^2 (area), denser at the rim
     phi = np.arange(n_phi) * 2 * np.pi / n_phi
     U, PH = np.meshgrid(u, phi, indexing="ij")
-    key = (system, float(spec.epd), n_u, n_phi)
+    key = (system, float(spec.epd), getattr(spec, "aperture", "epd"), n_u, n_phi)
     if key not in _PLANE:
         from .system import frames
         from .trace import _last_interacting, aim_chief, launch, trace_ray
 
         last = _last_interacting(system)
-        epd = float(spec.epd)
         px, py = jnp.asarray((U * np.cos(PH)).ravel()), jnp.asarray((U * np.sin(PH)).ravel())
 
         def run(surfs, wl):
+            from .trace import pupil_diameter
+
             fr = frames(surfs, system)
+            epd = pupil_diameter(surfs, system, spec)
             O_img, R_img = fr[-1]
             z0 = -(R_img.T @ (fr[last][0] - O_img))[2]  # vertex of the last surface
             f0 = jnp.zeros(2)

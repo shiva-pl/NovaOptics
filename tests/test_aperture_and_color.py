@@ -1,0 +1,105 @@
+"""Floating aperture (stop size), ignore-lateral-color merit, whole-lens drawing."""
+
+import dataclasses
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from novaoptics.engine import Builder, Spec, zmx
+from novaoptics.engine import merit as EM
+from novaoptics.engine import meritfn as MF
+from novaoptics.engine.trace import aim_chief, bundle, launch, pupil_diameter, trace_ray
+
+
+def _stop_behind_lens(sd=3.0, d=20.0):
+    b = Builder()
+    b.add(c=1 / 51.68, t=4.0, material="N-BK7")
+    b.add(c=-1 / 300.0, t=d)
+    b.stop(t=60.0, sd=sd)
+    b.image()
+    system, P = b.build()
+    return system, P, Spec(epd=1.0, fields=((0.0, 0.0), (0.0, 3.0)), wavelengths=(0.55,),
+                           wl_weights=(1.0,), aperture="stop")
+
+
+def test_stop_size_sets_the_entrance_pupil():
+    system, P, spec = _stop_behind_lens()
+    epd = float(pupil_diameter(P, system, spec))
+    assert epd > 6.0  # a converging lens in front of the stop: a larger entrance pupil
+    # the marginal ray of that pupil (paraxial definition) reaches the stop's edge
+    f0 = jnp.zeros(2)
+    o, dd = launch(aim_chief(P, system, f0, 0.55), f0, 0.0, 1e-3, epd, system)
+    y = float(trace_ray(P, system, 0.55, o, dd)["local"][2, 1])
+    assert y == pytest.approx(3.0 * 1e-3, rel=1e-6)
+    # the bundle uses it: the full pupil fills the stop (real rays, within aberrations)
+    b = bundle(P, system, spec, (0.0, 0.0), 0.55, jnp.array([0.0]), jnp.array([1.0]))
+    assert float(b["local"][0, 2, 1]) == pytest.approx(3.0, rel=0.01)
+    # a stop in front: the pupil is the stop
+    b2 = Builder()
+    b2.stop(t=5.0, sd=4.0)
+    b2.add(c=1 / 50.0, t=4.0, material="N-BK7")
+    b2.add(c=0.0, t=90.0)
+    b2.image()
+    s2, P2 = b2.build()
+    assert float(pupil_diameter(P2, s2, spec)) == pytest.approx(8.0)
+    # .zmx: FLOA with the stop's DIAM, both ways
+    text = zmx.to_text(system, P, spec)
+    assert "FLOA" in text
+    s3, P3, spec3, _ = zmx.from_text(text)
+    assert spec3.aperture == "stop" and spec3.epd == pytest.approx(epd, rel=1e-9)
+
+
+def _grating_lens():
+    b = Builder()
+    b.stop(t=0.0)
+    b.add(phase="grating", freq=50.0, t=5.0)  # disperses along y
+    b.add(phase="ideal", n_phase=1, r_norm=10.0, pcoef=[-100.0 / (2 * 200.0)], t=200.0)
+    b.image()
+    system, P = b.build()
+    return system, P, Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.5, 0.55, 0.6),
+                           wl_weights=(1.0, 1.0, 1.0))
+
+
+def test_ignore_lateral_color():
+    system, P, spec = _grating_lens()
+    prob = EM.Problem(system, (EM.Config(),))
+    Pm = EM.make_params(P, prob)
+    out = []
+    for ignore in (False, True):
+        dm = MF.DefaultMerit(reference="chief", spot=True, ignore_lateral_color=ignore)
+        q = dataclasses.replace(prob, merit=MF.MeritFunction(default=dm))
+        out.append(float(np.sum(np.asarray(MF.default_residuals(Pm, q, spec,
+                                                                EM.make_cfg())) ** 2)))
+    assert out[1] < 1e-3 * out[0]  # lateral color was nearly all of the merit
+    # the centroid reference removes tilt anyway: the same either way
+    vals = []
+    for ignore in (False, True):
+        dm = MF.DefaultMerit(reference="centroid", spot=False, ignore_lateral_color=ignore)
+        q = dataclasses.replace(prob, merit=MF.MeritFunction(default=dm))
+        vals.append(np.asarray(MF.default_residuals(Pm, q, spec, EM.make_cfg())))
+    assert np.sum(vals[0] ** 2) == pytest.approx(np.sum(vals[1] ** 2), rel=0.05, abs=1e-10)
+
+
+def test_lenses_drawn_whole_and_highlighted():
+    from matplotlib.figure import Figure
+
+    from novaoptics.engine.plots import HIGHLIGHT, draw_system, system_geometry
+
+    b = Builder()
+    b.add(c=1 / 40.0, t=6.0, material="N-BK7")
+    b.add(c=-1 / 120.0, t=10.0)
+    b.stop(t=40.0)
+    b.image()
+    system, P = b.build()
+    spec = Spec(epd=8.0, fields=((0.0, 0.0), (0.0, 12.0)), wavelengths=(0.55,), wl_weights=(1.0,))
+    pts, sd, curves, *_ = system_geometry(P, system, spec)
+    y0, y1 = curves[0][:, 1], curves[1][:, 1]
+    # the field is one-sided, yet the lens is whole: symmetric, one diameter for both faces
+    assert y0.min() == pytest.approx(-y0.max()) and y0.max() == pytest.approx(y1.max())
+    fig = Figure()
+    ax = fig.add_subplot()
+    draw_system(ax, P, system, spec, highlight=(0, 1))
+    from matplotlib.colors import to_rgba
+
+    assert any(p.get_facecolor()[:3] == to_rgba(HIGHLIGHT)[:3] for p in ax.patches)

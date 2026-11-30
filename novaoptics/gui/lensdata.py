@@ -53,6 +53,13 @@ class LensDataEditor(QtWidgets.QWidget):
 
         g = QtWidgets.QGroupBox("Specification")
         f = QtWidgets.QGridLayout(g)
+        self.aperture = QtWidgets.QComboBox()
+        self.aperture.addItems(["entrance pupil diameter", "stop size (float by stop size)"])
+        self.aperture.setToolTip("stop size: the stop's semi-diameter sets the beam; the "
+                                 "entrance pupil follows (paraxial pupil magnification)")
+        self.aperture.currentIndexChanged.connect(self._aperture_changed)
+        self.stop_sd = QtWidgets.QLineEdit()
+        self.stop_sd.setToolTip("semi-diameter of the aperture stop [mm]")
         self.epd = QtWidgets.QLineEdit()
         self.fields = QtWidgets.QLineEdit()
         self.fields.setToolTip("field angles x,y [deg] separated by ';'  e.g. 0,0; 0,14; 0,20")
@@ -76,7 +83,9 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_n.setToolTip("exponent n (>= 1)")
         self.apod_g = QtWidgets.QLineEdit("1")
         self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
-        rows = [[("entrance pupil diameter [mm]", self.epd), ("fields [deg]", self.fields)],
+        rows = [[("aperture", self.aperture), ("entrance pupil diameter [mm]", self.epd),
+                 ("stop semi-diameter [mm]", self.stop_sd)],
+                [("fields [deg]", self.fields)],
                 [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
                 [("apodization", self.apod), ("a", self.apod_a), ("n", self.apod_n),
                  ("g", self.apod_g)],
@@ -112,7 +121,8 @@ class LensDataEditor(QtWidgets.QWidget):
         self._set_enabled(False)
 
     def _set_enabled(self, on):
-        for w in (self.ctable, self.apply_btn, self.epd, self.fields, self.wls, self.wlw,
+        for w in (self.ctable, self.apply_btn, self.aperture, self.stop_sd, self.epd,
+                  self.fields, self.wls, self.wlw,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
                   self.apod_g):
             w.setEnabled(on)
@@ -132,6 +142,10 @@ class LensDataEditor(QtWidgets.QWidget):
         self.info.setText(f"{d.name}  ({d.note})" if d.note else d.name)
         prob, spec = d.problem, d.spec
         self.epd.setText(f"{spec.epd:.10g}")
+        self.aperture.setCurrentIndex(1 if spec.aperture == "stop" else 0)
+        stop = d.problem.system.stop
+        self.stop_sd.setText(f"{float(d.params['s'][stop]['sd']):.10g}")
+        self._aperture_changed()
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
         self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
         ww = spec.wl_weights
@@ -143,6 +157,11 @@ class LensDataEditor(QtWidgets.QWidget):
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
         self._load_configs()
+
+    def _aperture_changed(self, *_):
+        stop = self.aperture.currentIndex() == 1
+        self.epd.setEnabled(not stop and self.design is not None)
+        self.stop_sd.setEnabled(stop)
 
     def _header(self, col, i, k):
         d = self.design
@@ -267,8 +286,17 @@ class LensDataEditor(QtWidgets.QWidget):
                        for f in self.fields.text().split(";") if f.strip())
         wls = tuple(_floats(self.wls.text())) or (0.5875618,)
         ww = tuple(_floats(self.wlw.text()))
+        stop_mode = self.aperture.currentIndex() == 1
+        P = d.params["s"]
+        if stop_mode:
+            sd = float(self.stop_sd.text() or 0)
+            if sd <= 0:
+                raise ValueError("a floating aperture needs the stop's semi-diameter")
+            P = [dict(p) for p in P]
+            P[d.problem.system.stop]["sd"] = jnp.asarray(sd)
         spec = dataclasses.replace(
             d.spec, epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
+            aperture="stop" if stop_mode else "epd",
             wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls),
             field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,
             ref=None if len(wls) != len(d.spec.wavelengths) else d.spec.ref,
@@ -279,7 +307,14 @@ class LensDataEditor(QtWidgets.QWidget):
             t, efl=float(self.efl.text()) if self.efl.text().strip() else None,
             max_track=float(self.track.text()) if self.track.text().strip() else None)
         prob = dataclasses.replace(d.problem, configs=tuple(configs), targets=targets)
-        params = {"s": d.params["s"], "mc": mc}
+        params = {"s": P, "mc": mc}
+        if stop_mode:  # the entrance pupil it gives now (for scales, display, export)
+            from ..engine.merit import config_surfaces
+            from ..engine.trace import pupil_diameter
+
+            surfs = config_surfaces(params, prob, 0)
+            spec = dataclasses.replace(spec, epd=float(pupil_diameter(surfs, prob.system,
+                                                                      spec)))
         free = d.free
         if free is not None:
             free = {"s": free["s"], "mc": [{k: True for k in m} for m in mc]}
