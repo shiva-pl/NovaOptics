@@ -77,7 +77,8 @@ class MeritEditor(QtWidgets.QWidget):
         self.dweight = QtWidgets.QLineEdit("1")
         self.dweight.setMaximumWidth(60)
         self.target = QtWidgets.QComboBox()
-        self.target.addItems(["point focus (RMS wavefront)", "ring focus (axicon)"])
+        self.target.addItems(["point focus (RMS wavefront)", "point focus (RMS spot radius)",
+                              "ring focus (axicon)"])
         self.target.setToolTip("ring focus: radial and azimuthal ray errors about a ring "
                                "around the chief ray")
         self.ring_radius = QtWidgets.QLineEdit("")
@@ -176,7 +177,8 @@ class MeritEditor(QtWidgets.QWidget):
         self.arms.setValue(dm.arms)
         self.spot.setChecked(dm.spot)
         self.dweight.setText(f"{dm.weight:g}")
-        self.target.setCurrentIndex(1 if dm.target == "ring" else 0)
+        self.target.setCurrentIndex(2 if dm.target == "ring" else
+                                    1 if dm.criterion == "spot" else 0)
         self.ignore_lc.setChecked(dm.ignore_lateral_color)
         self.ring_radius.setText("" if dm.ring_radius is None else f"{dm.ring_radius:g}")
         n = len(self.design.problem.configs) if self.design is not None else None
@@ -328,7 +330,8 @@ class MeritEditor(QtWidgets.QWidget):
             wavelengths=(self._dm.wavelengths if wl == 2 else "own" if wl == 1 else "all"),
             rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
             weight=float(self.dweight.text() or 1),
-            target="ring" if self.target.currentIndex() == 1 else "point",
+            target="ring" if self.target.currentIndex() == 2 else "point",
+            criterion="spot" if self.target.currentIndex() == 1 else "wavefront",
             ignore_lateral_color=self.ignore_lc.isChecked(),
             ring_radius=float(self.ring_radius.text()) if self.ring_radius.text().strip()
             else None)

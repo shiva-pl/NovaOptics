@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from novaoptics.engine import trace as T
@@ -129,3 +130,55 @@ def test_unsupported_configuration_operand_is_refused():
     text = SAMPLE + "MNUM 2 1\nAPER   0   1 1.0 0 0 0 1 1 1.0 0.0 0\nAPER   0   2 2.0 0 0 0 1 1 1.0 0.0 0\n"
     with pytest.raises(zmx.ZmxError):
         zmx.from_text(text)
+
+
+def test_pickups_field_normalization_unused_mce_rows_and_a_trac_block():
+    """What a Zemax spectrometer file needed: thickness / parameter pickups, rectangular
+    field normalization, an unused MOFF row, and a default RMS-spot merit function with
+    PRIM rows (ignore lateral color) that becomes a spot performance block."""
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import meritfn as MF
+    from novaoptics.engine import quadrature as Q
+
+    text = SAMPLE.replace("FTYP 0 0 2 2 0 0 0", "FTYP 0 0 2 2 1 0 0") \
+        .replace("YFLN 0 5 0", "YFLN 0 5 0").replace("XFLN 0 0 0", "XFLN 0 3 0")
+    text = text.replace('''SURF 3
+  TYPE STANDARD
+  CURV -0.1 0 0 0 0 ""
+  DISZ 1.0''', '''SURF 3
+  TYPE STANDARD
+  CURV -0.1 0 0 0 0 ""
+  DISZ 1.0
+  PZUP 2 4 0.1 0''')
+    text = text.replace('''  PARM 2 0
+  PARM 3 45''', '''  PARM 2 0
+  PPAR 2 1 -1.0 0 0
+  PARM 3 45''')
+    px, py, wt = Q.pupil(3, 6, 0.0)
+    rows = ["DMFS 0 0 0 0 0 0 0 0 0 0"]
+    for wave in (1, 2):
+        rows.append(f"PRIM 0 {wave} 0 0 0 0 0 0 0 0")
+        rows += [f"TRAC 0 {wave} 0 0 {a:.12g} {b:.12g} 0 {w * 0.5 * wave:.12g} 0 0"
+                 for a, b, w in zip(px, py, wt)]
+    text = text + "\n".join(rows) + "\nMNUM 1 1\nMOFF   0   1 \"\" 0 0 0 1 1 0 0.0 \"\"\n"
+    system, params, spec, info = zmx.from_text(text)
+    assert spec.field_norm == "rectangular" and spec.field_scale() == (3.0, 5.0)
+    assert (2, "t", 1, "t", 4.0, pytest.approx(0.1 * 25.4)) in info["pickups"]
+    assert any(p[:5] == (3, "dy", 0, "dy", -1.0) for p in info["pickups"])
+    dm, rest = MF.default_from_rows(info["merit_operands"], spec)
+    assert dm.criterion == "spot" and dm.ignore_lateral_color and rest == ()
+    assert (dm.rings, dm.arms, dm.arm_phase) == (3, 6, 0.0)
+    # the block reproduces the rows' sum of w r^2 (r about each wavelength's centroid)
+    prob = EM.Problem(system, (EM.Config(),), merit=MF.MeritFunction(default=dm))
+    P = EM.make_params(params, prob)
+    res = np.asarray(MF.default_residuals(P, prob, spec, EM.make_cfg()))
+    from novaoptics.engine.trace import bundle
+
+    total = 0.0
+    for wave, w in ((1, 0.5), (2, 1.0)):
+        b = bundle(P["s"], system, spec, (0.0, 0.0), spec.wavelengths[wave - 1], px, py,
+                   ref_wl=spec.wavelengths[wave - 1])
+        img = np.asarray(b["img"])
+        c = np.sum(img * wt[:, None], 0) / wt.sum()
+        total += np.sum(wt * w * np.sum((img - c) ** 2, 1))
+    assert np.sum(res**2) == pytest.approx(total, rel=1e-9)

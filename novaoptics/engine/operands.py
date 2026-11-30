@@ -160,9 +160,11 @@ class Context:
         return float(max(np.hypot(*f) for f in self.spec.fields)) or 1.0
 
     def field_angles(self, hx, hy):
-        """Normalized field (hx, hy) -> field angles [deg] (radial normalization)."""
-        m = self.max_field()
-        return jnp.array([hx * m, hy * m], float)
+        """Normalized field (hx, hy) -> field angles [deg] (the spec's normalization:
+        radial, or rectangular)."""
+        sx, sy = self.spec.field_scale() if hasattr(self.spec, "field_scale") else \
+            (self.max_field(),) * 2
+        return jnp.array([hx * sx, hy * sy], float)
 
     def field(self, k):
         """Field number k (1-based) -> field angles [deg] (k may be traced)."""

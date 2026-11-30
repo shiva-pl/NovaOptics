@@ -98,6 +98,9 @@ class DefaultMerit:
     # chief reference) follow each wavelength's image point, so lateral color does not
     # count, axial color does.  For dispersing systems (spectrometers, gratings, prisms).
     ignore_lateral_color: bool = False
+    # "wavefront": the RMS wavefront (OPD) block; "spot": transverse ray errors only [mm]
+    # (Zemax's RMS spot radius merit: a sum of w r^2 over the rays, as TRAC rows)
+    criterion: str = "wavefront"
 
     def describe(self, n_configs=None):
         nc = len(self.configs) if self.configs is not None else n_configs
@@ -105,7 +108,8 @@ class DefaultMerit:
         w = {"all": "all wavelengths", "own": "own wavelength per configuration"}.get(
             self.wavelengths, "listed wavelengths") if isinstance(self.wavelengths, str) \
             else "listed wavelengths per configuration"
-        what = f"RMS wavefront ({self.reference}" + (
+        what = f"RMS {'spot radius' if self.criterion == 'spot' else 'wavefront'} " \
+            f"({self.reference}" + (
             ", lateral color ignored)" if self.ignore_lateral_color else ")") \
             if self.target != "ring" else (
             "ring focus, radius " + ("free" if self.ring_radius is None else
@@ -175,15 +179,18 @@ def load_mf(path):
 
 
 def default_from_rows(ops, spec, tol=1e-6):
-    """An imported block of OPDX rows as a performance block.
+    """An imported block of OPDX rows (RMS wavefront) or TRAC rows (RMS spot radius,
+    centroid reference) as a performance block.
 
     The rows must sample the same Gaussian pupil (rings x arms, any arm phase) for every
     (configuration, wavelength, field); each group's weight becomes the block's weight
-    there.  Returns (DefaultMerit, the other rows), or (None, ops) when the rows are not
-    such a block."""
+    there.  PRIM rows in the block (Zemax's "ignore lateral color": each wavelength its
+    own primary) set ignore_lateral_color.  Returns (DefaultMerit, the other rows), or
+    (None, ops) when the rows are not such a block."""
     from . import quadrature as Q
 
-    rows = [op for op in ops if op.name == "OPDX"]
+    kind = "OPDX" if any(op.name == "OPDX" for op in ops) else "TRAC"
+    rows = [op for op in ops if op.name == kind]
     if not rows or any(op.config is None for op in rows):
         return None, ops
     groups = {}
@@ -222,10 +229,13 @@ def default_from_rows(ops, spec, tol=1e-6):
                         for wv in waves.get(c, ())) for c in range(n_conf))
     own = all(waves[c] == [c + 1] for c in configs)
     wl = "own" if own else tuple(tuple(waves.get(c, ())) for c in range(n_conf))
+    prim = any(op.name == "PRIM" for op in ops)
     dm = DefaultMerit(reference="centroid", wavelengths=wl, rings=rings, arms=arms,
                       spot=False, weight=1.0, configs=tuple(configs), arm_phase=phase,
-                      fields=tuple(fields), weights=table)
-    return dm, tuple(op for op in ops if op.name != "OPDX")
+                      fields=tuple(fields), weights=table, ignore_lateral_color=prim,
+                      criterion="spot" if kind == "TRAC" else "wavefront")
+    drop = (kind, "PRIM")
+    return dm, tuple(op for op in ops if op.name not in drop)
 
 
 # --------------------------------------------------------------------------- evaluation
@@ -251,8 +261,7 @@ def _remove_reference(opd, wt, px, py, reference):
 def _default_fields(dm, spec):
     if dm.fields is None:
         return np.asarray(spec.fields, float)
-    m = float(max(np.hypot(*f) for f in spec.fields)) or 1.0  # radial normalization
-    return np.asarray(dm.fields, float) * m
+    return np.asarray(dm.fields, float) * np.asarray(spec.field_scale())
 
 
 def _default_configs(dm, problem):
@@ -324,6 +333,14 @@ def default_residuals(params, problem, spec, cfg, spot=True):
             w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
             if dm.target == "ring":
                 out.append(_ring_residuals(img, chief, px, py, wt, w, dm.ring_radius, wl))
+                continue
+            if dm.criterion == "spot":  # w r^2 per ray, r about the centroid / chief [mm]
+                if dm.reference == "centroid":
+                    cen = jnp.sum(img * wt[None, :, None], 1) / jnp.sum(wt)
+                    eps = img - cen[:, None, :]
+                else:
+                    eps = img - chief[:, None, :]
+                out.append((w[..., None] * eps).ravel())
                 continue
             out.append((w * opd).ravel())
             if with_spot:

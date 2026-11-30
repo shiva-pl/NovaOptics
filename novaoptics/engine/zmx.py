@@ -4,9 +4,12 @@ export from it.
 Supported:
 
 * encodings: UTF-16 (with BOM, as OpticStudio writes them), UTF-8, Latin-1
-* UNIT (lens units; everything is converted to mm), ENPD or FNUM (image-space F/#),
-  WAVM / WAVL + WWGT (wavelengths, weights), PWAV, angle fields (FTYP 0: XFLN, YFLN,
-  FWGN)
+* UNIT (lens units; everything is converted to mm), ENPD, FNUM (image-space F/#) or
+  FLOA (float by stop size), WAVM / WAVL + WWGT (wavelengths, weights), PWAV, angle
+  fields (FTYP 0: XFLN, YFLN, FWGN; radial or rectangular normalization)
+* solves: curvature pickups (CURV ... 4), thickness pickups (PZUP), coordinate-break
+  parameter pickups (PPAR)
+* multi-configuration THIC / CRVT / CONN (MNUM, unused MOFF rows skipped)
 * surfaces: STANDARD, EVENASPH (PARM 1..8: r^2 .. r^16), ODDASPH (PARM 1..8: r^1 ..
   r^8), COORDBRK (PARM 1..6:
   decenter x, y, tilt x, y, z, order), DGRATING (PARM 1 lines/um, PARM 2 order),
@@ -76,6 +79,8 @@ class _Surf:
     parm: dict = field(default_factory=dict)
     diam: float = None
     curv_solve: tuple = None  # (type, p1, p2, p3) of a curvature solve
+    disz_pickup: tuple = None  # (source surface, scale, offset): PZUP thickness pickup
+    parm_pickups: dict = field(default_factory=dict)  # n -> (source, scale, offset): PPAR
     diam_fixed: bool = False  # the semi-diameter is user-defined (not automatic)
     stop: bool = False
     comment: str = ""
@@ -107,9 +112,13 @@ def parse(text: str):
             if mode == "post" and len(key) == 4 and key.isalnum():
                 g["merit_lines"].append(line.strip())
                 continue
-            if mode == "mce" and len(args) >= 3:
-                g["mce_rows"].append((key, int(float(args[0])), int(float(args[1])),
-                                      _f(args[2]), int(float(args[3])) if len(args) > 3 else 0))
+            if mode == "mce" and len(args) >= 3 and key != "MOFF":  # MOFF: an unused row
+                try:
+                    g["mce_rows"].append((key, int(float(args[0])), int(float(args[1])),
+                                          _f(args[2]),
+                                          int(float(args[3])) if len(args) > 3 else 0))
+                except ValueError:
+                    pass  # a row without numbers (e.g. a comment)
                 continue
             continue
         if key == "SURF":
@@ -139,6 +148,12 @@ def parse(text: str):
                         pass
             elif key == "PARM":
                 cur.parm[int(args[0])] = _f(args[1])
+            elif key == "PZUP" and len(args) >= 2:  # thickness pickup: source, scale, offset
+                cur.disz_pickup = (int(float(args[0])), _f(args[1]),
+                                   _f(args[2]) if len(args) > 2 else 0.0)
+            elif key == "PPAR" and len(args) >= 3:  # parameter pickup: n, source, scale, offset
+                cur.parm_pickups[int(args[0])] = (int(float(args[1])), _f(args[2]),
+                                                  _f(args[3]) if len(args) > 3 else 0.0)
             elif key == "DIAM":
                 cur.diam = _f(args[0])
                 cur.diam_fixed = len(args) > 1 and int(float(args[1])) == 1
@@ -296,7 +311,9 @@ def from_text(text):
     system, params = b.build()
     spec = Spec(epd=(g["enpd"] or 1.0) * scale, fields=fields, wavelengths=wls,
                 wl_weights=wts, field_weights=tuple(fw), ref=ref,
-                aperture="stop" if g.get("floa") else "epd")
+                aperture="stop" if g.get("floa") else "epd",
+                field_norm="rectangular" if g["ftyp"] and len(g["ftyp"]) > 4 and
+                g["ftyp"][4] == 1 else "radial")
 
     # pickup solves (curvature): engine surface = Zemax surface - 1
     pickups = []
@@ -304,6 +321,15 @@ def from_text(text):
         if s.curv_solve and s.curv_solve[0] == 4:  # pickup: c = scale * c_src + offset
             _, src, sc, off = s.curv_solve
             pickups.append((s.index - 1, "c", int(src) - 1, "c", float(sc), float(off) / scale))
+        if s.disz_pickup:  # thickness: t = scale * t_src + offset
+            src, sc, off = s.disz_pickup
+            pickups.append((s.index - 1, "t", int(src) - 1, "t", float(sc), float(off) * scale))
+        if s.type == "COORDBRK":  # parameters 1..5: decenter x, y, tilt x, y, z
+            for n, (src, sc, off) in s.parm_pickups.items():
+                if 1 <= n <= 5:
+                    key = ("dx", "dy", "tx", "ty", "tz")[n - 1]
+                    o = float(off) * (scale if n <= 2 else 1.0)
+                    pickups.append((s.index - 1, key, int(src) - 1, key, float(sc), o))
     # multi-configuration: one override per (operand, surface), values per configuration
     configs, values = [], {}
     if g["n_configs"] > 1:
@@ -344,8 +370,7 @@ def from_text(text):
 
         p1 = apply_pickups(p1, tuple(pickups))
         f = abs(float(focal_length(p1, system, spec)))
-        spec = Spec(epd=f / g["fnum"], fields=fields, wavelengths=wls, wl_weights=wts,
-                    field_weights=tuple(fw), ref=ref)
+        spec = dataclasses.replace(spec, epd=f / g["fnum"])
     return system, params, spec, info
 
 

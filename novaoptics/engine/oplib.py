@@ -365,3 +365,80 @@ def rinw(ctx, op):
 
     wt = jnp.asarray(pupil_quadrature(8, 16)[2])
     return jnp.sqrt(jnp.sum(wt * (sr[0] - mean[0]) ** 2) / jnp.sum(wt))
+
+
+# ----------------------------------------------------------------------- real rays, system
+
+@operand("REAY", "real ray y coordinate on a surface (local) [mm]",
+         params=("surface", "wave", "Hx", "Hy", "Px", "Py"))
+def reay(ctx, op):
+    d = op.data
+    r = ctx.ray(ctx.field_angles(d[0], d[1]), ctx.wavelength(op.i2), d[2], d[3])
+    return r["local"][_surf(ctx, op.i1), 1]
+
+
+@operand("REAX", "real ray x coordinate on a surface (local) [mm]",
+         params=("surface", "wave", "Hx", "Hy", "Px", "Py"))
+def reax(ctx, op):
+    d = op.data
+    r = ctx.ray(ctx.field_angles(d[0], d[1]), ctx.wavelength(op.i2), d[2], d[3])
+    return r["local"][_surf(ctx, op.i1), 0]
+
+
+@operand("RAGY", "real ray global y coordinate on a surface [mm] (global frame of "
+         "surface 1)", params=("surface", "wave", "Hx", "Hy", "Px", "Py"))
+def ragy(ctx, op):
+    d = op.data
+    r = ctx.ray(ctx.field_angles(d[0], d[1]), ctx.wavelength(op.i2), d[2], d[3])
+    return r["pts"][_surf(ctx, op.i1), 1]
+
+
+@operand("RAGZ", "real ray global z coordinate on a surface [mm] (global frame of "
+         "surface 1)", params=("surface", "wave", "Hx", "Hy", "Px", "Py"))
+def ragz(ctx, op):
+    d = op.data
+    r = ctx.ray(ctx.field_angles(d[0], d[1]), ctx.wavelength(op.i2), d[2], d[3])
+    return r["pts"][_surf(ctx, op.i1), 2]
+
+
+@operand("TOTR", "total track: sum of the thicknesses from surface 1 to the image [mm]")
+def totr(ctx, op):
+    return sum(ctx.surfs[i]["t"] for i in range(len(ctx.system.surfaces) - 1))
+
+
+@operand("WFNO", "working F-number in image space, 1 / (2 n sin U) of the real marginal "
+         "rays around the on-axis chief ray", params=("", "wave"))
+def wfno(ctx, op):
+    wl = ctx.wavelength(op.i2)
+    f0 = jnp.zeros(2)
+    th = jnp.arange(16) * 2 * jnp.pi / 16
+    chief = ctx.ray(f0, wl, 0.0, 0.0)
+    d0 = chief["dir"]
+    dirs = jax.vmap(lambda a: ctx.ray(f0, wl, jnp.cos(a), jnp.sin(a))["dir"])(th)
+    sinU = jnp.sqrt(jnp.maximum(1.0 - (dirs @ d0) ** 2, 0.0))
+    return 1.0 / (2.0 * chief["n_img"] * jnp.mean(sinU))
+
+
+@operand("AMAG", "angular magnification: tan of the real image-space chief ray angle (to "
+         "the image normal) over tan of the field angle, at the largest y field",
+         params=("", "wave"))
+def amag(ctx, op):
+    from .system import frames
+
+    wl = ctx.wavelength(op.i2)
+    sx, sy = ctx.spec.field_scale() if hasattr(ctx.spec, "field_scale") else (1.0, 1.0)
+    f = jnp.array([0.0, sy])
+    r = ctx.ray(f, wl, 0.0, 0.0)
+    R = frames(ctx.surfs, ctx.system)[-1][1]
+    dl = R.T @ r["dir"]
+    return (dl[1] / dl[2]) / jnp.tan(jnp.deg2rad(sy))
+
+
+@operand("OPLT", "operand less than: row Int1's value below the target", params=("row",))
+def oplt(ctx, op):
+    return _upper([ctx.row(op.i1)], op.target)
+
+
+@operand("OPGT", "operand greater than: row Int1's value above the target", params=("row",))
+def opgt(ctx, op):
+    return _lower([ctx.row(op.i1)], op.target)

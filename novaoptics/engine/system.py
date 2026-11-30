@@ -99,6 +99,17 @@ class Spec:
     # size: the stop surface's semi-diameter `sd` sets the beam; the entrance pupil
     # follows from the paraxial pupil magnification, see trace.pupil_diameter)
     aperture: str = "epd"
+    # normalized field coordinates (operands, Hx / Hy): "radial" (by the largest field
+    # radius) or "rectangular" (x by the largest |x|, y by the largest |y|), as in Zemax
+    field_norm: str = "radial"
+
+    def field_scale(self):
+        """(sx, sy): field angle = (Hx sx, Hy sy) [deg]."""
+        if self.field_norm == "rectangular":
+            return (max(abs(f[0]) for f in self.fields) or 1.0,
+                    max(abs(f[1]) for f in self.fields) or 1.0)
+        m = max((f[0] ** 2 + f[1] ** 2) ** 0.5 for f in self.fields) or 1.0
+        return (m, m)
     apodization: str = "none"
     apod_a: float = 1.0
     apod_n: float = 2.0
