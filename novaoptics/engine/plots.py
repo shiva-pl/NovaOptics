@@ -52,6 +52,15 @@ def draw_opd(fig, ax, o):
 
 
 def draw_psf(fig, ax, p, half_width_um=None, log=True):
+    if p.get("outside"):
+        ax.axis("off")
+        where = "; ".join(f"{w * 1e3:.0f} nm at ({o[0]:.0f}, {o[1]:.0f}) µm"
+                          for w, o in zip(p["wavelengths"], p["offsets_um"]))
+        ax.text(0.5, 0.5, f"the PSF lands outside the grid (±{abs(p['x_um'][0]):.0f} µm around "
+                f"the reference chief ray):\n{where}\nremove the tilt, or enlarge the pixel / "
+                "grid", ha="center", va="center", fontsize=8, color=MUTED, wrap=True,
+                transform=ax.transAxes)
+        return
     I = p["I"] / p["I"].max() * p["strehl"]
     x, y = p["x_um"], p["y_um"]
     if half_width_um is None and "remove_tilt" in p:  # a chosen pixel grid: all of it

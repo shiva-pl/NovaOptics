@@ -148,3 +148,23 @@ def test_design_statistics_options():
     assert d.perf["field_label"].startswith("field x") and d.perf["field_deg"][0] == -1.0
     fields, s, label = ED.field_scan(spec, "y", 5)  # all fields at y = 0.5: 0 .. 0.5
     assert s[0] == 0.0 and s[-1] == 0.5 and all(f[0] == 0.0 for f in fields)
+
+
+def test_dispersed_wavelength_psf_about_its_own_chief_ray():
+    """A wavelength focused far from the reference chief ray: its wavefront is taken
+    about its own chief ray, so the PSF is as if it were the reference wavelength (an
+    off-center reference sphere adds more than tilt)."""
+    from novaoptics.engine import analysis as A
+
+    system, P, sp = _grating_lens()
+    a = A.psf_grid(P, system, sp, (0.0, 0.0), 0.6, n=64, pixel_um=1.0, grid=61)
+    own = dataclasses.replace(sp, ref=2)  # 0.6 um as the reference
+    b = A.psf_grid(P, system, own, (0.0, 0.0), 0.6, n=64, pixel_um=1.0, grid=61)
+    assert a["strehl"] == pytest.approx(b["strehl"], rel=1e-6)
+    np.testing.assert_allclose(a["I"], b["I"], atol=1e-9)
+    o = A.opd_map(P, system, sp, (0.0, 0.0), 0.6, remove_tilt=True)
+    o2 = A.opd_map(P, system, own, (0.0, 0.0), 0.6, remove_tilt=True)
+    assert o["rms"] == pytest.approx(o2["rms"], rel=1e-6)
+    far = A.psf_grid(P, system, sp, (0.0, 0.0), 0.6, n=64, pixel_um=1.0, grid=61,
+                     remove_tilt=False)  # lands ~500 um away: off this grid
+    assert far["outside"] and abs(far["offsets_um"][0][1]) > 400

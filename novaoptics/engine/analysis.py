@@ -76,11 +76,16 @@ def _wl_list(spec, wl):
 
 
 def opd_map(params, system: System, spec: Spec, field, wl=None, n=65, remove_tilt=False):
-    """Wavefront error map [waves] on an n x n grid (NaN outside the pupil)."""
+    """Wavefront error map [waves] on an n x n grid (NaN outside the pupil).
+
+    Referenced to the reference wavelength's chief ray (lateral color shows as tilt), or
+    with remove_tilt to the wavelength's own chief ray (exact even when lateral color /
+    dispersion moves its image far away: an off-center reference sphere adds more than
+    tilt)."""
     wl = spec.ref_wavelength if wl is None else wl
     f = _grid_fn(system, spec, n)
     opd, _, _, ok, _ = f(params, jnp.asarray(field, float), jnp.asarray(wl, float),
-                         jnp.asarray(spec.ref_wavelength, float))
+                         jnp.asarray(wl if remove_tilt else spec.ref_wavelength, float))
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     mask = (X**2 + Y**2 <= 1.0) & np.asarray(ok).reshape(n, n)
@@ -164,8 +169,10 @@ def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
     from .system import frames
 
     f = _grid_fn(system, spec, n)
+    # the wavefront about this wavelength's own chief ray (a reference sphere centered far
+    # from the focus, e.g. on another wavelength's image, adds more than tilt)
     opd, img, dirs, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(wl, float),
-                                jnp.asarray(spec.ref_wavelength, float))
+                                jnp.asarray(wl, float))
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     mask = (X**2 + Y**2 <= 1.0) & np.asarray(ok).reshape(n, n)
@@ -205,14 +212,20 @@ def psf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4):
     N = n * pad
     total = np.zeros((N, N))
     ideal = np.zeros((N, N))
+    _, _, _, chief0 = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
     for w_l, w in zip(wls, wts):
-        I, dx, dy, _ = _psf_one(params, system, spec, field, w_l, n, pad)
+        I, dx, dy, chief = _psf_one(params, system, spec, field, w_l, n, pad)
         I0, *_ = _psf_one(params, system, spec, field, w_l, n, pad, False)
         s = I0.sum()
         I, I0 = I / s, I0 / s  # same normalization: Strehl = peak ratio
         if (dx, dy) != (dx0, dy0):
             I = _resample(I, dx, dy, dx0, dy0) * (dx0 * dy0) / (dx * dy)
             I0 = _resample(I0, dx, dy, dx0, dy0) * (dx0 * dy0) / (dx * dy)
+        off = np.asarray(chief) - np.asarray(chief0)  # lateral color [mm]
+        if np.any(np.abs(off) > 1e-12):  # each wavelength where its chief ray lands
+            from scipy.ndimage import shift
+
+            I = shift(I, (off[1] / dy0, off[0] / dx0), order=1, mode="constant")
         total += w * I
         ideal += w * I0
     strehl = float(total.max() / ideal.max())
@@ -273,9 +286,17 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     R_img = np.asarray(frames(params, system)[-1][1])
     total = ideal = None
     x = None
+    offsets = []
+    fd = jnp.asarray(field, float)
+    rw = jnp.asarray(spec.ref_wavelength, float)
+    chief0 = np.asarray(f(params, fd, rw, rw)[4])  # the reference chief ray's image point
     for w_l, w in zip(wls, wts):
-        opd, img, dirs, ok, ref = f(params, jnp.asarray(field, float), jnp.asarray(w_l, float),
-                                    jnp.asarray(spec.ref_wavelength, float))
+        # the wavefront about this wavelength's own chief ray (exact, however far lateral
+        # color / dispersion moves it); its offset places the PSF if the tilt is kept
+        opd, img, dirs, ok, own = f(params, fd, jnp.asarray(w_l, float),
+                                    jnp.asarray(w_l, float))
+        off = np.asarray(own) - chief0
+        offsets.append(off * 1e3)
         mask = disc & np.asarray(ok).reshape(n, n)
         W = np.asarray(opd).reshape(n, n) / (w_l * 1e-3)
         # the tilt is always taken out of the pupil (a large one, e.g. dispersion, would
@@ -293,8 +314,8 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
             x = (np.arange(grid) - grid // 2) * px
         # field at image point x: sum over the pupil of P exp(-i k L x); a wavefront tilt
         # of cf waves across the unit pupil puts the PSF at x = cf lambda / (dL/dX)
-        sx = 0.0 if remove_tilt else cf[1] * lam / cL[1]
-        sy = 0.0 if remove_tilt else cf[2] * lam / cM[2]
+        sx = 0.0 if remove_tilt else off[0] + cf[1] * lam / cL[1]
+        sy = 0.0 if remove_tilt else off[1] + cf[2] * lam / cM[2]
         Ax = np.exp(-2j * np.pi / lam * np.outer(x - sx, cL[1] * g))  # [grid, n] (columns: X)
         Ay = np.exp(-2j * np.pi / lam * np.outer(x - sy, cM[2] * g))  # rows: Y
         Ax0 = np.exp(-2j * np.pi / lam * np.outer(x, cL[1] * g))
@@ -305,15 +326,20 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
         win_y = np.abs(x - sy) <= 0.5 * lam / (abs(cM[2]) * dg)
         win = win_y[:, None] & win_x[None, :]
         s = np.abs(P0.sum()) ** 2  # the perfect pupil's peak
-        I = np.where(win, np.abs(Ay @ P @ Ax.T) ** 2 / s, 0.0)
+        # a wavelength whose PSF center is off the grid is left out (and reported)
+        half = abs(x[0]) + 0.5 * (x[1] - x[0])
+        on_grid = abs(sx) <= half and abs(sy) <= half
+        I = np.where(win, np.abs(Ay @ P @ Ax.T) ** 2 / s, 0.0) if on_grid else np.zeros_like(win, float)
         I0 = np.abs(Ay0 @ P0 @ Ax0.T) ** 2 / s
         total = w * I if total is None else total + w * I
         ideal = w * I0 if ideal is None else ideal + w * I0
     strehl = float(total.max() / ideal.max())
     d_um = (x[1] - x[0]) * 1e3
-    return {"I": total / total.sum(), "I_ideal": ideal / ideal.sum(), "x_um": x * 1e3,
-            "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
-            "wavelengths": list(wls), "remove_tilt": remove_tilt}
+    outside = not total.sum() > 0  # the PSF landed off the grid (tilt kept)
+    return {"I": total / total.sum() if not outside else total, "I_ideal": ideal / ideal.sum(),
+            "x_um": x * 1e3, "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
+            "wavelengths": list(wls), "remove_tilt": remove_tilt, "outside": outside,
+            "offsets_um": offsets}
 
 
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
