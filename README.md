@@ -818,7 +818,16 @@ selected design at a chosen field, and **Prescription** and **Log** show the det
 effect within one optimizer step.
 
 Surface designs are edited as **objects** under the layout (the selected object is
-highlighted in the drawing; lenses are drawn whole, off-axis mirror sections as used): a table of the lenses,
+highlighted in the drawing; lenses are drawn whole, off-axis mirror sections as used,
+mirrors on their blanks; each object shows its clear semi-diameter, computed from the
+pupil rim and chief rays of every field, wavelength and configuration, next to a
+mechanical semi-diameter you can fix). Explicit coordinate breaks (e.g. from a .zmx
+file) belong to the objects as breaks before / after them (like Zemax's surface
+tilt/decenter), never as rows: removing an object keeps them, *Add break after* adds
+one; gratings are a surface property (lines/µm, order); a mirror has a blank (thickness,
+back radius and conic: flat and square by default; Zemax's MIRR substrate is read and
+written); solves are equations, e.g. `R = -2 * R(5) + 3` or `t = 0.5 * t(4) + 2`
+(surfaces numbered as in Zemax, renumbered when objects are added or removed): a table of the lenses,
 mirrors, the stop and the image, and the selected object's parameters (radii, conics,
 shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
 the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup:

@@ -411,6 +411,12 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
                     "efl": efl, "radial_deg": np.degrees(th_r)})
     nanc = np.full(1, np.nan)
     p0 = per[0]
+    try:  # clear semi-diameters of every surface (the object sheet)
+        from ..engine.objects import clear_semi_diameters
+
+        clear_sd = clear_semi_diameters(prob, P, spec)
+    except Exception:  # noqa: BLE001 - e.g. rays that do not reach a surface
+        clear_sd = None
     try:  # AD field curves of the first configuration, on the same scan
         from ..engine.analysis import focus_shifts
 
@@ -421,6 +427,7 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
     except Exception:  # noqa: BLE001 - e.g. afocal or off-axis without a meaningful focus
         curve = (nanc, nanc, nanc)
     d.perf = {"field_deg": p0["field_deg"], "field_label": label, "rms_wfe": p0["rms_wfe"],
+              "clear_sd": clear_sd,
               "radial_deg": p0["radial_deg"],
               "rms_spot_um": p0["rms_spot_um"], "distortion": p0["distortion"],
               "curve_deg": curve[0], "tangential": curve[1], "sagittal": curve[2],

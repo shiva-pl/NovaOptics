@@ -254,6 +254,8 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
             hi = jnp.max(loc[..., 1], axis=(0, 1))
             centered = (lo <= 1e-9) & (hi >= -1e-9)
             half = jnp.maximum(jnp.abs(lo), jnp.abs(hi)) * 1.02 + 1e-3
+            mech = jnp.stack([p["sd"] for p in surfs])  # a mechanical semi-diameter, if set
+            half = jnp.maximum(half, mech)
             for g in lens_groups:
                 idx = jnp.asarray(g)
                 whole = jnp.all(centered[idx])
@@ -262,16 +264,23 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
             lo = jnp.where(centered, -half, lo - pad)
             hi = jnp.where(centered, half, hi + pad)
             sd = jnp.where(centered, half, sd)
-            curves = []
+            curves, backs = [], []
             for i, s in enumerate(system.surfaces):
                 O, R = fr[i]
+                p = surfs[i]
                 y = lo[i] + (hi[i] - lo[i]) * jnp.linspace(0.0, 1.0, n_pts)
                 if s.shape == "cb":
                     z = jnp.zeros_like(y)
                 else:
-                    z = jax.vmap(lambda yy: sag(s, surfs[i], 0.0, yy))(y)
+                    z = jax.vmap(lambda yy: sag(s, p, 0.0, yy))(y)
                 curves.append(O[None, :] + jnp.stack([jnp.zeros_like(y), y, z], 1) @ R.T)
-            return pts, sd, jnp.stack(curves), fr[-1][0], fr[-1][1]
+                # a mirror's blank behind it (+z): its back, flat and square by default
+                bt = jnp.where(p["bt"] > 0, p["bt"], jnp.maximum(2 * half[i] / 6, 0.5))
+                cb, kb = p["bc"], p["bk"]
+                zb = bt + cb * y * y / (1 + jnp.sqrt(jnp.maximum(1 - (1 + kb) * cb * cb * y * y,
+                                                                 1e-12)))
+                backs.append(O[None, :] + jnp.stack([jnp.zeros_like(y), y, zb], 1) @ R.T)
+            return (pts, sd, jnp.stack(curves), fr[-1][0], fr[-1][1], jnp.stack(backs))
 
         _GEOM[key] = jax.jit(geom)
     out = _GEOM[key](surfs)
@@ -303,7 +312,8 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
         spec = config_spec(spec, problem.configs[c])
     else:
         surfs = params
-    pts, sd, curves, O_img, R_img = geometry or system_geometry(surfs, system, spec, n_rays)
+    pts, sd, curves, O_img, R_img, backs = geometry or system_geometry(surfs, system, spec,
+                                                                       n_rays)
     for j in range(pts.shape[0]):
         for k in range(pts.shape[1]):
             ax.plot(pts[j, k, :, 2], pts[j, k, :, 1], color=SERIES[j % len(SERIES)], lw=0.6,
@@ -327,6 +337,10 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
                                      alpha=0.45 if on else 1.0, zorder=0))
         col = HIGHLIGHT if hl(i) else None
         if s.interact == "reflect":
+            blank = np.r_[c[:, [2, 1]], backs[i][::-1][:, [2, 1]]]
+            ax.add_patch(Polygon(blank, closed=True, fc=HIGHLIGHT if col else "#d9dde3",
+                                 ec=col or GLASS_EDGE, lw=1.2 if col else 0.6,
+                                 alpha=0.45 if col else 1.0, zorder=0))
             ax.plot(c[:, 2], c[:, 1], color=col or GLASS_EDGE, lw=3.2 if col else 2.2)
         elif s.stop:
             # the stop: marks outside the beam (along the stop plane, both sides)

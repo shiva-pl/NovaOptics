@@ -119,3 +119,81 @@ def test_dummies_are_not_variables_and_misses_are_penalized():
     P["s"][1]["c"] = np.asarray(1.0)  # a 1 mm radius: the 8 mm beam misses it
     bad = np.asarray(MF.default_residuals(P, q, spec, EM.make_cfg()))
     assert np.sum(bad**2) - np.sum(ok**2) > 1e5  # MISS per failed ray (weighted)
+
+
+def _zemax_style():
+    """stop, dummy, an explicit break, a mirror (Zemax style: negative distance after),
+    the image."""
+    b = Builder()
+    b.stop(t=20.0)
+    b.add(c=0.0, t=10.0, label="dummy")
+    b.cb(tx=10.0)
+    b.mirror(c=-1 / 120.0, t=-60.0, label="M")
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    return prob, EM.make_params(prm, prob)
+
+
+def test_explicit_breaks_belong_to_objects_and_survive_removal():
+    prob, P = _zemax_style()
+    obs = OB.objects(prob.system, P["s"])
+    assert [o.kind for o in obs] == ["stop", "dummy", "mirror", "image"]  # no break rows
+    assert obs[2].before == (2,)
+    labels = [lab for lab, *_ in OB.parameters(obs[2], prob.system)]
+    assert "break before tx" in labels
+    O0, R0 = _image_global(prob, P)
+    q, Q, _ = OB.remove_object(prob, P, None, 1)  # the dummy: nothing moves
+    assert [o.kind for o in OB.objects(q.system, Q["s"])] == ["stop", "mirror", "image"]
+    for a, b in zip((O0, R0), _image_global(q, Q)):
+        np.testing.assert_allclose(a, b, atol=1e-12)
+    # a break after an object: the gap moves onto it, nothing moves
+    q2, Q2, _ = OB.add_break_after(prob, P, None, 1)
+    assert OB.objects(q2.system, Q2["s"])[1].after == (2,)
+    for a, b in zip((O0, R0), _image_global(q2, Q2)):
+        np.testing.assert_allclose(a, b, atol=1e-12)
+    q3, Q3, _ = OB.remove_breaks(prob, P, None, 2)  # removing them does move things
+    assert OB.objects(q3.system, Q3["s"])[2].before == ()
+
+
+def test_equation_solves_gratings_and_clear_semi_diameters():
+    from novaoptics.engine import Spec
+    from novaoptics.engine.trace import bundle
+
+    prob, P = _design()
+    q = OB.set_pickup(prob, 2, "R", "-2 * R(2) + 10")  # surface 3 (index 2) from surface 2
+    S = EM.apply_pickups([dict(p) for p in P["s"]], q.pickups)
+    assert 1 / float(S[2]["c"]) == pytest.approx(-2 * 40.0 + 10)
+    assert (2, "c") in EM.solved_keys(q.pickups)
+    with pytest.raises(Exception):
+        OB.set_pickup(prob, 2, "t", "R(2) +")  # a broken equation
+    # renumbered when an object is inserted before
+    q2, Q2, _ = OB.add_object(q, P, None, 0, "lens")
+    expr = [p for p in q2.pickups if len(p) == 3][0]
+    assert expr == (4, "R", "-2 * R(4) + 10")
+    # a grating as a surface property
+    g, G = OB.set_grating(prob, P, 2, 0.05, order=-1)
+    s = g.system.surfaces[2]
+    assert s.phase == "grating" and s.order == -1 and float(G["s"][2]["freq"]) == 50.0
+    g2, _ = OB.set_grating(g, G, 2, 0.0)
+    assert g2.system.surfaces[2].phase == ""
+    # clear semi-diameters: the largest ray height over fields, wavelengths and the rim
+    spec = Spec(epd=8.0, fields=((0.0, 0.0), (0.0, 3.0)), wavelengths=(0.55,), wl_weights=(1.0,))
+    sd = OB.clear_semi_diameters(prob, P, spec)
+    th = np.linspace(0, 2 * np.pi, 400)
+    b = bundle(P["s"], prob.system, spec, (0.0, 3.0), 0.55, np.cos(th), np.sin(th))
+    h = np.max(np.linalg.norm(np.asarray(b["local"])[:, 1, :2], axis=-1))
+    assert sd[1] == pytest.approx(h, rel=2e-3)
+
+
+def test_mirror_substrate_zmx_round_trip():
+    from novaoptics.engine import Spec, zmx
+
+    prob, P = _zemax_style()
+    P["s"][3]["bt"] = np.asarray(5.0)
+    spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    text = zmx.to_text(prob.system, P["s"], spec)
+    assert "MIRR 1 5" in text
+    s2, P2, *_ = zmx.from_text(text)
+    m = [i for i, s in enumerate(s2.surfaces) if s.interact == "reflect"][0]
+    assert float(P2[m]["bt"]) == pytest.approx(5.0) and float(P2[m]["bc"]) == 0.0

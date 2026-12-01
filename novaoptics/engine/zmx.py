@@ -81,6 +81,7 @@ class _Surf:
     curv_solve: tuple = None  # (type, p1, p2, p3) of a curvature solve
     disz_pickup: tuple = None  # (source surface, scale, offset): PZUP thickness pickup
     parm_pickups: dict = field(default_factory=dict)  # n -> (source, scale, offset): PPAR
+    mirr: tuple = None  # (substrate type, thickness): MIRR (1: flat back, 2: curved)
     diam_fixed: bool = False  # the semi-diameter is user-defined (not automatic)
     stop: bool = False
     comment: str = ""
@@ -148,6 +149,8 @@ def parse(text: str):
                         pass
             elif key == "PARM":
                 cur.parm[int(args[0])] = _f(args[1])
+            elif key == "MIRR" and len(args) >= 2:
+                cur.mirr = (int(float(args[0])), _f(args[1]))
             elif key == "PZUP" and len(args) >= 2:  # thickness pickup: source, scale, offset
                 cur.disz_pickup = (int(float(args[0])), _f(args[1]),
                                    _f(args[2]) if len(args) > 2 else 0.0)
@@ -252,8 +255,14 @@ def from_text(text):
                  label=common["label"])
             continue
         g_up = s.glass.upper()
+        sub = {}
         if g_up == "MIRROR":
             interact, material = "reflect", medium
+            if s.mirr:  # the substrate: thickness, a flat back (1) or one that follows (2)
+                kind_, th = s.mirr
+                sub["bt"] = th * scale
+                if kind_ == 2:
+                    sub["bc"] = s.curv / scale
         elif last:
             interact, material = "none", medium
         else:
@@ -264,7 +273,7 @@ def from_text(text):
                 material = "model"
             else:
                 material = s.glass
-        values = dict(common, c=c, k=s.conic)
+        values = dict(common, c=c, k=s.conic, **sub)
         if (s.diam_fixed or (s.stop and g.get("floa"))) and s.diam:
             values["sd"] = s.diam * scale  # fixed, or the stop size of a floating aperture
         kw = {}
@@ -468,6 +477,8 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
         L.append(f"  CONI {float(p['k']):.12g}")
         if s.interact == "reflect":
             L.append("  GLAS MIRROR 0 0 0 0 0 0 0 0 0 0")
+            flat = abs(float(p["bc"])) < 1e-15
+            L.append(f"  MIRR {1 if flat else 2} {float(p['bt']):.10g}")
         elif s.interact == "refract" and s.material == "model":
             L.append(f"  GLAS ___BLANK 1 0 {float(p['nd']):.8g} {float(p['vd']):.8g} 0 0 0 0 0 0")
         elif s.interact == "refract" and s.material not in ("air", "", "vacuum"):

@@ -69,9 +69,10 @@ class ObjectEditor(QtWidgets.QWidget):
         self.convert_btn.hide()
         top.addWidget(self.convert_btn)
         left.addLayout(top)
-        self.table = QtWidgets.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["object", "label", "description", "gap after [mm]",
-                                              "placement"])
+        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["object", "label", "description",
+                                              "clear SD [mm]", "mech. SD [mm]",
+                                              "gap after [mm]", "placement"])
         self.table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
@@ -83,7 +84,9 @@ class ObjectEditor(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         for text, fn in (("Add lens", lambda: self._add("lens")),
                          ("Add mirror", lambda: self._add("mirror")),
-                         ("Remove", self._remove)):
+                         ("Remove", self._remove),
+                         ("Add break after", self._add_break),
+                         ("Remove breaks", self._remove_breaks)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -126,10 +129,16 @@ class ObjectEditor(QtWidgets.QWidget):
         self.obs = OB.objects(S, P)
         self.info.setText(f"{d.name}: {len(self.obs)} objects")
         self.table.setRowCount(len(self.obs))
+        csd = d.perf.get("clear_sd") if isinstance(d.perf, dict) else None
         for r, o in enumerate(self.obs):
             gap = "" if o.kind == "image" else f"{float(P[o.gap_surface]['t']):.6g}"
-            vals = [o.kind, o.label, OB.describe(o, S, P), gap,
-                    o.placement + ("" if o.pose is None else " (posed)")]
+            clear = "" if csd is None else f"{max(csd[i] for i in o.surfaces):.4g}"
+            mech = max(float(P[i]["sd"]) for i in o.surfaces)
+            place = o.placement + ("" if o.pose is None else " (posed)")
+            if o.before or o.after:
+                place += " + breaks"
+            vals = [o.kind, o.label, OB.describe(o, S, P), clear,
+                    f"{mech:.4g}" if mech > 0 else "", gap, place]
             for c, v in enumerate(vals):
                 self.table.setItem(r, c, QtWidgets.QTableWidgetItem(v))
         self.table.setCurrentCell(min(max(cur, 0), len(self.obs) - 1), 0)
@@ -164,9 +173,19 @@ class ObjectEditor(QtWidgets.QWidget):
         o = self.obs[r]
         S, P = d.problem.system.surfaces, d.params["s"]
         free = self._free()["s"]
-        picked = {(i, k): (j, kj, a, b) for i, k, j, kj, a, b in d.problem.pickups}
-        self.props_label.setText(f"{o.kind} {o.label}: double-click a solve cell to add a "
-                                 "pickup")
+        picked = {}
+        for pk in d.problem.pickups:
+            if len(pk) == 3:
+                picked[(pk[0], "c" if pk[1] == "R" else pk[1])] = \
+                    ("R = " if pk[1] == "R" else "= ") + pk[2]
+            else:
+                i_, k_, j_, kj_, a_, b_ = pk
+                picked[(i_, k_)] = f"= {a_:g} × {OB.param_label(d.problem.system, P, j_, kj_)}" + (
+                    f" + {b_:g}" if b_ else "")
+        csd = d.perf.get("clear_sd") if isinstance(d.perf, dict) else None
+        nums = ", ".join(str(i + 1) for i in o.surfaces)
+        self.props_label.setText(f"{o.kind} {o.label} (surface{'s' if o.last > o.first else ''} "
+                                 f"{nums} in solves): double-click a solve cell for an equation")
 
         def add(label, kind, payload, value, vary_key=None, editable=True):
             t = self.props.rowCount()
@@ -186,16 +205,19 @@ class ObjectEditor(QtWidgets.QWidget):
             else:
                 vit.setFlags(Qt.ItemIsEnabled)
             self.props.setItem(t, 2, vit)
-            sol = ""
-            if vary_key is not None and vary_key in picked:
-                j, kj, a, b = picked[vary_key]
-                sol = f"= {a:g} × {OB.param_label(d.problem.system, P, j, kj)}" + (
-                    f" + {b:g}" if b else "")
+            sol = picked.get(vary_key, "") if vary_key is not None else ""
             sit = QtWidgets.QTableWidgetItem(sol)
             sit.setFlags(Qt.ItemIsEnabled)
             self.props.setItem(t, 3, sit)
             self.rows.append((kind, payload))
             return t
+
+        def sd_rows(i, tag):
+            if csd is not None:
+                add(f"clear semi-diameter{tag} [mm]", "info", None, f"{csd[i]:.6g}",
+                    editable=False)
+            add(f"mech. semi-diameter{tag} [mm]", "num", (i, "sd"),
+                f"{float(P[i]['sd']):.10g}")
 
         def surface_rows(i, tag):
             s, p = S[i], P[i]
@@ -212,6 +234,12 @@ class ObjectEditor(QtWidgets.QWidget):
             if s.shape != "conic":
                 add(f"norm. radius{tag} [mm]", "r_norm", i, f"{s.r_norm:g}")
                 add(f"aspheric terms{tag}", "coef", i, _terms(s, p), (i, "coef"))
+            if s.phase in ("", "grating"):
+                lp = float(p["freq"]) / 1000.0 if s.phase == "grating" else 0.0
+                add(f"grating{tag} [lines/µm]", "grating", (i, "lines"), f"{lp:.10g}")
+                if s.phase == "grating":
+                    add(f"grating order{tag}", "grating", (i, "order"), f"{s.order}")
+            sd_rows(i, tag)
 
         if o.kind == "lens":
             for j, i in enumerate(o.surfaces, start=1):
@@ -224,10 +252,17 @@ class ObjectEditor(QtWidgets.QWidget):
                     add(f"glass {j}", "glass", i, mat,
                         (i, "nd") if S[i].material == "model" else None)
         elif o.kind == "mirror":
-            surface_rows(o.first, "")
+            i = o.first
+            surface_rows(i, "")
+            add("blank thickness [mm] (0: auto)", "num", (i, "bt"), f"{float(P[i]['bt']):.10g}")
+            add("blank back R [mm]", "bc", i, _fmt_r(float(P[i]["bc"])))
+            add("blank back conic", "num", (i, "bk"), f"{float(P[i]['bk']):.10g}")
         elif o.kind == "stop":
             add("aperture aim x [mm]", "num", (o.first, "sx"), f"{float(P[o.first]['sx']):g}")
             add("aperture aim y [mm]", "num", (o.first, "sy"), f"{float(P[o.first]['sy']):g}")
+            sd_rows(o.first, "")
+        elif o.kind in ("dummy", "image"):
+            sd_rows(o.first, "")
         elif o.kind == "screen":
             s = S[o.last]
             add("phase", "info", None, f"{s.phase} ({s.n_phase} terms)", editable=False)
@@ -246,6 +281,20 @@ class ObjectEditor(QtWidgets.QWidget):
             for key, lab in POSE_LABELS[mode].items():
                 add(lab, "pose", (r, key), f"{vals[key]:.10g}",
                     (o.pose, key) if o.pose is not None else None)
+        # explicit coordinate breaks the object owns (kept for the objects after it)
+        for where, idx in (("before", o.before), ("after", o.after)):
+            for m, i in enumerate(idx):
+                tag = f"break {where}" + (f" {m + 1}" if len(idx) > 1 else "")
+                for key, unit in (("dx", "decenter x [mm]"), ("dy", "decenter y [mm]"),
+                                  ("tx", "tilt x [deg]"), ("ty", "tilt y [deg]"),
+                                  ("tz", "tilt z [deg]")):
+                    add(f"{tag}: {unit}", "num", (i, key), f"{float(P[i][key]):.10g}", (i, key))
+                add(f"{tag}: order", "info", None,
+                    "decenter, then tilt" if S[i].cb_order == 0 else "tilt, then decenter",
+                    editable=False)
+                if i != o.gap_surface:
+                    add(f"{tag}: thickness after [mm]", "t", i, f"{float(P[i]['t']):.10g}",
+                        (i, "t"))
         self.props.resizeColumnToContents(0)
         self.props.blockSignals(False)
 
@@ -284,6 +333,15 @@ class ObjectEditor(QtWidgets.QWidget):
             elif kind == "num":
                 i, key = payload
                 P[i][key] = jnp.asarray(float(text))
+            elif kind == "bc":
+                P[payload]["bc"] = jnp.asarray(_parse_r(text))
+            elif kind == "grating":
+                i, what = payload
+                s_ = prob.system.surfaces[i]
+                lines = float(text) if what == "lines" else float(P[i]["freq"]) / 1000.0
+                order = int(float(text)) if what == "order" else s_.order
+                prob, prm = OB.set_grating(prob, d.params, i, lines, order)
+                return self._commit(prob, prm)
             elif kind == "r_norm":
                 from ..engine.design import replace_surface
 
@@ -391,41 +449,77 @@ class ObjectEditor(QtWidgets.QWidget):
             return
         self._commit(prob, prm, free, keep=max(r - 1, 0))
 
+    def _add_break(self):
+        d = self.design
+        r = self.table.currentRow()
+        if r < 0:
+            return
+        try:
+            prob, prm, free = OB.add_break_after(d.problem, d.params, d.free, r)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Objects", str(e))
+            return
+        self._commit(prob, prm, free, keep=r)
+
+    def _remove_breaks(self):
+        d = self.design
+        r = self.table.currentRow()
+        if r < 0 or not (self.obs[r].before or self.obs[r].after):
+            return
+        if QtWidgets.QMessageBox.question(
+                self, "Objects", "Remove this object's coordinate breaks? The objects after "
+                "it will move.") != QtWidgets.QMessageBox.Yes:
+            return
+        prob, prm, free = OB.remove_breaks(d.problem, d.params, d.free, r)
+        self._commit(prob, prm, free, keep=r)
+
     def _solve_dialog(self, row, col):
         if col != 3 or not (0 <= row < len(self.rows)):
             return
         kind, payload = self.rows[row]
-        if kind not in ("c", "t", "k"):
+        if kind not in ("c", "t", "k", "num"):
             return
         d = self.design
         i, key = self._vary_key(kind, payload)
-        params = []
+        target = "R" if key == "c" else key
+        current = next((pk[2] for pk in d.problem.pickups
+                        if len(pk) == 3 and pk[0] == i and pk[1] in (target, key)), "")
+        tokens = []
         for o in OB.objects(d.problem.system, d.params["s"]):
             for lab, j, kj in OB.parameters(o, d.problem.system):
-                if kj in ("c", "t", "k") and (j, kj) != (i, key):
-                    params.append((f"{o.label or o.kind} {lab}", j, kj))
+                if kj in ("c", "t", "k", "dx", "dy", "tx", "ty", "tz", "sd", "nd", "vd"):
+                    fn = "R" if kj == "c" else kj
+                    tokens.append(f"{o.label or o.kind} {lab}: {fn}({j + 1})")
         dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("Solve: pickup")
-        f = QtWidgets.QFormLayout(dlg)
-        src = QtWidgets.QComboBox()
-        src.addItem("none (remove the solve)", None)
-        for lab, j, kj in params:
-            src.addItem(lab, (j, kj))
-        scale = QtWidgets.QLineEdit("1")
-        offset = QtWidgets.QLineEdit("0")
-        for lab, w in (("from", src), ("scale", scale), ("offset", offset)):
-            f.addRow(lab, w)
+        dlg.setWindowTitle("Solve")
+        f = QtWidgets.QVBoxLayout(dlg)
+        f.addWidget(QtWidgets.QLabel(
+            f"{'R' if key == 'c' else key} of surface {i + 1} = (empty: no solve)\n"
+            "Python arithmetic with R(n), c(n), k(n), t(n), dx(n), dy(n), tx(n), ty(n), "
+            "tz(n), sd(n), nd(n), vd(n) of surface n, and sqrt, sin, cos, tan, asin, acos, "
+            "atan, exp, log, abs, pi.  e.g.  -R(5)   or   0.5 * t(4) + 2"))
+        edit = QtWidgets.QLineEdit(current)
+        f.addWidget(edit)
+        lst = QtWidgets.QListWidget()
+        lst.addItems(tokens)
+        lst.itemDoubleClicked.connect(lambda it: edit.insert(it.text().rsplit(": ", 1)[1]))
+        f.addWidget(QtWidgets.QLabel("parameters (double-click to insert):"))
+        f.addWidget(lst, 1)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
                                         QtWidgets.QDialogButtonBox.Cancel)
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
-        f.addRow(bb)
+        f.addWidget(bb)
+        dlg.resize(560, 420)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
-        prob = OB.set_pickup(d.problem, i, key, src.currentData(), float(scale.text() or 1),
-                             float(offset.text() or 0))
-        from ..engine import merit as EM
+        try:
+            prob = OB.set_pickup(d.problem, i, target, edit.text().strip() or None)
+            from ..engine import merit as EM
 
-        prm = dict(d.params, s=EM.apply_pickups([dict(p) for p in d.params["s"]],
-                                                prob.pickups))
+            prm = dict(d.params, s=EM.apply_pickups([dict(p) for p in d.params["s"]],
+                                                    prob.pickups))
+        except Exception as e:  # noqa: BLE001 - a bad expression
+            QtWidgets.QMessageBox.warning(self, "Solve", f"cannot use this equation: {e}")
+            return
         self._commit(prob, prm)

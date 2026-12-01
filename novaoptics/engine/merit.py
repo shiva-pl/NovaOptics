@@ -121,10 +121,50 @@ def config_surfaces(params, problem: Problem, c):
     return apply_pickups(out, problem.pickups)
 
 
+SOLVE_FUNCS = ("c", "R", "k", "t", "dx", "dy", "dz", "tx", "ty", "tz", "sd", "nd", "vd", "a2")
+
+
+def solve_value(expr, surfs):
+    """Value of a solve expression: Python arithmetic with c(n), R(n), k(n), t(n), dx(n)
+    ... sd(n), nd(n), vd(n) of surface n (numbered as in Zemax: the first optical surface
+    is 1) and sqrt, sin, cos, tan, asin, acos, atan, exp, log, abs, pi."""
+    def get(key):
+        def f(n):
+            p = surfs[int(n) - 1]
+            if key == "R":
+                c = p["c"]
+                return 1.0 / jnp.where(jnp.abs(c) > 1e-15, c, 1e-15)
+            return p[key]
+
+        return f
+
+    ns = {k: get(k) for k in SOLVE_FUNCS}
+    ns.update(sqrt=jnp.sqrt, sin=jnp.sin, cos=jnp.cos, tan=jnp.tan, asin=jnp.arcsin,
+              acos=jnp.arccos, atan=jnp.arctan, exp=jnp.exp, log=jnp.log, abs=jnp.abs,
+              pi=jnp.pi)
+    return eval(compile(expr, "<solve>", "eval"), {"__builtins__": {}}, ns)
+
+
 def apply_pickups(surfs, pickups):
-    for i, k, j, kj, scale, offset in pickups:
-        surfs[i] = dict(surfs[i], **{k: scale * surfs[j][kj] + offset})
+    """Solves, in order: (i, key, j, key_j, scale, offset): value = scale * (j, key_j) +
+    offset; or (i, key, expression) (see solve_value; key "R" sets the curvature from a
+    radius)."""
+    for pk in pickups:
+        if len(pk) == 3:
+            i, k, expr = pk
+            v = solve_value(expr, surfs)
+            if k == "R":
+                k, v = "c", 1.0 / jnp.where(jnp.abs(v) > 1e-15, v, jnp.inf)
+            surfs[i] = dict(surfs[i], **{k: jnp.asarray(v, float)})
+        else:
+            i, k, j, kj, scale, offset = pk
+            surfs[i] = dict(surfs[i], **{k: scale * surfs[j][kj] + offset})
     return surfs
+
+
+def solved_keys(pickups):
+    """(surface, key) set by solves (not free variables)."""
+    return {(p[0], "c" if p[1] == "R" else p[1]) for p in pickups}
 
 
 def config_spec(spec: Spec, conf: Config):

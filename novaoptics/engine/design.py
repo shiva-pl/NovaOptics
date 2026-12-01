@@ -94,7 +94,7 @@ def variables(problem: EM.Problem, curvatures=True, thicknesses=True, glasses=Tr
             if (i, k) in over:
                 del d[k]
         surf.append(d)
-    picked = {(i, k) for i, k, *_ in problem.pickups}  # set by a solve, not free
+    picked = EM.solved_keys(problem.pickups)  # set by a solve, not free
     for i, d in enumerate(surf):
         for k in list(d):
             if (i, k) in picked:

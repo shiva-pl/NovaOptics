@@ -37,13 +37,32 @@ class Obj:
     last: int  # last optical surface
     pose: int = None  # its placement break (cb_order 2: on the axis, 4: global)
     close: int = None  # the break after it (3: return, 5: fold)
+    _global: bool = False
+    # explicit coordinate breaks it owns (Zemax-style, e.g. imported): applied before /
+    # after it and kept for the objects that follow (as Zemax's surface tilt/decenter
+    # before / after); never edited as surfaces
+    before: tuple = ()
+    after: tuple = ()
 
     @property
     def start(self):
+        if self.before:
+            return self.before[0]
         return self.first if self.pose is None else self.pose
 
     @property
     def end(self):
+        if self.after:
+            return self.after[-1]
+        return self.last if self.close is None else self.close
+
+    @property
+    def own_start(self):
+        """First surface that belongs to the object itself (its placement or itself)."""
+        return self.first if self.pose is None else self.pose
+
+    @property
+    def own_end(self):
         return self.last if self.close is None else self.close
 
     @property
@@ -59,17 +78,29 @@ class Obj:
     def placement(self):
         return "global" if self.pose is not None and self._global else "axis"
 
-    _global: bool = False
-
 
 def objects(system, params=None):
-    """The objects of a system, in order."""
+    """The objects of a system, in order.  Explicit coordinate breaks (orders 0 / 1, e.g.
+    from a .zmx file) belong to an object: right after an object whose gap is zero they
+    are its breaks after (a fold mirror's second break), otherwise the next object's
+    breaks before."""
     S = system.surfaces
     comps = list(group(system, params))
     out, k = [], 0
+    pending = []
     while k < len(comps):
         c = comps[k]
         s = S[c.start]
+        if c.kind == "break" and s.cb_order in (0, 1):
+            prev = out[-1] if out else None
+            zero_gap = prev is not None and params is not None and prev.kind != "image" and \
+                not pending and abs(float(params[prev.end]["t"])) < 1e-12 and prev.close is None
+            if zero_gap:
+                out[-1] = dataclasses.replace(prev, after=prev.after + (c.start,))
+            else:
+                pending.append(c.start)
+            k += 1
+            continue
         if c.kind == "break" and s.cb_order in (2, 4) and k + 1 < len(comps):
             body = comps[k + 1]
             close = None
@@ -78,11 +109,15 @@ def objects(system, params=None):
                 if sc.cb_order in (3, 5) and sc.order == c.start:
                     close = comps[k + 2].start
             out.append(Obj(body.kind, body.label, body.start, body.end, c.start, close,
-                           s.cb_order == 4))
+                           s.cb_order == 4, before=tuple(pending)))
+            pending = []
             k += 3 if close is not None else 2
             continue
-        out.append(Obj(c.kind, c.label, c.start, c.end))
+        out.append(Obj(c.kind, c.label, c.start, c.end, before=tuple(pending)))
+        pending = []
         k += 1
+    if pending:  # breaks at the very end: the last object's
+        out[-1] = dataclasses.replace(out[-1], after=out[-1].after + tuple(pending))
     return out
 
 
@@ -102,7 +137,11 @@ def describe(o: Obj, system, params):
         gl = " | ".join(_glass(S[i], P[i]) for i in list(o.surfaces)[:-1])
         return f"R {radii}   t {th}   {gl}"
     if o.kind == "mirror":
-        return f"R {r(o.first)}   k {float(P[o.first]['k']):.4g}"
+        g = S[o.first]
+        txt = f"R {r(o.first)}   k {float(P[o.first]['k']):.4g}"
+        if g.phase == "grating":
+            txt += f"   grating {float(P[o.first]['freq']) / 1000:.6g} l/µm, order {g.order}"
+        return txt + ("   (aperture stop)" if g.stop else "")
     if o.kind == "stop":
         return "aperture stop, EPD from the specification" + (
             f", aimed at ({float(P[o.first]['sx']):g}, {float(P[o.first]['sy']):g})"
@@ -133,8 +172,18 @@ def _rebuild(problem, params, free, surfaces, plist, old_of_new):
                                          if nm(i) is not None)))
         mc.append({EM.key_name(nm(i), k): params["mc"][ci][EM.key_name(i, k)]
                    for i, k in c.overrides if nm(i) is not None})
-    pickups = tuple((nm(i), k, nm(j), kj, a, b) for i, k, j, kj, a, b in problem.pickups
-                    if nm(i) is not None and nm(j) is not None)
+    pickups = []
+    for pk in problem.pickups:
+        if len(pk) == 3:  # an expression: renumber its surface references
+            i, k, expr = pk
+            e = _renumber_expr(expr, nm)
+            if nm(i) is not None and e is not None:
+                pickups.append((nm(i), k, e))
+        else:
+            i, k, j, kj, a, b = pk
+            if nm(i) is not None and nm(j) is not None:
+                pickups.append((nm(i), k, nm(j), kj, a, b))
+    pickups = tuple(pickups)
     morphing = tuple((nm(a), nm(b)) for a, b in problem.morphing
                      if nm(a) is not None and nm(b) is not None)
     merit = problem.merit
@@ -151,6 +200,24 @@ def _rebuild(problem, params, free, surfaces, plist, old_of_new):
               "mc": [{EM.key_name(nm(i), k): True for i, k in c.overrides if nm(i) is not None}
                      for c in problem.configs]}
     return prob, {"s": plist, "mc": mc}, fs
+
+
+def _renumber_expr(expr, nm):
+    """Surface numbers in a solve expression (f(n), Zemax numbering) renumbered; None if
+    one of its surfaces is gone."""
+    import re
+
+    gone = []
+
+    def sub(m):
+        n = nm(int(m.group(2)) - 1)
+        if n is None:
+            gone.append(m.group(0))
+            return m.group(0)
+        return f"{m.group(1)}({n + 1})"
+
+    out = re.sub(r"\b(" + "|".join(EM.SOLVE_FUNCS) + r")\(\s*(\d+)\s*\)", sub, expr)
+    return None if gone else out
 
 
 def _renumber_operand(op, nm):
@@ -226,13 +293,40 @@ def remove_object(problem, params, free, k):
     o = obs[k]
     if o.kind in ("stop", "image"):
         raise ValueError(f"the {o.kind} cannot be removed")
-    length = sum(float(params["s"][i]["t"]) for i in range(o.start, o.end + 1)
-                 if i != o.gap_surface)
-    gap = float(params["s"][o.gap_surface]["t"])
-    prev = obs[k - 1].gap_surface if k > 0 else None
-    prob, P, fs = _splice(problem, params, free, o.start, o.end - o.start + 1, [], [])
-    if prev is not None:
-        P["s"][prev]["t"] = np.asarray(float(P["s"][prev]["t"]) + length + gap)
+    # the object's own surfaces go; coordinate breaks it owns stay (the objects after it
+    # keep their coordinates)
+    a, b = o.own_start, o.own_end
+    length = sum(float(params["s"][i]["t"]) for i in range(a, b + 1))
+    prob, P, fs = _splice(problem, params, free, a, b - a + 1, [], [])
+    if a > 0:
+        P["s"][a - 1]["t"] = np.asarray(float(P["s"][a - 1]["t"]) + length)
+    return prob, P, fs
+
+
+def add_break_after(problem, params, free, k):
+    """A coordinate break after object k (decenter / tilt kept for the objects after it,
+    as Zemax's tilt/decenter after a surface); the gap moves onto the break."""
+    o = objects(problem.system, params["s"])[k]
+    if o.kind == "image":
+        raise ValueError("nothing follows the image")
+    g = o.end
+    cb = Surface(shape="cb", interact="none", cb_order=0, label=f"{o.label} break after")
+    gap = float(params["s"][g]["t"])
+    prob, P, fs = _splice(problem, params, free, g + 1, 0, [cb], [surface_params(cb, t=gap)])
+    P["s"][g]["t"] = np.asarray(0.0)
+    return prob, P, fs
+
+
+def remove_breaks(problem, params, free, k):
+    """Remove the explicit coordinate breaks object k owns (this moves what follows)."""
+    o = objects(problem.system, params["s"])[k]
+    idx = sorted(o.before + o.after, reverse=True)
+    prob, P, fs = problem, params, free
+    for i in idx:
+        t = float(P["s"][i]["t"])
+        prob, P, fs = _splice(prob, P, fs, i, 1, [], [])
+        if i > 0:
+            P["s"][i - 1]["t"] = np.asarray(float(P["s"][i - 1]["t"]) + t)
     return prob, P, fs
 
 
@@ -263,9 +357,9 @@ def set_placement(problem, params, free, k, placement, values=None):
     fr = global_frames(problem.system, params["s"])
     # current global frame of the object's first surface and the axis frame before it
     O_obj, R_obj = fr[o.first]
-    if o.start > 0:
-        Oa, Ra = fr[o.start - 1]
-        Oa = Oa + Ra[:, 2] * float(params["s"][o.start - 1]["t"])
+    if o.own_start > 0:
+        Oa, Ra = fr[o.own_start - 1]
+        Oa = Oa + Ra[:, 2] * float(params["s"][o.own_start - 1]["t"])
     else:
         Oa, Ra = np.zeros(3), np.eye(3)
     if values is None:
@@ -282,7 +376,7 @@ def set_placement(problem, params, free, k, placement, values=None):
             values = dict(dx=rel[0], dy=rel[1], dz=0.0, tx=a, ty=b, tz=c)
     values = {key: float(values.get(key, 0.0)) for key in POSE_KEYS}
     order = 4 if placement == "global" else 2
-    gap = float(params["s"][o.gap_surface]["t"])
+    gap = float(params["s"][o.own_end]["t"])
     body = list(range(o.first, o.last + 1))
     new_S = [Surface(shape="cb", interact="none", cb_order=order, label=f"{o.label} placement")]
     new_P = [surface_params(new_S[0], **values)]
@@ -306,16 +400,31 @@ def set_placement(problem, params, free, k, placement, values=None):
     Sl = list(S)
     Pl = [dict(p) for p in params["s"]]
     olds = list(range(len(S)))
-    Sl[o.start:o.end + 1] = new_S
-    Pl[o.start:o.end + 1] = new_P
-    olds[o.start:o.end + 1] = old
+    Sl[o.own_start:o.own_end + 1] = new_S
+    Pl[o.own_start:o.own_end + 1] = new_P
+    olds[o.own_start:o.own_end + 1] = old
     # the new pose break's index: closing breaks refer to it
-    at = o.start
+    at = o.own_start
     if close is not None:
         Sl[at + len(new_S) - 1] = dataclasses.replace(Sl[at + len(new_S) - 1], order=at)
     if close is not None:
         olds[at + len(new_S) - 1] = None  # a new break, already numbered
     return _rebuild(problem, params, free, Sl, Pl, olds)
+
+
+def set_grating(problem, params, i, lines_per_um, order=1):
+    """A linear grating on surface i (lines // x, dispersing in y): lines per um and
+    diffraction order; 0 lines removes it."""
+    from .design import replace_surface
+
+    s = problem.system.surfaces[i]
+    if s.phase not in ("", "grating"):
+        raise ValueError(f"surface {i + 1} carries a {s.phase} phase, not a grating")
+    on = abs(lines_per_um) > 0
+    new = dataclasses.replace(s, phase="grating" if on else "", order=int(order) if on else 1)
+    prob, P = replace_surface(problem, params, i, new)
+    P["s"][i]["freq"] = np.asarray(lines_per_um * 1000.0 if on else 0.0)
+    return prob, P
 
 
 def set_vary(free, problem, i, key, on):
@@ -333,10 +442,16 @@ def set_vary(free, problem, i, key, on):
 
 
 def set_pickup(problem, i, key, source=None, scale=1.0, offset=0.0):
-    """A solve: parameter (i, key) = scale * (source i, key) + offset (source None:
-    remove the solve)."""
-    rest = tuple(p for p in problem.pickups if (p[0], p[1]) != (i, key))
-    if source is not None:
+    """A solve on parameter (i, key): an expression string (see merit.solve_value: e.g.
+    "-2 * R(5) + 3", surfaces numbered as in Zemax; key "R" or "c" for a curvature set
+    from a radius / curvature), or a pickup scale * (source i, key) + offset; None
+    removes the solve."""
+    keys = {(i, key)} | ({(i, "R"), (i, "c")} if key in ("R", "c") else set())
+    rest = tuple(p for p in problem.pickups if (p[0], p[1]) not in keys)
+    if isinstance(source, str) and source.strip():
+        EM.solve_value(source, [{k: 1.0 for k in EM.SOLVE_FUNCS}] * 999)  # checks it
+        rest = rest + ((i, key, source.strip()),)
+    elif source is not None and not isinstance(source, str):
         rest = rest + ((i, key, source[0], source[1], float(scale), float(offset)),)
     return dataclasses.replace(problem, pickups=rest)
 
@@ -358,6 +473,9 @@ def parameters(o: Obj, system):
                 if S[i].material == "model":
                     out.append((f"glass {j + 1} n_d", i, "nd"))
                     out.append((f"glass {j + 1} V_d", i, "vd"))
+    if o.kind == "mirror":
+        out += [("blank thickness", o.first, "bt"), ("blank back R", o.first, "bc"),
+                ("blank back conic", o.first, "bk")]
     if o.kind != "image":
         out.append(("gap after", o.gap_surface, "t"))
     if o.pose is not None:
@@ -365,7 +483,46 @@ def parameters(o: Obj, system):
             if key == "dz" and o.placement != "global":
                 continue
             out.append((key, o.pose, key))
+    for where, idx in (("before", o.before), ("after", o.after)):
+        for m, i in enumerate(idx):
+            tag = f"break {where}" + (f" {m + 1}" if len(idx) > 1 else "")
+            for key in ("dx", "dy", "tx", "ty", "tz"):
+                out.append((f"{tag} {key}", i, key))
+            if i != o.gap_surface:
+                out.append((f"{tag} thickness", i, "t"))
     return out
+
+
+def clear_semi_diameters(problem, params, spec, n_az=16):
+    """Clear semi-diameter of every surface [mm]: the largest ray height of the pupil
+    rim (n_az azimuths) and the chief ray, over all fields, wavelengths and
+    configurations."""
+    import jax
+    import jax.numpy as jnp
+
+    from .trace import bundle
+
+    th = np.arange(n_az) * 2 * np.pi / n_az
+    px = jnp.asarray(np.r_[0.0, np.cos(th)])
+    py = jnp.asarray(np.r_[0.0, np.sin(th)])
+
+    def fn(p):
+        sd = None
+        for c, conf in enumerate(problem.configs):
+            sp = EM.config_spec(spec, conf)
+            surfs = EM.config_surfaces(p, problem, c)
+
+            def per(f, wl):
+                b = bundle(surfs, problem.system, sp, f, wl, px, py)
+                return jnp.max(jnp.linalg.norm(b["local"][..., :2], axis=-1), axis=0)
+
+            h = jax.vmap(lambda f: jax.vmap(lambda wl: per(f, wl))(
+                jnp.asarray(sp.wavelengths, float)))(jnp.asarray(sp.fields, float))
+            h = jnp.max(h, axis=(0, 1))
+            sd = h if sd is None else jnp.maximum(sd, h)
+        return sd
+
+    return np.asarray(EM.compiled("clear sd", problem, spec, fn)(params))
 
 
 def visible_free(problem, params, free):

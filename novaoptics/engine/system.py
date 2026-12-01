@@ -159,7 +159,10 @@ class System:
 # sd: a fixed semi-diameter [mm] (0: automatic, from the rays), used by edge-thickness and
 # diameter operands
 KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd",
-        "dz")
+        "dz", "bt", "bc", "bk")
+# bt / bc / bk: a mirror's blank (drawing only, rays reflect at the front): thickness along
+# the local z axis at the vertex (0: automatic, a sixth of the diameter), curvature and
+# conic of its back (0, 0: flat and square to the axis)
 
 
 def surface_params(s: Surface, **values):
