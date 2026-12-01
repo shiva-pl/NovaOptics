@@ -197,3 +197,24 @@ def test_mirror_substrate_zmx_round_trip():
     s2, P2, *_ = zmx.from_text(text)
     m = [i for i, s in enumerate(s2.surfaces) if s.interact == "reflect"][0]
     assert float(P2[m]["bt"]) == pytest.approx(5.0) and float(P2[m]["bc"]) == 0.0
+
+
+def test_mirror_blanks_behind_the_mirrors():
+    """Zemax convention: after a mirror the light travels along -z, so the second
+    mirror's blank is on its -z side; a native fold keeps +z."""
+    from novaoptics.engine import Spec
+    from novaoptics.engine.plots import system_geometry
+
+    b = Builder()
+    b.stop(t=50.0)
+    b.mirror(c=-1 / 200.0, t=-40.0, sy=0.0)
+    b.mirror(c=-1 / 150.0, t=60.0)
+    b.image()
+    system, P = b.build()
+    spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    pts, sd, curves, O, R, backs = system_geometry(P, system, spec)
+    k = pts.shape[1] // 2
+    for i in (1, 2):
+        d_in = pts[0, k, i] - pts[0, k, i - 1]
+        mid = len(curves[i]) // 2
+        assert np.dot(backs[i][mid] - curves[i][mid], d_in) > 0, i

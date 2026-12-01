@@ -274,11 +274,16 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
                 else:
                     z = jax.vmap(lambda yy: sag(s, p, 0.0, yy))(y)
                 curves.append(O[None, :] + jnp.stack([jnp.zeros_like(y), y, z], 1) @ R.T)
-                # a mirror's blank behind it (+z): its back, flat and square by default
+                # a mirror's blank behind it, on the side away from the arriving light (with
+                # Zemax's convention the light travels along -z after an odd number of
+                # mirrors): its back, flat and square by default
+                k = pts.shape[1] // 2  # the central ray of the first field
+                d_in = pts[0, k, i] - (pts[0, k, i - 1] if i > 0 else pts[0, k, i] - R[:, 2])
+                side = jnp.where(jnp.dot(d_in, R[:, 2]) >= 0, 1.0, -1.0)
                 bt = jnp.where(p["bt"] > 0, p["bt"], jnp.maximum(2 * half[i] / 6, 0.5))
                 cb, kb = p["bc"], p["bk"]
-                zb = bt + cb * y * y / (1 + jnp.sqrt(jnp.maximum(1 - (1 + kb) * cb * cb * y * y,
-                                                                 1e-12)))
+                zb = side * bt + cb * y * y / (1 + jnp.sqrt(jnp.maximum(
+                    1 - (1 + kb) * cb * cb * y * y, 1e-12)))
                 backs.append(O[None, :] + jnp.stack([jnp.zeros_like(y), y, zb], 1) @ R.T)
             return (pts, sd, jnp.stack(curves), fr[-1][0], fr[-1][1], jnp.stack(backs))
 
