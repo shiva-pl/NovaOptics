@@ -148,7 +148,12 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
     ok = jnp.asarray(True)
     pts, opls, locs = [], [], []
     medium = ("air", None)  # material and parameters of the medium the ray is in
-    for s, p, (O, R) in zip(system.surfaces, params, fr):
+    # the signed path along the ray since the last surface that acted on it: it must be
+    # positive when the ray reaches the next acting surface or the image (a gap whose sign
+    # flips would propagate the ray backwards behind a lens, or forwards past a mirror)
+    path = None
+    last = len(system.surfaces) - 1
+    for k_s, (s, p, (O, R)) in enumerate(zip(system.surfaces, params, fr)):
         if s.shape == "cb":
             pts.append(pos)
             opls.append(opl)
@@ -160,6 +165,14 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
         q = pl + t * dl
         opl = opl + n1 * t
         ok = ok & hit
+        acts = (s.interact == "reflect" or bool(s.phase) or
+                (s.interact == "refract" and not (s.material in M.AIR and medium[0] in M.AIR)))
+        if path is not None:
+            path = path + t
+            if acts or k_s == last:
+                ok = ok & (path > -1e-9)
+        if acts:
+            path = jnp.asarray(0.0)
         n2 = M.index(s.material, wl_um, p)
         if s.interact != "none":
             N = _normal(s, p, q[0], q[1])

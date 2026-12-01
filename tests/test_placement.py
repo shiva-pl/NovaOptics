@@ -98,3 +98,40 @@ def test_placements_export_as_standard_breaks():
     a = _chief(P, system)["local"][-1]
     b = _chief(P2, s2)["local"][-1]
     np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-9)
+
+
+def test_rays_never_travel_backwards_between_acting_surfaces():
+    """A gap whose sign flips after a lens (or a mirror) is not a valid system: its rays
+    are flagged (and so penalized by the merit); dummies may sit behind (virtual
+    planes)."""
+    def lens(gap, dummy_back=0.0):
+        b = Builder()
+        b.stop(t=5.0)
+        b.add(c=1 / 40.0, t=4.0, material="N-BK7")
+        b.add(c=-1 / 200.0, t=10.0)
+        b.add(c=0.0, t=dummy_back - 10.0 + gap if dummy_back else gap - 10.0, label="dummy")
+        b.add(c=1 / 60.0, t=3.0, material="N-BK7")
+        b.add(c=0.0, t=40.0)
+        b.image()
+        return b.build()
+
+    spec = Spec(epd=4.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    for gap, ok in ((15.0, True), (-15.0, False)):
+        system, P = lens(gap)
+        out = bundle(P, system, spec, (0.0, 0.0), 0.55, jnp.array([0.0, 0.5]), jnp.array([0.0, 0.5]))
+        assert bool(out["ok"].all()) == ok, gap
+    # Zemax-style mirrors: negative distances after a mirror are forward along the rays
+    system, P = _oap()
+    out = bundle(P, system, SPEC, (0.0, 0.0), 0.55, jnp.array([0.0, 0.5]), jnp.array([0.0, 0.5]))
+    assert bool(out["ok"].all())
+    b = Builder()
+    b.stop(t=50.0)
+    b.mirror(c=-1 / 200.0, t=-40.0)
+    b.mirror(c=-1 / 150.0, t=60.0)
+    b.image()
+    s2, P2 = b.build()
+    out = bundle(P2, s2, SPEC, (0.0, 0.0), 0.55, jnp.array([0.0, 0.5]), jnp.array([0.0, 0.5]))
+    assert bool(out["ok"].all())
+    P2[1]["t"] = jnp.asarray(40.0)  # the second mirror behind the first: invalid
+    out = bundle(P2, s2, SPEC, (0.0, 0.0), 0.55, jnp.array([0.0, 0.5]), jnp.array([0.0, 0.5]))
+    assert not bool(out["ok"].all())
