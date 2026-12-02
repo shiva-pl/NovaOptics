@@ -156,7 +156,9 @@ def test_ring_focus_merit_optimizes_an_axicon():
     from novaoptics.engine import meritfn as MF
 
     system, P, spec = _singlet(8.0, 82.5, rear=dict(shape="odd", r_norm=1.0, coef=[-0.01]))
-    dm = MF.DefaultMerit(target="ring", ring_radius=0.5, spot=False, rings=6, arms=8)
+    # the ring focus is a merit script (engine/merits/ring_focus.py); it defines RING, RINW
+    dm = MF.DefaultMerit(target="script", script="ring_focus", script_args=(("radius", 0.5),),
+                         spot=False, rings=6, arms=8)
     ops = (MF.Operand("RING", 0, 0, 1), MF.Operand("RINW", 0, 0, 1))
     prob = EM.Problem(system, (EM.Config(),),
                       merit=MF.MeritFunction(default=dm, operands=ops, constraints=False,

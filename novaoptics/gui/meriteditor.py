@@ -3,6 +3,8 @@
 The performance block (RMS wavefront per configuration and field) is set by a few
 choices (reference, wavelengths per configuration, pupil sampling) instead of rows; an
 imported block of Zemax OPDX rows becomes such a block with its sampling and weights.
+Its target is a point focus, or a user script (a built-in one such as ring_focus, or
+your own .py file) that computes the residuals from the traced rays.
 Operand rows have a reference number, a type, a configuration (a number or "all"),
 parameters, target and weight; the parameter columns are named after the selected row's
 operand type.  Operand types are Python functions (engine/oplib.py, or your own file);
@@ -18,6 +20,7 @@ from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
 from ..engine import meritfn as MF
+from ..engine import meritscript as MS
 from ..engine import operands as OPS
 
 PARAM_COLS = ["Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5", "Data6"]
@@ -78,16 +81,41 @@ class MeritEditor(QtWidgets.QWidget):
         self.dweight.setMaximumWidth(60)
         self.target = QtWidgets.QComboBox()
         self.target.addItems(["point focus (RMS wavefront)", "point focus (RMS spot radius)",
-                              "ring focus (axicon)"])
-        self.target.setToolTip("ring focus: radial and azimuthal ray errors about a ring "
-                               "around the chief ray")
-        self.ring_radius = QtWidgets.QLineEdit("")
-        self.ring_radius.setPlaceholderText("free")
-        self.ring_radius.setToolTip("ring radius [mm] (empty: the bundle's own mean radius)")
-        self.ring_radius.setMaximumWidth(80)
+                              "user script"])
+        self.target.setToolTip("user script: the residuals come from a Python file defining "
+                               "residuals(rays, **parameters) (see engine/meritscript.py)")
+        # the merit script: a built-in name or a file, and its parameters
+        self.script = QtWidgets.QComboBox()
+        self.script.setEditable(True)
+        self.script.addItems(MS.builtins())
+        self.script.setMinimumWidth(150)
+        self.script.setToolTip("a built-in merit script or the path of your own .py file")
+        self.script_browse = QtWidgets.QToolButton()
+        self.script_browse.setText("…")
+        self.script_browse.setToolTip("choose a merit script file")
+        self.script_browse.clicked.connect(self._browse_script)
+        self.script_args = QtWidgets.QLineEdit("")
+        self.script_args.setPlaceholderText("name=value, …")
+        self.script_args.setToolTip("parameters passed to the script's residuals()")
+        self.script_args.setMinimumWidth(140)
+        self.script.currentTextChanged.connect(self._script_changed)
+        self.target.currentIndexChanged.connect(self._target_changed)
+        self.script_row = QtWidgets.QWidget()
+        sr = QtWidgets.QHBoxLayout(self.script_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        for lab, w in (("script", self.script), ("", self.script_browse),
+                       ("parameters", self.script_args)):
+            if lab:
+                sr.addWidget(QtWidgets.QLabel(lab))
+            sr.addWidget(w)
+        self.script_doc = QtWidgets.QLabel("")
+        self.script_doc.setStyleSheet("color: gray")
+        sr.addWidget(self.script_doc, 1)
+        self.script_row.setVisible(False)
         f2 = QtWidgets.QHBoxLayout()
         gv.insertLayout(1, f2)
-        for row_, items in ((f, (("target", self.target), ("ring radius [mm]", self.ring_radius),
+        gv.insertWidget(1, self.script_row)
+        for row_, items in ((f, (("target", self.target),
                                  ("reference", self.reference), ("wavelengths", self.waves))),
                             (f2, (("pupil rings", self.rings), ("arms", self.arms),
                                   ("", self.spot), ("", self.ignore_lc),
@@ -177,13 +205,45 @@ class MeritEditor(QtWidgets.QWidget):
         self.arms.setValue(dm.arms)
         self.spot.setChecked(dm.spot)
         self.dweight.setText(f"{dm.weight:g}")
-        self.target.setCurrentIndex(2 if dm.target == "ring" else
+        self.target.setCurrentIndex(2 if dm.target == "script" else
                                     1 if dm.criterion == "spot" else 0)
         self.ignore_lc.setChecked(dm.ignore_lateral_color)
-        self.ring_radius.setText("" if dm.ring_radius is None else f"{dm.ring_radius:g}")
+        self.script.blockSignals(True)
+        self.script.setEditText(dm.script or "")
+        self.script.blockSignals(False)
+        self.script_args.setText(MS.format_args(dm.script_args))
+        self._last_script = dm.script or ""
+        self._target_changed()
         n = len(self.design.problem.configs) if self.design is not None else None
         self.dm_info.setText(dm.describe(n))
         self.dm_reset.setVisible(dm.fields is not None or dm.weights is not None)
+
+    def _target_changed(self, *_):
+        on = self.target.currentIndex() == 2
+        self.script_row.setVisible(on)
+        if on and not self.script.currentText().strip() and self.script.count():
+            self.script.setCurrentIndex(0)
+        self._script_changed()
+
+    def _script_changed(self, *_):
+        name = self.script.currentText().strip()
+        if self.target.currentIndex() != 2 or not name:
+            self.script_doc.setText("")
+            return
+        try:
+            self.script_doc.setText(MS.describe(name))
+            # another script: its own parameters, with their defaults
+            if name != getattr(self, "_last_script", "") or not self.script_args.text().strip():
+                self.script_args.setText(MS.format_args(MS.parameters(name)))
+            self._last_script = name
+        except Exception as e:  # noqa: BLE001
+            self.script_doc.setText(str(e))
+
+    def _browse_script(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Merit script", "",
+                                                        "Python (*.py)")
+        if path:
+            self.script.setEditText(path)
 
     def _reset_sampling(self):
         self._show_default(dataclasses.replace(self._default(), fields=None, weights=None,
@@ -330,11 +390,11 @@ class MeritEditor(QtWidgets.QWidget):
             wavelengths=(self._dm.wavelengths if wl == 2 else "own" if wl == 1 else "all"),
             rings=self.rings.value(), arms=self.arms.value(), spot=self.spot.isChecked(),
             weight=float(self.dweight.text() or 1),
-            target="ring" if self.target.currentIndex() == 2 else "point",
+            target="script" if self.target.currentIndex() == 2 else "point",
             criterion="spot" if self.target.currentIndex() == 1 else "wavefront",
             ignore_lateral_color=self.ignore_lc.isChecked(),
-            ring_radius=float(self.ring_radius.text()) if self.ring_radius.text().strip()
-            else None)
+            script=self.script.currentText().strip() or None,
+            script_args=MS.parse_args(self.script_args.text()))
 
     def merit_function(self):
         dm = self._default() if self.default_box.isChecked() else None
@@ -346,13 +406,21 @@ class MeritEditor(QtWidgets.QWidget):
         if self.design is None:
             return
         d = self.design
-        d.problem = dataclasses.replace(d.problem, merit=self.merit_function())
+        try:
+            mf = self.merit_function()
+            if mf.default is not None and mf.default.target == "script":
+                MS.load(mf.default.script or "")
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.critical(self, "Merit function", str(e))
+            return False
+        d.problem = dataclasses.replace(d.problem, merit=mf)
         self.ops = list(d.problem.merit.operands)
+        self._fill()  # the script may define operands the rows use
         self.applied.emit(d)
+        return True
 
     def evaluate(self):
-        if self.design is not None:
-            self.apply()
+        if self.design is not None and self.apply():
             self.status.setText("evaluating (compiles on first use)…")
             self.evaluate_requested.emit(self.design)
 

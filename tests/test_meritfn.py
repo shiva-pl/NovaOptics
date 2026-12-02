@@ -238,6 +238,49 @@ def test_merit_function_round_trip_and_row_numbers():
     assert MF.from_dict(MF.to_dict(mf)) == mf
 
 
+def test_user_merit_script(tmp_path):
+    """A script's residuals replace the point-focus block; here it rebuilds the RMS spot
+    (about the chief ray) and must agree with the built-in one."""
+    import dataclasses
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import meritscript as MS
+
+    script = tmp_path / "my_spot.py"
+    script.write_text(
+        '"""RMS spot about the chief ray, scaled."""\n'
+        "import jax.numpy as jnp\n\n"
+        "def residuals(rays, scale=1.0):\n"
+        "    return scale * (rays.w[..., None] * (rays.img - rays.chief[:, None, :])).ravel()\n")
+    assert MS.parameters(str(script)) == [("scale", 1.0)]
+    assert MS.describe(str(script)).startswith("RMS spot")
+    assert MS.parse_args("scale=2, name=abc, r=") == (("scale", 2), ("name", "abc"), ("r", None))
+    assert MS.parse_args(MS.format_args((("a", 0.5), ("s", "x")))) == (("a", 0.5), ("s", "x"))
+    assert "ring_focus" in MS.builtins()
+
+    prob0, P, spec = _singlet()
+    base = MF.DefaultMerit(reference="chief", rings=4, arms=8, spot=False)
+    ref = dataclasses.replace(base, criterion="spot")
+    mine = dataclasses.replace(base, target="script", script=str(script),
+                               script_args=(("scale", 2.0),))
+    assert "my_spot.py (scale=2.0)" in mine.describe(1)
+
+    def block(dm):
+        prob = dataclasses.replace(prob0, merit=MF.MeritFunction(default=dm))
+        return np.asarray(MF.default_residuals(P, prob, spec, EM.make_cfg()))
+
+    np.testing.assert_allclose(block(mine), 2.0 * block(ref), atol=1e-12)
+    mf = MF.MeritFunction(default=mine)
+    assert MF.from_dict(MF.to_dict(mf)) == mf
+    # earlier files had the ring focus built in: it becomes the ring_focus script
+    old = MF.to_dict(MF.MeritFunction(default=base))
+    old["default"].update(target="ring", ring_radius=0.4)
+    dm = MF.from_dict(old).default
+    assert (dm.target, dm.script, dm.script_args) == ("script", "ring_focus", (("radius", 0.4),))
+    with pytest.raises(FileNotFoundError):
+        MS.load(str(tmp_path / "missing.py"))
+
+
 def test_pswf_quadrature_reproduces_the_tables():
     from novaoptics.engine import quadrature as Q
 

@@ -610,11 +610,31 @@ instrument (about half the pixels across the sub-aperture image for an ideal one
 in practice). For a 24 mm F/1 paraboloid (R 50) and an F/3.3 sphere the worst cap
 carries 170 fringes; a k = −0.5 ellipse half that.
 
-**Ring focus.** The performance block can target a ring instead of a point (axicons,
-odd aspheres with an r¹ term): the radial and azimuthal ray errors about a ring of
-given radius around the chief ray (or about the bundle's own mean radius). RING and
-RINW give the ring's mean radius and RMS radial width as operands. Your own operands go in a
-file loaded in the editor (`examples/zemax_operands.py` is a template):
+**User-defined merit (scripts).** The performance block targets a point focus (RMS
+wavefront or RMS spot radius), or — target *user script* — takes its residuals from a
+Python file that defines `residuals(rays, **parameters)`. It is called for every
+configuration and wavelength the block evaluates, with the traced rays of all fields
+(image coordinates, chief ray, OPD, pupil coordinates and weights, the whole bundle) and
+the parameters entered next to the script (`name=value, …`), and returns weighted
+residuals (inside JAX: use `jax.numpy`). Failed rays are penalized as for the point
+focus. The editor offers the built-in scripts (`novaoptics/engine/merits/`) or any file:
+
+```python
+import jax.numpy as jnp
+
+def residuals(rays, radius=0.5):  # rays on a circle of `radius` around the chief ray
+    r = jnp.linalg.norm(rays.img - rays.chief[:, None, :], axis=-1)
+    return (rays.w * (r - radius)).ravel()
+```
+
+`ring_focus` (built in) is the axicon case: radial and azimuthal ray errors about a ring
+of given radius around the chief ray (radius None: the bundle's own mean radius). Its
+file also defines the RING and RINW operands (the ring's mean radius and RMS radial
+width), registered when the script is loaded. A script can define operands this way;
+see `novaoptics/engine/meritscript.py` for everything `rays` holds.
+
+Your own operands go in a file loaded in the editor (`examples/zemax_operands.py` is a
+template):
 
 ```python
 from novaoptics.engine.operands import operand

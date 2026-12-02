@@ -12,6 +12,8 @@
   quadrature integrates over the band) or an explicit tuple per configuration.  Its sampling can
   also be given explicitly (fields, weights per configuration / wavelength / field):
   an imported block of Zemax OPDX rows becomes such a block (`default_from_rows`).
+  Instead of a point focus the block can take its residuals from a user-defined merit
+  script (`target="script"`, meritscript.py), e.g. the built-in "ring_focus" (axicons).
 * `Operand` rows: type, configuration, two integers, six data values, target, weight.
   The configuration is a field of the row (a number, or None: every configuration), so
   there are no CONF rows; all configurations are held at once.  Rows have a reference
@@ -89,11 +91,13 @@ class DefaultMerit:
     # weight x configuration weight x normalized field and wavelength weights
     fields: tuple = None
     weights: tuple = None
-    # "point": RMS wavefront (above); "ring": a ring focus (axicons): the radial and
-    # azimuthal ray errors about a ring of `ring_radius` [mm] centered on the chief ray
-    # (None: about the bundle's own mean ring radius), in um per um of wavelength
+    # "point": a point focus (RMS wavefront or spot, `criterion`); "script": residuals
+    # from a user-defined merit script (meritscript.py), a file path or the name of a
+    # built-in one (e.g. "ring_focus" for axicons), called with `script_args`
+    # ((name, value) pairs)
     target: str = "point"
-    ring_radius: float = None
+    script: str = None
+    script_args: tuple = ()
     # every wavelength referenced to its own chief ray on the common image plane (as
     # Zemax's "ignore lateral color"): the reference sphere (and the ray errors of the
     # chief reference) follow each wavelength's image point, so lateral color does not
@@ -112,12 +116,18 @@ class DefaultMerit:
         what = f"RMS {'spot radius' if self.criterion == 'spot' else 'wavefront'} " \
             f"({self.reference}" + (
             ", lateral color ignored)" if self.ignore_lateral_color else ")") \
-            if self.target != "ring" else (
-            "ring focus, radius " + ("free" if self.ring_radius is None else
-                                     f"{self.ring_radius:g} mm"))
+            if self.target != "script" else _script_label(self.script, self.script_args)
         return (f"{what}, {nc or 'all'} configurations, {f}, {w}, "
                 f"pupil {self.rings} rings x {self.arms} arms"
                 + (", imported weights" if self.weights else ""))
+
+
+def _script_label(script, args):
+    from . import meritscript as MS
+
+    name = "no script" if not script else (
+        script if script in MS.builtins() else __import__("os").path.basename(script))
+    return f"script {name}" + (f" ({MS.format_args(args)})" if args else "")
 
 
 @dataclass(frozen=True)
@@ -130,6 +140,16 @@ class MeritFunction:
     def __post_init__(self):
         object.__setattr__(self, "operands", numbered(
             [op for op in self.operands if op.name not in SEPARATORS]))
+        dm = self.default
+        if dm is not None and dm.target == "script" and dm.script:
+            # the script may define operands the rows use: register them now (a missing
+            # script is reported when the merit is evaluated)
+            from . import meritscript as MS
+
+            try:
+                MS.load(dm.script)
+            except Exception:  # noqa: BLE001
+                pass
 
     def active(self):
         return [op for op in self.operands if op.weight != 0]
@@ -308,10 +328,13 @@ def default_residuals(params, problem, spec, cfg, spot=True):
     configuration and field at the configuration's wavelengths.  Configurations of the
     same structure are evaluated as one batch (vmap)."""
     from . import merit as EM
+    from . import meritscript as MS
     from . import quadrature as Q
     from .trace import bundle
 
     dm = problem.merit.default
+    if dm.target == "script" and not dm.script:
+        raise ValueError("the merit's target is a script, but no script is chosen")
     px, py, wt = (jnp.asarray(a) for a in Q.pupil(dm.rings, dm.arms, dm.arm_phase))
     wt = Q.apodize(spec, px, py, wt)
     fields = jnp.asarray(_default_fields(dm, spec))
@@ -328,16 +351,20 @@ def default_residuals(params, problem, spec, cfg, spot=True):
                 ref = wl if dm.ignore_lateral_color else d["ref"]
                 b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=ref)
                 opd = _remove_reference(b["opd"] / (wl * 1e-3), wt, px, py, dm.reference)
-                return opd, b["img"], b["chief_ref_img"], b["ok"]
+                return opd, b
 
-            opd, img, chief, ok = jax.vmap(per_field)(fields)
+            opd, b = jax.vmap(per_field)(fields)
+            img, chief, ok = b["img"], b["chief_ref_img"], b["ok"]
             # rays that miss a surface (or are totally reflected) are a large error, so a
             # step that breaks the system is never accepted
             out.append((jnp.where(ok, 0.0, MISS) * jnp.sqrt(d["w"][j][:, None] *
                                                            wt[None, :])).ravel())
             w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
-            if dm.target == "ring":
-                out.append(_ring_residuals(img, chief, px, py, wt, w, dm.ring_radius, wl))
+            if dm.target == "script":
+                rays = MS.Rays(img=img, chief=chief, opd=opd, ok=ok, px=px, py=py, wt=wt,
+                               w=w, wl=wl, field=fields, bundle=b)
+                out.append(jnp.ravel(jnp.asarray(MS.residuals(dm.script, dm.script_args,
+                                                              rays), float)))
                 continue
             if dm.criterion == "spot":  # w r^2 per ray, r about the centroid / chief [mm]
                 if dm.reference == "centroid":
@@ -369,29 +396,6 @@ def default_residuals(params, problem, spec, cfg, spot=True):
     out = [one(EM.config_surfaces(params, problem, c), {k: jnp.asarray(v) for k, v in d.items()})
            for c, d in zip(configs, data)]
     return jnp.concatenate(out) if out else jnp.zeros(0)
-
-
-def ring_coordinates(img, chief, px, py, wt):
-    """Radial (signed toward the ray's pupil azimuth, flipped when the bundle crosses the
-    axis) and azimuthal image coordinates of rays about the chief ray [mm], and the
-    bundle's mean ring radius; img [F, P, 2], chief [F, 2]."""
-    phi = jnp.arctan2(py, px)
-    er = jnp.stack([jnp.cos(phi), jnp.sin(phi)], 1)
-    et = jnp.stack([-jnp.sin(phi), jnp.cos(phi)], 1)
-    rel = img - chief[:, None, :]
-    sr = jnp.sum(rel * er[None], -1)
-    st = jnp.sum(rel * et[None], -1)
-    sgn = jnp.where(jnp.sum(sr * wt[None], 1, keepdims=True) >= 0, 1.0, -1.0)
-    sr = sgn * sr
-    mean = jnp.sum(sr * wt[None], 1) / jnp.sum(wt)
-    return sr, st, mean
-
-
-def _ring_residuals(img, chief, px, py, wt, w, radius, wl):
-    sr, st, mean = ring_coordinates(img, chief, px, py, wt)
-    R0 = mean[:, None] if radius is None else radius
-    scale = 1e3 / wl  # um per um of wavelength
-    return jnp.concatenate([(w * (sr - R0) * scale).ravel(), (w * st * scale).ravel()])
 
 
 def evaluations(problem):
@@ -633,7 +637,11 @@ def from_dict(d):
     def tup(x):
         return tuple(tup(v) for v in x) if isinstance(x, list) else x
 
-    dm = d.get("default")
+    dm = dict(d.get("default") or {})
+    if dm.get("target") == "ring":  # earlier files: the ring focus was built in
+        r = dm.pop("ring_radius", None)
+        dm.update(target="script", script="ring_focus", script_args=[["radius", r]])
+    dm.pop("ring_radius", None)
     dm = DefaultMerit(**{k: tup(v) for k, v in dm.items()}) if dm else None
     ops = tuple(Operand(**{k: tup(v) for k, v in op.items()}) for op in d.get("operands", ()))
     return MeritFunction(default=dm, operands=ops, constraints=d.get("constraints", True),

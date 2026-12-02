@@ -337,36 +337,6 @@ def asti(ctx, op):
     return _upper([idx], op.target)
 
 
-# ----------------------------------------------------------------------- ring focus
-
-def _ring(ctx, op):
-    from . import meritfn as MF
-    from .merit import pupil_quadrature
-    from .trace import bundle
-
-    px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(8, 16))
-    f = ctx.field(op.data[0] if op.data[0] else 1)
-    b = bundle(ctx.surfs, ctx.system, ctx.spec, f, ctx.wavelength(op.i2), px, py)
-    return MF.ring_coordinates(b["img"][None], b["chief_ref_img"][None], px, py, wt)
-
-
-@operand("RING", "ring focus: mean radius of the ring the bundle forms on the image "
-         "(about its chief ray) [mm]", params=("", "wave", "field"))
-def ring(ctx, op):
-    _, _, mean = _ring(ctx, op)
-    return mean[0]
-
-
-@operand("RINW", "ring focus: RMS radial width of the ring (about its mean radius) [mm]",
-         params=("", "wave", "field"))
-def rinw(ctx, op):
-    sr, st, mean = _ring(ctx, op)
-    from .merit import pupil_quadrature
-
-    wt = jnp.asarray(pupil_quadrature(8, 16)[2])
-    return jnp.sqrt(jnp.sum(wt * (sr[0] - mean[0]) ** 2) / jnp.sum(wt))
-
-
 # ----------------------------------------------------------------------- real rays, system
 
 @operand("REAY", "real ray y coordinate on a surface (local) [mm]",

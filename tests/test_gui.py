@@ -185,6 +185,16 @@ def test_merit_editor_and_saved_merit_function(tmp_path):
     d.problem = dataclasses.replace(d.problem, merit=got)
     e = R.engine_from_json(json.loads(json.dumps(R.engine_to_json(d))))
     assert e.problem.merit == got and e.problem.pickups == d.problem.pickups
+    # a user script as the target: a built-in one, its parameters filled in
+    assert w.script_row.isHidden()
+    w.target.setCurrentIndex(2)
+    assert not w.script_row.isHidden() and w.script.currentText() == "ring_focus"
+    assert w.script_args.text() == "radius=None" and "Ring focus" in w.script_doc.text()
+    w.script_args.setText("radius=0.5")
+    dm = w.merit_function().default
+    assert (dm.target, dm.script, dm.script_args) == ("script", "ring_focus", (("radius", 0.5),))
+    w._show_default(dm)
+    assert w.script_args.text() == "radius=0.5" and "ring_focus" in w.dm_info.text()
     w.close()
     w.deleteLater()  # destroyed while the application exists
     app.processEvents()
