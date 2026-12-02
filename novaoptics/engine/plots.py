@@ -236,10 +236,10 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61, wavelengths=None):
         fields = jnp.asarray(spec.fields, float)
 
         def geom(surfs):
-            from .trace import pupil_diameter
+            from .trace import beam_diameter
 
             fr = frames(surfs, system)
-            epd = pupil_diameter(surfs, system, spec)
+            epd = beam_diameter(surfs, system, spec)
 
             def per_field(f, wl):
                 xy = aim_chief(surfs, system, f, wl)
@@ -328,12 +328,26 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
         surfs, system, spec, n_rays, wavelengths=wavelengths)
     from ..plot import ray_color
 
+    # a finite object: the rays start at the object points, drawn when the object space
+    # does not dwarf the system (at most 3x its length)
+    obj = None
+    if system.finite:
+        span = float(np.ptp(pts[..., 2])) if pts.size else 0.0
+        if system.object_distance <= 3.0 * max(span, 1.0):
+            obj = -system.object_distance
+    nf = len(spec.fields)
     for j in range(pts.shape[0]):
-        col = ray_color(j, len(spec.fields), fields, color_by)
+        col = ray_color(j, nf, fields, color_by)
         if col is None:
             continue
         for k in range(pts.shape[1]):
-            ax.plot(pts[j, k, :, 2], pts[j, k, :, 1], color=col, lw=0.6, alpha=0.85)
+            z, y = pts[j, k, :, 2], pts[j, k, :, 1]
+            if obj is not None:
+                z, y = np.r_[obj, z], np.r_[spec.fields[j % nf][1], y]
+            ax.plot(z, y, color=col, lw=0.6, alpha=0.85)
+    if obj is not None:  # the object plane
+        hy = max(max(abs(f[1]) for f in spec.fields), 1e-3)
+        ax.plot([obj, obj], [-hy * 1.1, hy * 1.1], color=INK, lw=1.2)
     S = system.surfaces
     drawn = [s.shape != "cb" and not (i == system.n - 1 and s.interact == "none")
              for i, s in enumerate(S)]

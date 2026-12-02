@@ -4,9 +4,11 @@ export from it.
 Supported:
 
 * encodings: UTF-16 (with BOM, as OpticStudio writes them), UTF-8, Latin-1
-* UNIT (lens units; everything is converted to mm), ENPD, FNUM (image-space F/#) or
-  FLOA (float by stop size), WAVM / WAVL + WWGT (wavelengths, weights), PWAV, angle
-  fields (FTYP 0: XFLN, YFLN, FWGN; radial or rectangular normalization)
+* UNIT (lens units; everything is converted to mm), ENPD, FNUM (image-space F/#),
+  FLOA (float by stop size) or OBNA (object-space NA, finite objects), WAVM / WAVL +
+  WWGT (wavelengths, weights), PWAV, fields (XFLN, YFLN, FWGN; radial or rectangular
+  normalization): angles (FTYP 0) for an object at infinity, object heights (FTYP 1)
+  for a finite one
 * solves: curvature pickups (CURV ... 4), thickness pickups (PZUP), coordinate-break
   parameter pickups (PPAR)
 * multi-configuration THIC / CRVT / CONN (MNUM, unused MOFF rows skipped)
@@ -15,9 +17,9 @@ Supported:
   decenter x, y, tilt x, y, z, order), DGRATING (PARM 1 lines/um, PARM 2 order),
   PARAXIAL (PARM 1 focal length, as a quadratic ideal phase); CURV, DISZ, CONI, GLAS
   (catalog name, MIRROR, or a model glass with n_d, V_d), STOP, DIAM, COMM
-* object at infinity
+* object at infinity, or at a finite distance (object DISZ) in air
 
-Anything else (other surface types, object at a finite distance, other field types,
+Anything else (other surface types, an object not in air, other field types,
 multi-configuration data) raises `ZmxError` naming it, instead of being silently
 dropped.  Tilt signs follow the engine's right-handed convention; check fold mirrors
 of imported systems.
@@ -176,8 +178,8 @@ def parse(text: str):
             g["fnum"] = float(args[0])
         elif key == "FLOA":
             g["floa"] = True
-        elif key == "OBNA":
-            raise ZmxError(f"aperture type {key} is not supported (use ENPD, FNUM or FLOA)")
+        elif key == "OBNA":  # object-space numerical aperture (finite objects)
+            g["obna"] = float(args[0])
         elif key == "WAVM":
             g["waves"].append((int(args[0]), float(args[1]), float(args[2]) if len(args) > 2
                                else 1.0))
@@ -212,8 +214,16 @@ def from_text(text):
     scale = UNITS.get(g["unit"])
     if scale is None:
         raise ZmxError(f"lens unit {g['unit']} is not supported")
-    if not surfs or not np.isinf(surfs[0].disz):
-        raise ZmxError("only objects at infinity are supported (object DISZ INFINITY)")
+    if not surfs:
+        raise ZmxError("no surfaces")
+    obj = surfs[0]
+    finite = not np.isinf(obj.disz)
+    if finite and not obj.disz * scale > 0.0:
+        raise ZmxError("the object distance (object DISZ) must be positive or INFINITY")
+    if obj.glass and obj.glass.upper() not in ("AIR", ""):
+        raise ZmxError(f"object space in {obj.glass}: only an object in air is supported")
+    if g.get("obna") is not None and not finite:
+        raise ZmxError("an object-space NA aperture (OBNA) needs a finite object distance")
     # wavelengths (um)
     if g["waves"]:
         n_w = None
@@ -228,17 +238,20 @@ def from_text(text):
     else:
         wls, wts = (0.5875618,), (1.0,)
     ref = (g["pwav"] - 1) if g["pwav"] else len(wls) // 2
-    # fields (angles in degrees)
+    # fields: angles in degrees (object at infinity) or object heights (finite object)
     ftype = g["ftyp"][0] if g["ftyp"] else 0
-    if ftype != 0:
-        raise ZmxError(f"field type {ftype} is not supported (angles only)")
+    if ftype != (1 if finite else 0):
+        raise ZmxError(f"field type {ftype} is not supported: an object at infinity has "
+                       "angle fields (type 0), a finite object object-height fields "
+                       "(type 1)")
     n_f = g["ftyp"][2] if g["ftyp"] and len(g["ftyp"]) > 2 else max(len(g["yfln"]), 1)
     xs = (g["xfln"] + [0.0] * n_f)[:n_f]
     ys = (g["yfln"] + [0.0] * n_f)[:n_f]
     fw = (g["fwgn"] + [1.0] * n_f)[:n_f] if g["fwgn"] else [1.0] * n_f
-    fields = tuple((float(x), float(y)) for x, y in zip(xs, ys))
+    fs = scale if finite else 1.0
+    fields = tuple((float(x) * fs, float(y) * fs) for x, y in zip(xs, ys))
 
-    b = Builder()
+    b = Builder(object_distance=obj.disz * scale if finite else None)
     medium = "air"
     stop_seen = False
     for s in surfs[1:]:
@@ -320,7 +333,8 @@ def from_text(text):
     system, params = b.build()
     spec = Spec(epd=(g["enpd"] or 1.0) * scale, fields=fields, wavelengths=wls,
                 wl_weights=wts, field_weights=tuple(fw), ref=ref,
-                aperture="stop" if g.get("floa") else "epd",
+                aperture="stop" if g.get("floa") else
+                ("na" if g.get("obna") is not None else "epd"), na=g.get("obna") or 0.1,
                 field_norm="rectangular" if g["ftyp"] and len(g["ftyp"]) > 4 and
                 g["ftyp"][4] == 1 else "radial")
 
@@ -364,7 +378,7 @@ def from_text(text):
     info = {"name": g["name"], "fnum": g["fnum"], "unit": g["unit"], "configs": configs,
             "config_values": {key: v for key, (v, _) in values.items()},
             "pickups": tuple(pickups), "merit_operands": merit}
-    if g.get("floa"):
+    if g.get("floa") or g.get("obna") is not None:
         from .trace import pupil_diameter
 
         spec = dataclasses.replace(spec, epd=float(pupil_diameter(params, system, spec)))
@@ -395,18 +409,24 @@ def _euler_xyz(R):
 
 def to_text(system, params, spec: Spec, name="NovaOptics design"):
     """Sequential .zmx text (lens units mm) for a single-configuration engine system."""
+    finite = system.finite
+    ap = getattr(spec, "aperture", "epd")
+    aperture = ("FLOA" if ap == "stop" else
+                f"OBNA {spec.na:.10g} 0" if ap == "na" else f"ENPD {spec.epd:.10g}")
     L = ["VERS 190513 80 123457 L123457", "MODE SEQ", f"NAME {name}", "PFIL 0 0 0",
          "UNIT MM X W X CM MR CPMM",
-         "FLOA" if getattr(spec, "aperture", "epd") == "stop" else f"ENPD {spec.epd:.10g}",
+         aperture,
          "GCAT SCHOTT", "RAIM 0 0 1 1 0 0 0 0 0",
-         f"FTYP 0 0 {len(spec.fields)} {len(spec.wavelengths)} 0 0 0",
+         f"FTYP {1 if finite else 0} 0 {len(spec.fields)} {len(spec.wavelengths)} "
+         f"{1 if getattr(spec, 'field_norm', 'radial') == 'rectangular' else 0} 0 0",
          "XFLN " + " ".join(f"{f[0]:.10g}" for f in spec.fields),
          "YFLN " + " ".join(f"{f[1]:.10g}" for f in spec.fields),
          "FWGN " + " ".join(f"{w:.10g}" for w in spec.fweights)]
     for k, (w, wt) in enumerate(zip(spec.wavelengths, spec.wl_weights), start=1):
         L.append(f"WAVM {k} {w:.10g} {wt:.10g}")
     L.append(f"PWAV {spec.iref + 1}")
-    L += ["SURF 0", "  TYPE STANDARD", "  CURV 0.0", "  DISZ INFINITY"]
+    L += ["SURF 0", "  TYPE STANDARD", "  CURV 0.0",
+          f"  DISZ {system.object_distance:.10g}" if finite else "  DISZ INFINITY"]
     fr = None
     if any(s.shape == "cb" and s.cb_order > 1 for s in system.surfaces):
         from .system import frames

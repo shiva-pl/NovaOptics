@@ -34,7 +34,7 @@ def _key(spec: Spec):
     reference wavelength is an argument, so configurations with their own wavelengths
     share the compiled programs."""
     return Spec(epd=spec.epd, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,),
-                aperture=getattr(spec, "aperture", "epd"))
+                aperture=getattr(spec, "aperture", "epd"), na=getattr(spec, "na", 0.1))
 
 
 def _grid_fn(system: System, spec: Spec, n: int):
@@ -415,7 +415,7 @@ def focus_shifts(params, system: System, spec: Spec, fields, wl=None):
     surface's frame."""
     from . import merit as EM
     from .system import frames
-    from .trace import aim_chief, launch, pupil_diameter, trace_ray
+    from .trace import aim_chief, beam_diameter, launch, trace_ray
 
     wl = spec.ref_wavelength if wl is None else wl
     fields = jnp.asarray(fields, float)
@@ -427,7 +427,7 @@ def focus_shifts(params, system: System, spec: Spec, fields, wl=None):
             xy = aim_chief(p, system, f, wl)
 
             def ray(pp):
-                o, d = launch(xy, f, pp[0], pp[1], pupil_diameter(params, system, spec),
+                o, d = launch(xy, f, pp[0], pp[1], beam_diameter(params, system, spec),
                               system)
                 r = trace_ray(p, system, wl, o, d)
                 dl = R_img.T @ r["dir"]

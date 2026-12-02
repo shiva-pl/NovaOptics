@@ -84,7 +84,9 @@ class Surface:
 
 @dataclass(frozen=True)
 class Spec:
-    """Object at infinity: entrance beam diameter, field angles (x, y) [deg], spectrum."""
+    """Aperture, fields and spectrum.  Fields are angles (x, y) [deg] for an object at
+    infinity and object heights (x, y) [mm] for a finite object
+    (System.object_distance)."""
 
     epd: float = 12.5
     fields: tuple = ((0.0, 0.0), (0.0, 14.0), (0.0, 20.0))
@@ -97,8 +99,10 @@ class Spec:
     #   "gaussian" exp(-g rho^2)
     # system aperture: "epd" (entrance pupil diameter `epd`) or "stop" (float by stop
     # size: the stop surface's semi-diameter `sd` sets the beam; the entrance pupil
-    # follows from the paraxial pupil magnification, see trace.pupil_diameter)
+    # follows from the paraxial pupil magnification, see trace.pupil_diameter) or "na"
+    # (finite objects only: the object-space numerical aperture `na`, object in air)
     aperture: str = "epd"
+    na: float = 0.1
     # normalized field coordinates (operands, Hx / Hy): "radial" (by the largest field
     # radius) or "rectangular" (x by the largest |x|, y by the largest |y|), as in Zemax
     field_norm: str = "radial"
@@ -141,11 +145,26 @@ class Spec:
 class System:
     surfaces: tuple
     z_launch: float = -20.0  # rays start on this plane (global z) in front of surface 0
+    # distance [mm] from the object plane (global z = -object_distance) to the z = 0
+    # plane of surface 0; None: object at infinity.  With a finite object the fields are
+    # object heights [mm] and every ray starts at its object point (trace.launch).  It is
+    # static: changing it recompiles.
+    object_distance: float = None
 
     def __post_init__(self):
         stops = [i for i, s in enumerate(self.surfaces) if s.stop]
         if len(stops) != 1:
             raise ValueError("exactly one surface must be the stop")
+        if self.object_distance is not None:
+            D = float(self.object_distance)
+            if not D > 0.0 or D == float("inf"):
+                raise ValueError("the object distance must be > 0 (None: infinity)")
+            object.__setattr__(self, "object_distance", D)
+
+    @property
+    def finite(self):
+        """True when the object is at a finite distance."""
+        return self.object_distance is not None
 
     @property
     def stop(self):
@@ -259,6 +278,7 @@ class Builder:
     surfaces: list = field(default_factory=list)
     params: list = field(default_factory=list)
     z_launch: float = -20.0
+    object_distance: float = None
 
     def add(self, shape="conic", n_terms=None, r_norm=10.0, interact="refract",
             material=None, phase="", n_phase=None, order=1, stop=False, label="",
@@ -307,4 +327,5 @@ class Builder:
         return self.add(interact="none", label=kw.pop("label", "image"), **kw)
 
     def build(self):
-        return System(tuple(self.surfaces), self.z_launch), list(self.params)
+        return (System(tuple(self.surfaces), self.z_launch, self.object_distance),
+                list(self.params))

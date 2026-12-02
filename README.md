@@ -544,11 +544,12 @@ one program.
 ![spectrum from defocus](examples/output/multiconfig/spectral.png)
 
 **Zemax files** (`engine/zmx.py`, *File → Import / Export .zmx*): UTF-16 or UTF-8,
-lens units, ENPD or FNUM, wavelengths, angle fields; STANDARD, EVENASPH, COORDBRK,
-DGRATING (as a grating screen), PARAXIAL (as an ideal screen); catalog, model and
-MIRROR glasses. Unsupported content (other surface types, a finite object distance,
-other field types, other multi-configuration operands) is refused with a message
-naming it.
+lens units, ENPD, FNUM, FLOA or OBNA, wavelengths, angle fields (object at infinity)
+or object-height fields (a finite object distance, the object surface's DISZ);
+STANDARD, EVENASPH, COORDBRK, DGRATING (as a grating screen), PARAXIAL (as an ideal
+screen); catalog, model and MIRROR glasses. Unsupported content (other surface types,
+an object not in air, other field types, other multi-configuration operands) is
+refused with a message naming it.
 Multi-configuration records and merit operands are read too (see *Merit
 functions*). Tilt signs follow the engine's
 right-handed convention; check fold mirrors of imported files.
@@ -786,7 +787,20 @@ tracers agree to 1e-14 mm on all four example designs.
   (`trace.pupil_diameter`), differentiably, so lenses in front of the stop may change
   it during optimization. .zmx FLOA is read and written. The phase-first start keeps
   its F-number / entrance-pupil definition, so the stop size is offered for surface
-  designs only (the System tab).
+  designs only (the System tab). A finite object may also be given an object-space
+  numerical aperture (`aperture="na"`, `Spec.na`; .zmx OBNA).
+* **Object distance** (`System.object_distance`, None: infinity): a finite object
+  plane lies that far in front of the first surface's z = 0 plane, the fields are
+  object heights [mm], and every ray starts at its object point as a spherical wave
+  (`trace.launch`). The chief ray is aimed at the stop like at infinity; the pupil is
+  a disk on the z = 0 plane (`trace.beam_diameter`), which by central projection is a
+  disk of the entrance-pupil diameter on the paraxial entrance-pupil plane, centred on
+  the real chief ray. The focal length stays that of a collimated beam
+  (`trace.focal_length`); distortion is measured against the paraxial magnification
+  (`trace.magnification`, `ideal_image_height`). The layout draws the rays from the
+  object plane when it is at most three system lengths away. The distance is part of
+  the static system: changing it recompiles, and it is neither a variable nor a
+  configuration operand. Objects are in air; virtual objects are not supported.
 * **Apodization** (`Spec.apodization`): pupil amplitude cos(π/2 · a · ρ)ⁿ (a in [0, 1],
   n ≥ 1) or exp(−g ρ²), ρ the normalized entrance-pupil radius. It shapes the FFT and
   Rayleigh–Sommerfeld PSFs (and so the MTF; Strehl is relative to the apodized perfect
@@ -866,7 +880,8 @@ effect within one optimizer step.
 A design starts in one of three ways: the **phase-first** run above (ideal phase
 screens morphed into glass, or the conventional multi-start), **from scratch** (*File ›
 New empty design*, Ctrl+N, also a button in the Start design tab: the object at
-infinity, the aperture stop and the image surface, with the specification panel's
+infinity (the System tab can move it to a finite distance), the aperture stop and the
+image surface, with the specification panel's
 aperture, fields and spectrum; you add the elements in the Layout tab), or by opening
 a saved design or importing a .zmx file.
 
@@ -890,8 +905,9 @@ or after the selected object, also in front of the stop (a lens or a surface spl
 the space, a mirror folds the beam; a surface is a dummy until it gets a curvature
 and a medium after it, which makes it a refracting surface); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
-**System** tab holds the specification (aperture: entrance pupil or stop size, fields
-and their normalization, wavelengths and weights, apodization, targets), the options of the design statistics
+**System** tab holds the specification (the object at infinity or at a distance;
+aperture: entrance pupil, stop size or, for a finite object, object-space NA; fields,
+angles or object heights, and their normalization, wavelengths and weights, apodization, targets), the options of the design statistics
 (ignore lateral color: each wavelength about its own chief ray / centroid, for
 dispersing designs; configurations at their own wavelengths or all wavelengths on each
 image plane; the Performance tab adds the field scan: radial, or across the fields' x
@@ -980,9 +996,11 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   aspheres on rear surfaces. Mirrors, folds, off-axis and tilted systems, gratings and
   multi-configuration designs are handled by the surface engine, by optimizing from a
   starting design rather than by the pipeline.
-* **Engine scope.** Objects at infinity only (angle fields; no object heights or
-  object-space NA). There is no vignetting analysis beyond flagging failed rays, and
-  no ghost or tolerance analysis. .zmx export writes a single configuration.
+* **Engine scope.** Objects at infinity (angle fields) or at a fixed finite distance in
+  air (object heights; no virtual objects, no angle fields with a finite object, no
+  object distance as a variable or per configuration). There is no vignetting analysis
+  beyond flagging failed rays, and no ghost or tolerance analysis. .zmx export writes a
+  single configuration.
 * **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);
   refractiveindex.info data is not wired in yet.
 * **Pupil.** Chief-ray aiming is exact, but the pupil grid is a circle on the

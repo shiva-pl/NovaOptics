@@ -58,8 +58,16 @@ documentation*).
   - Dummy surfaces, the stop and coordinate breaks don't count.
 
 **Aperture and fields** (`Spec`)
-- Aperture: entrance pupil diameter (`aperture="epd"`) or stop size (`"stop"`, through
-  `trace.pupil_diameter`).
+- Aperture: entrance pupil diameter (`aperture="epd"`), stop size (`"stop"`, through
+  `trace.pupil_diameter`) or, for a finite object, object-space NA (`"na"`, `Spec.na`).
+- Object distance: `System.object_distance` (None: infinity; static, so changing it
+  recompiles). Finite: fields are object heights [mm]; `trace.launch` starts each ray at
+  its object point (hx, hy, −D) and aims it through the z = 0 plane, so the `epd`
+  argument of `launch` is the beam diameter on that plane (`trace.beam_diameter`;
+  `pupil_diameter` stays the entrance pupil diameter). `trace_ray` starts the optical
+  path at 0 for finite objects (a spherical wave) instead of the plane-wave phase.
+  `focal_length` uses `at_infinity(system)`; distortion uses
+  `trace.ideal_image_height` (paraxial magnification for finite objects).
 - Field normalization: `field_norm` "radial" or "rectangular".
 - Apodization: cosine `cos(π/2·a·ρ)^n` or Gaussian `exp(−gρ²)` (`Spec.amplitude`).
 
@@ -147,11 +155,13 @@ screen, mirror, stop, break, dummy and image.
 **Zemax files** (`engine/zmx.py`)
 - **Import** (`load`, `from_text`):
   - surface types STANDARD, EVENASPH, ODDASPH, COORDBRK, DGRATING, PARAXIAL;
-  - apertures ENPD, FNUM, FLOA;
+  - apertures ENPD, FNUM, FLOA, OBNA (finite objects);
+  - object at infinity (FTYP 0, angles) or at a finite DISZ in air (FTYP 1, heights);
   - MIRR substrates;
   - pickup solves CURV, PZUP, PPAR;
   - multi-configuration rows THIC, CRVT, CONN (unused MOFF rows are skipped).
-- **Export** (`to_text`): a single configuration only.
+- **Export** (`to_text`): a single configuration only (object distance, FTYP 0/1 and
+  the field normalization, ENPD / FLOA / OBNA).
 
 ### GUI (`novaoptics/gui/`, PySide6)
 
@@ -159,7 +169,8 @@ screen, mirror, stop, break, dummy and image.
   `gui/objects.py`), Merit, Performance, Image analysis, Prescription, System
   (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
 - **Starting a design:** phase-first / conventional run (Start design tab), *File ›
-  New empty design* (`runner.engine_empty`: object at infinity, stop, image; spec from
+  New empty design* (`runner.engine_empty`: object at infinity, stop, image; the System
+  tab sets a finite object distance and object-space NA; spec from
   the panel via `runner.engine_spec`), or open / import.
 - **Object editor:** *Add element…* (lens with glass and thickness, mirror, or one
   surface; before / after the selected object, also in front of the stop:
@@ -182,7 +193,9 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | layout ray choice (field, wavelength); field / wavelength sampling dialogs |
+| (this branch) | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |
+| `e6fa293` | layout rays colored by field or wavelength |
+| `f9c3a92` | layout ray choice (field, wavelength); field / wavelength sampling dialogs |
 | `fce6150` | operands charge failed rays (`Context`, `ctx.vmap`); New empty design; Add element |
 | `65019a9` | edited merit scripts recompile; built-in merit penalizes failed rays; README corrected |
 | `ff69540` | performance-block target "script"; ring focus moved to `engine/merits/ring_focus.py` |
@@ -200,13 +213,12 @@ Nothing is half-implemented; the working tree is clean. Open items, roughly by
 priority:
 
 1. **Stale docstrings** (§3).
-1. **Finite object distances** are not supported (the empty design's object is at
-   infinity; the object table says so). A finite object would need an object surface,
-   object-height fields and NA apertures in the tracer and `Spec`.
-2. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+2. **Finite objects, next steps:** angle fields with a finite object, the object
+   distance as a variable / configuration operand (it is static now), virtual objects.
+3. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-3. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+4. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
 4. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
@@ -247,8 +259,11 @@ The rule for new operands is in README *Merit functions*.
 
 ## 4. Known limitations
 
-- **Object at infinity only.** Only angle fields are supported (Zemax FTYP 0), and
-  OBNA apertures are not.
+- **Object space.** Infinity with angle fields (Zemax FTYP 0) or a finite distance in
+  air with object heights (FTYP 1). Not supported: angle fields with a finite object,
+  virtual objects, an object distance that varies or differs per configuration, object
+  space in a glass. AMAG divides by the object-space chief-ray slope for finite
+  objects.
 - **Zemax import:**
   - unsupported content raises `ZmxError` naming it, rather than being dropped;
   - lens units MM/CM/IN/M are converted to mm;
@@ -374,6 +389,9 @@ The rule for new operands is in README *Merit functions*.
 - **Curvature:** `c` in 1/mm; R = 1/c (`"R"` in solves).
 - **Wavelengths:** µm (`Spec.wavelengths`; `wl_um` arguments).
 - **Angles** (field angles, tilts `tx/ty/tz`): degrees.
+- **Fields:** angles [deg] for an object at infinity, object heights [mm] for a finite
+  object (`System.object_distance`, measured from the object plane to the z = 0 plane
+  of surface 0).
 - **Optical path and OPD** inside the tracer: mm. The merit and analyses report
   waves (OPD / (λ·1e-3)).
 - **Ray errors:** mm in the merit spot block; µm in displays, PSF pixels and offsets.

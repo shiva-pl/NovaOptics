@@ -7,7 +7,7 @@ scale x another parameter + offset), its shape and glass, and its placement: alo
 beam axis (decenter / tilt about its vertex) or global (position and rotation).
 Elements (a lens, a mirror or a single surface) are added before or after the selected
 object with *Add element*, also to an empty design (stop and image only).  The object
-is at infinity.
+is at infinity or at a finite distance (the System tab sets it).
 """
 
 from __future__ import annotations
@@ -131,7 +131,9 @@ class ObjectEditor(QtWidgets.QWidget):
         cur = self.table.currentRow() if keep is None else keep
         S, P = d.problem.system, d.params["s"]
         self.obs = OB.objects(S, P)
-        self.info.setText(f"{d.name}: object at infinity, {len(self.obs)} objects")
+        sy = d.problem.system
+        obj = (f"object at {sy.object_distance:g} mm" if sy.finite else "object at infinity")
+        self.info.setText(f"{d.name}: {obj}, {len(self.obs)} objects")
         self.table.setRowCount(len(self.obs))
         csd = self._clear_sd()
         for r, o in enumerate(self.obs):

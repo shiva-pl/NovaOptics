@@ -469,8 +469,9 @@ def per_wavelength_focus(problem: EM.Problem, params, spec: Spec, weights=None):
     return prob, EM.make_params(params["s"], prob)
 
 
-def field_scan(spec: Spec, mode="radial", n=21):
-    """Field points for performance plots: (fields, coordinate [deg], axis label).
+def field_scan(spec: Spec, mode="radial", n=21, finite=False):
+    """Field points for performance plots: (fields, coordinate [deg, or mm for a finite
+    object's heights], axis label).
 
     radial: 0 .. the largest field along its direction; x / y: across the defined fields'
     x (y) range at their mean y (x) (a slit, for instance), or 0 .. the value when they
@@ -487,14 +488,17 @@ def field_scan(spec: Spec, mode="radial", n=21):
         s = np.linspace(lo, hi, n)
         pts = np.zeros((n, 2))
         pts[:, k], pts[:, 1 - k] = s, other
-        label = f"field {mode} [deg]" + (f" at {'y' if k == 0 else 'x'} = {other:g}°"
-                                          if abs(other) > 1e-12 else "")
+        name, unit = ("object height", "mm") if finite else ("field", "deg")
+        label = f"{name} {mode} [{unit}]" + (
+            f" at {'y' if k == 0 else 'x'} = {other:g}{' mm' if finite else '°'}"
+            if abs(other) > 1e-12 else "")
         return tuple(tuple(float(v) for v in p) for p in pts), s, label
     fmax = max(spec.fields, key=lambda f: np.hypot(*f))
     r = np.hypot(*fmax)
     u = np.asarray(fmax) / r if r > 0 else np.array([0.0, 1.0])
     s = np.linspace(0, r, n)
-    return tuple(tuple(float(v) for v in u * a) for a in s), s, "field angle [deg]"
+    return (tuple(tuple(float(v) for v in u * a) for a in s), s,
+            "object height [mm]" if finite else "field angle [deg]")
 
 
 def dense_report(problem: EM.Problem, params, spec: Spec, n_field=21, n_rings=8, n_arms=16,
@@ -503,7 +507,7 @@ def dense_report(problem: EM.Problem, params, spec: Spec, n_field=21, n_rings=8,
     configuration.  split: each configuration at its own wavelengths (if it has them);
     otherwise every configuration at the design's wavelengths (one common image plane
     each).  ignore_lateral_color: each wavelength about its own chief ray."""
-    fields, s, label = field_scan(spec, scan, n_field)
+    fields, s, label = field_scan(spec, scan, n_field, finite=problem.system.finite)
     configs = tuple(dataclasses.replace(c, fields=fields, **({} if split else
                                         {"wavelengths": None, "wl_weights": None}))
                     for c in problem.configs)

@@ -1,8 +1,9 @@
 """System editor for surface-engine designs: specification and configurations.
 
 The optical objects are edited under the layout (gui/objects.py); surfaces appear only
-in .zmx files.  This tab holds what belongs to the system as a whole: entrance pupil,
-fields, wavelengths (and their weights, e.g. a spectral quadrature), pupil
+in .zmx files.  This tab holds what belongs to the system as a whole: the object
+distance (infinity or finite), the aperture (entrance pupil, stop size or object-space
+NA), fields (angles, or object heights for a finite object), wavelengths (and their weights, e.g. a spectral quadrature), pupil
 apodization, focal-length / track targets, and the configurations (multi-configuration
 / zoom / per-wavelength focus): each operand column is an object parameter that the
 configurations override (e.g. "L1 gap after"), with optional own wavelengths and focal
@@ -53,11 +54,25 @@ class LensDataEditor(QtWidgets.QWidget):
 
         g = QtWidgets.QGroupBox("Specification")
         f = QtWidgets.QGridLayout(g)
+        self.obj_inf = QtWidgets.QCheckBox("at infinity")
+        self.obj_inf.setChecked(True)
+        self.obj_inf.setToolTip("object at infinity: fields are angles [deg]; otherwise the "
+                                "object plane is the given distance in front of the first "
+                                "surface and fields are object heights [mm]")
+        self.obj_inf.toggled.connect(self._object_changed)
+        self.obj_dist = QtWidgets.QLineEdit("100")
+        self.obj_dist.setToolTip("distance from the object plane to the first surface [mm]")
         self.aperture = QtWidgets.QComboBox()
-        self.aperture.addItems(["entrance pupil diameter", "stop size (float by stop size)"])
+        self.aperture.addItem("entrance pupil diameter", "epd")
+        self.aperture.addItem("stop size (float by stop size)", "stop")
+        self.aperture.addItem("object-space NA (finite object)", "na")
         self.aperture.setToolTip("stop size: the stop's semi-diameter sets the beam; the "
-                                 "entrance pupil follows (paraxial pupil magnification)")
+                                 "entrance pupil follows (paraxial pupil magnification).  "
+                                 "object-space NA: sin of the marginal-ray angle at the "
+                                 "object (finite objects)")
         self.aperture.currentIndexChanged.connect(self._aperture_changed)
+        self.na = QtWidgets.QLineEdit("0.1")
+        self.na.setToolTip("object-space numerical aperture (object in air)")
         self.stop_sd = QtWidgets.QLineEdit()
         self.stop_sd.setToolTip("semi-diameter of the aperture stop [mm]")
         self.epd = QtWidgets.QLineEdit()
@@ -92,9 +107,11 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_n.setToolTip("exponent n (>= 1)")
         self.apod_g = QtWidgets.QLineEdit("1")
         self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
-        rows = [[("aperture", self.aperture), ("entrance pupil diameter [mm]", self.epd),
-                 ("stop semi-diameter [mm]", self.stop_sd)],
-                [("fields [deg]", self.fields), ("normalization", self.field_norm),
+        self.fields_label = QtWidgets.QLabel("fields [deg]")
+        rows = [[("object", self.obj_inf), ("object distance [mm]", self.obj_dist)],
+                [("aperture", self.aperture), ("entrance pupil diameter [mm]", self.epd),
+                 ("stop semi-diameter [mm]", self.stop_sd), ("NA", self.na)],
+                [(self.fields_label, self.fields), ("normalization", self.field_norm),
                  ("", self.field_btn)],
                 [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
                 [("apodization", self.apod), ("a", self.apod_a), ("n", self.apod_n),
@@ -104,7 +121,8 @@ class LensDataEditor(QtWidgets.QWidget):
             c = 0
             for lab, w in items:
                 if lab:
-                    f.addWidget(QtWidgets.QLabel(lab), r, c)
+                    f.addWidget(lab if isinstance(lab, QtWidgets.QLabel) else
+                                QtWidgets.QLabel(lab), r, c)
                 f.addWidget(w, r, c + 1)
                 c += 2
         v.addWidget(g)
@@ -147,6 +165,7 @@ class LensDataEditor(QtWidgets.QWidget):
 
     def _set_enabled(self, on):
         for w in (self.ctable, self.apply_btn, self.aperture, self.stop_sd, self.epd,
+                  self.obj_inf, self.obj_dist, self.na,
                   self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
@@ -168,10 +187,15 @@ class LensDataEditor(QtWidgets.QWidget):
         self.info.setText(f"{d.name}  ({d.note})" if d.note else d.name)
         prob, spec = d.problem, d.spec
         self.epd.setText(f"{spec.epd:.10g}")
-        self.aperture.setCurrentIndex(1 if spec.aperture == "stop" else 0)
-        stop = d.problem.system.stop
+        system = d.problem.system
+        self.obj_inf.setChecked(not system.finite)
+        if system.finite:
+            self.obj_dist.setText(f"{system.object_distance:.10g}")
+        self.na.setText(f"{spec.na:.10g}")
+        self.aperture.setCurrentIndex(max(self.aperture.findData(spec.aperture), 0))
+        stop = system.stop
         self.stop_sd.setText(f"{float(d.params['s'][stop]['sd']):.10g}")
-        self._aperture_changed()
+        self._object_changed()
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
         self.field_norm.setCurrentIndex(1 if spec.field_norm == "rectangular" else 0)
         self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
@@ -188,10 +212,25 @@ class LensDataEditor(QtWidgets.QWidget):
         self.st_split.setChecked(bool(st.get("split", True)))
         self._load_configs()
 
+    def _finite(self):
+        return not self.obj_inf.isChecked()
+
+    def _object_changed(self, *_):
+        on = self.design is not None and isinstance(self.design, R.EngineDesign)
+        finite = self._finite()
+        self.obj_dist.setEnabled(on and finite)
+        self.fields_label.setText("object heights [mm]" if finite else "fields [deg]")
+        self.fields.setToolTip(
+            ("object heights x,y [mm]" if finite else "field angles x,y [deg]") +
+            " separated by ';'  e.g. " + ("0,0; 0,5; 0,10" if finite else "0,0; 0,14; 0,20"))
+        self._aperture_changed()
+
     def _aperture_changed(self, *_):
-        stop = self.aperture.currentIndex() == 1
-        self.epd.setEnabled(not stop and self.design is not None)
-        self.stop_sd.setEnabled(stop)
+        on = self.design is not None and isinstance(self.design, R.EngineDesign)
+        ap = self.aperture.currentData()
+        self.epd.setEnabled(on and ap == "epd")
+        self.stop_sd.setEnabled(on and ap == "stop")
+        self.na.setEnabled(on and ap == "na")
 
     def _header(self, col, i, k):
         d = self.design
@@ -286,8 +325,9 @@ class LensDataEditor(QtWidgets.QWidget):
         """Field sampling dialog (along y / x / a grid, equal-area or linear)."""
         from .samplers import FieldSamplingDialog
 
+        unit = "mm" if self._finite() else "deg"
         dlg = FieldSamplingDialog(self, self._fields() or ((0.0, 0.0), (0.0, 20.0)),
-                                  self.field_norm.currentData())
+                                  self.field_norm.currentData(), unit=unit)
         if dlg.exec() == QtWidgets.QDialog.Accepted:
             self.set_fields(*dlg.result())
 
@@ -333,7 +373,22 @@ class LensDataEditor(QtWidgets.QWidget):
         fields = self._fields()
         wls = tuple(_floats(self.wls.text())) or (0.5875618,)
         ww = tuple(_floats(self.wlw.text()))
-        stop_mode = self.aperture.currentIndex() == 1
+        ap = self.aperture.currentData()
+        stop_mode = ap == "stop"
+        system = d.problem.system
+        if self._finite():
+            D = float(self.obj_dist.text() or 0)
+            if not D > 0:
+                raise ValueError("the object distance must be positive (or at infinity)")
+            system = dataclasses.replace(system, object_distance=D)
+        else:
+            system = dataclasses.replace(system, object_distance=None)
+        na = float(self.na.text() or 0)
+        if ap == "na":
+            if not system.finite:
+                raise ValueError("an object-space NA needs a finite object distance")
+            if not 0 < na < 1:
+                raise ValueError("the object-space NA must be between 0 and 1")
         P = d.params["s"]
         if stop_mode:
             sd = float(self.stop_sd.text() or 0)
@@ -343,7 +398,7 @@ class LensDataEditor(QtWidgets.QWidget):
             P[d.problem.system.stop]["sd"] = jnp.asarray(sd)
         spec = dataclasses.replace(
             d.spec, epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
-            aperture="stop" if stop_mode else "epd", field_norm=self.field_norm.currentData(),
+            aperture=ap, na=na, field_norm=self.field_norm.currentData(),
             wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls),
             field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,
             ref=None if len(wls) != len(d.spec.wavelengths) else d.spec.ref,
@@ -353,9 +408,10 @@ class LensDataEditor(QtWidgets.QWidget):
         targets = dataclasses.replace(
             t, efl=float(self.efl.text()) if self.efl.text().strip() else None,
             max_track=float(self.track.text()) if self.track.text().strip() else None)
-        prob = dataclasses.replace(d.problem, configs=tuple(configs), targets=targets)
+        prob = dataclasses.replace(d.problem, system=system, configs=tuple(configs),
+                                   targets=targets)
         params = {"s": P, "mc": mc}
-        if stop_mode:  # the entrance pupil it gives now (for scales, display, export)
+        if ap != "epd":  # the entrance pupil it gives now (for scales, display, export)
             from ..engine.merit import config_surfaces
             from ..engine.trace import pupil_diameter
 

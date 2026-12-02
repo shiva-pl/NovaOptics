@@ -390,10 +390,11 @@ def wfno(ctx, op):
 
 
 @operand("AMAG", "angular magnification: tan of the real image-space chief ray angle (to "
-         "the image normal) over tan of the field angle, at the largest y field",
-         params=("", "wave"))
+         "the image normal) over tan of the object-space chief ray angle (the field "
+         "angle for an object at infinity), at the largest y field", params=("", "wave"))
 def amag(ctx, op):
     from .system import frames
+    from .trace import aim_chief, launch
 
     wl = ctx.wavelength(op.i2)
     sx, sy = ctx.spec.field_scale() if hasattr(ctx.spec, "field_scale") else (1.0, 1.0)
@@ -401,7 +402,9 @@ def amag(ctx, op):
     r = ctx.ray(f, wl, 0.0, 0.0)
     R = frames(ctx.surfs, ctx.system)[-1][1]
     dl = R.T @ r["dir"]
-    return (dl[1] / dl[2]) / jnp.tan(jnp.deg2rad(sy))
+    _, d0 = launch(aim_chief(ctx.surfs, ctx.system, f, ctx.spec.ref_wavelength), f, 0.0, 0.0,
+                   0.0, ctx.system)
+    return (dl[1] / dl[2]) / (d0[1] / d0[2])
 
 
 @operand("OPLT", "operand less than: row Int1's value below the target", params=("row",))

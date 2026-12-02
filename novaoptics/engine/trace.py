@@ -143,7 +143,9 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
     """
     fr = frames(params, system) if fr is None else fr
     pos, d = origin, direction
-    opl = jnp.dot(origin, direction)  # plane-wave phase at the origin
+    # plane-wave phase at the origin; a finite object's rays all start at their object
+    # point (a spherical wave)
+    opl = jnp.asarray(0.0) if system.finite else jnp.dot(origin, direction)
     n1 = jnp.asarray(1.0)
     ok = jnp.asarray(True)
     pts, opls, locs = [], [], []
@@ -224,8 +226,7 @@ def pupil_basis(d):
 
 
 def _stop_xy(xy0, params, system, field_deg, wl_um):
-    d = field_direction(field_deg)
-    o = jnp.array([xy0[0], xy0[1], system.z_launch])
+    o, d = launch(xy0, field_deg, 0.0, 0.0, 0.0, system)
     r = trace_ray(params, system, wl_um, o, d)
     i = system.stop
     return r["local"][i, :2] - jnp.array([params[i]["sx"], params[i]["sy"]])
@@ -255,34 +256,50 @@ def _aim_jvp(system, iters, primals, tangents):
 
 
 def aim_chief(params, system: System, field_deg, wl_um, iters=8):
-    """Launch-plane (x, y) of the ray through the stop's aiming point (sx, sy)."""
+    """Launch (x, y) of the ray through the stop's aiming point (sx, sy): on the launch
+    plane z_launch for an object at infinity, on the z = 0 plane for a finite object."""
     fd = jnp.asarray(field_deg, float)
     fr = frames(params, system)
     O, _ = fr[system.stop]
-    d = field_direction(fd)
     # straight-line start through the stop position (ignores the optics in front)
-    xy0 = O[:2] - d[:2] / d[2] * (O[2] - system.z_launch)
+    if system.finite:
+        D = system.object_distance
+        s = D / jnp.maximum(O[2] + D, 1e-9)
+        xy0 = fd + (O[:2] - fd) * s
+    else:
+        d = field_direction(fd)
+        xy0 = O[:2] - d[:2] / d[2] * (O[2] - system.z_launch)
     return _aim(params, fd, jnp.asarray(wl_um, float), xy0, system, iters)
 
 
 def launch(xy_chief, field_deg, px, py, epd, system: System):
-    """Ray of a collimated beam: the beam cross-section is a disk of diameter `epd`
-    centered on the chief ray, sampled at normalized pupil coordinates (px, py)."""
-    d = field_direction(jnp.asarray(field_deg, float))
+    """Ray at normalized pupil coordinates (px, py) of the beam whose chief ray starts at
+    xy_chief (aim_chief).
+
+    Object at infinity: a collimated beam along the field direction; its cross-section
+    is a disk of diameter `epd` centered on the chief ray, starting on the plane z_launch.
+    Finite object (System.object_distance D): the ray starts at the object point
+    (hx, hy, -D) (field = object height [mm]) and goes through the point
+    xy_chief + epd/2 (px, py) of the z = 0 plane, so `epd` is the beam diameter on that
+    plane (beam_diameter).  Central projection keeps disks on parallel planes disks, so
+    this is a disk of diameter EPD on the paraxial entrance-pupil plane, centered on the
+    real chief ray."""
+    fd = jnp.asarray(field_deg, float)
+    if system.finite:
+        o = jnp.array([fd[0], fd[1], -system.object_distance])
+        t = jnp.array([xy_chief[0] + 0.5 * epd * px, xy_chief[1] + 0.5 * epd * py, 0.0])
+        d = t - o
+        return o, d / jnp.linalg.norm(d)
+    d = field_direction(fd)
     e1, e2 = pupil_basis(d)
     o = jnp.array([xy_chief[0], xy_chief[1], system.z_launch]) + 0.5 * epd * (px * e1 + py * e2)
     return o, d
 
 
-def pupil_diameter(params, system: System, spec, wl_um=None):
-    """Entrance pupil diameter [mm]: spec.epd, or with spec.aperture == "stop" the
-    diameter that fills the stop (its semi-diameter params[stop]["sd"]) by the paraxial
-    pupil magnification of the on-axis bundle (differentiable: lenses in front of the
-    stop may change it)."""
-    if getattr(spec, "aperture", "epd") != "stop":
-        return spec.epd
+def _stop_beam(params, system, wl):
+    """Beam diameter at launch that fills the stop (its semi-diameter sd), by the
+    paraxial magnification from the launch beam to the stop."""
     i = system.stop
-    wl = spec.ref_wavelength if wl_um is None else wl_um
     f0 = jnp.zeros(2)
     xy = aim_chief(params, system, f0, wl)
 
@@ -292,6 +309,57 @@ def pupil_diameter(params, system: System, spec, wl_um=None):
 
     _, m = jax.jvp(y_stop, (jnp.asarray(0.0),), (jnp.asarray(1.0),))
     return 2.0 * params[i]["sd"] / jnp.abs(m)
+
+
+def _pupil_scale(params, system, wl):
+    """Finite object: beam diameter on the z = 0 plane per unit entrance-pupil diameter,
+    1 - c with c = d(chief-ray height at z = 0) / d(object height) (paraxial, y).  The
+    entrance pupil is at z = c D / (1 - c); 1 - c -> 0 is object-space telecentric (an
+    infinite entrance pupil: use the NA or the stop size)."""
+    def aim_y(h):
+        return aim_chief(params, system, jnp.zeros(2).at[1].set(h), wl)[1]
+
+    _, c = jax.jvp(aim_y, (jnp.asarray(0.0),), (jnp.asarray(1.0),))
+    return 1.0 - c
+
+
+def _aperture(spec):
+    ap = getattr(spec, "aperture", "epd")
+    if ap not in ("epd", "stop", "na"):
+        raise ValueError(f"unknown aperture type {ap!r}")
+    return ap
+
+
+def beam_diameter(params, system: System, spec, wl_um=None):
+    """The `epd` argument of launch [mm]: the entrance pupil diameter for an object at
+    infinity, the beam diameter on the z = 0 plane for a finite object."""
+    ap = _aperture(spec)
+    wl = spec.ref_wavelength if wl_um is None else wl_um
+    if ap == "stop":
+        return _stop_beam(params, system, wl)
+    if not system.finite:
+        if ap == "na":
+            raise ValueError("a numerical-aperture aperture needs a finite object distance")
+        return spec.epd
+    if ap == "na":
+        u = jnp.arcsin(jnp.clip(spec.na, 0.0, 0.999999))
+        return 2.0 * system.object_distance * jnp.tan(u)
+    return spec.epd * _pupil_scale(params, system, wl)
+
+
+def pupil_diameter(params, system: System, spec, wl_um=None):
+    """Entrance pupil diameter [mm]: spec.epd; with spec.aperture == "stop" the diameter
+    that fills the stop (its semi-diameter params[stop]["sd"]) by the paraxial pupil
+    magnification of the on-axis bundle (differentiable: lenses in front of the stop may
+    change it); with "na" (finite object) the one of the object-space NA."""
+    ap = _aperture(spec)
+    if ap == "epd":
+        return spec.epd
+    b = beam_diameter(params, system, spec, wl_um)
+    if not system.finite:
+        return b
+    wl = spec.ref_wavelength if wl_um is None else wl_um
+    return b / _pupil_scale(params, system, wl)
 
 
 def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chief=None,
@@ -307,7 +375,7 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
     if xy_chief is None:
         xy_chief = aim_chief(params, system, field_deg, ref_wl)
     fr = frames(params, system)
-    epd = pupil_diameter(params, system, spec)
+    epd = beam_diameter(params, system, spec)
 
     def one(a, b, wl):
         o, d = launch(xy_chief, field_deg, a, b, epd, system)
@@ -376,6 +444,7 @@ def focal_length(params, system: System, spec: Spec, wl_um=None, axis=1):
     is the local focal length (e.g. the mirror-to-focus distance of an off-axis parabola).
     """
     wl = spec.ref_wavelength if wl_um is None else wl_um
+    system = at_infinity(system)  # the focal length is the one of a collimated beam
     f0 = jnp.zeros(2)
     xy = aim_chief(params, system, f0, wl)
 
@@ -390,6 +459,40 @@ def focal_length(params, system: System, spec: Spec, wl_um=None, axis=1):
     e = dd - jnp.dot(dd, d0) * d0
     return 1.0 / jnp.linalg.norm(e) * jnp.where(_converging(params, system, xy, wl, axis),
                                                   1.0, -1.0)
+
+
+def magnification(params, system: System, wl_um, axis=1):
+    """Paraxial lateral magnification of a finite object: d(image height)/d(object
+    height) of the chief ray at zero field, along the image surface's local `axis`."""
+    def img(h):
+        f = jnp.zeros(2).at[axis].set(h)
+        xy = aim_chief(params, system, f, wl_um)
+        o, d = launch(xy, f, 0.0, 0.0, 0.0, system)
+        return trace_ray(params, system, wl_um, o, d)["local"][-1, axis]
+
+    _, m = jax.jvp(img, (jnp.asarray(0.0),), (jnp.asarray(1.0),))
+    return m
+
+
+def ideal_image_height(params, system: System, fields, wl_um, efl=None):
+    """Distortion-free radial image height of each field [F]: |f tan(theta)| for an
+    object at infinity (f: `efl`, or the focal length), |m| h for a finite object
+    (paraxial magnification m, object height h)."""
+    r = jnp.linalg.norm(jnp.asarray(fields, float), axis=-1)
+    if system.finite:
+        return jnp.abs(magnification(params, system, wl_um)) * r
+    if efl is None:
+        efl = focal_length(params, system, Spec(wavelengths=(wl_um,), wl_weights=(1.0,)))
+    return jnp.abs(efl * jnp.tan(jnp.deg2rad(r)))
+
+
+def at_infinity(system: System):
+    """The system with its object at infinity."""
+    if not system.finite:
+        return system
+    import dataclasses
+
+    return dataclasses.replace(system, object_distance=None)
 
 
 def _converging(params, system, xy, wl, axis):

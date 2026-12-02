@@ -374,7 +374,8 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
     rep = ED.dense_report(prob, P, spec, n_field=n_field, scan=scan, ignore_lateral_color=ilc,
                           split=split)
     fields, coord, label = rep["fields"], rep["field_deg"], rep["label"]
-    th_r = np.deg2rad(np.hypot(*np.asarray(fields).T))  # radial field angle of each point
+    # radial field of each point: angle [deg] (object at infinity) or height [mm]
+    r_field = np.hypot(*np.asarray(fields).T)
     per = []
     for c, conf in enumerate(prob.configs):
         sp = EM.config_spec(spec, conf if split else dc.replace(conf, wavelengths=None,
@@ -403,8 +404,11 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
         except Exception:  # noqa: BLE001 - e.g. afocal
             efl = float("nan")
         chief = np.linalg.norm(np.asarray(ev["chief"])[:, sp.iref], axis=-1)
-        if np.isfinite(efl):
-            ideal = np.abs(efl * np.tan(th_r))
+        if np.isfinite(efl) or prob.system.finite:
+            from ..engine.trace import ideal_image_height
+
+            ideal = np.asarray(ideal_image_height(surfs, prob.system, fields,
+                                                  sp.ref_wavelength, efl))
             big = ideal > 1e-9
             dist = np.where(big, (chief - ideal) / np.where(big, ideal, 1.0), 0.0)
         else:  # no power yet (an empty design), or afocal: no distortion
@@ -412,7 +416,7 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
             dist = np.full_like(chief, np.nan)
         per.append({"name": conf.name or f"config {c + 1}", "field_deg": coord,
                     "rms_wfe": rep["per_config"][c], "rms_spot_um": spot, "distortion": dist,
-                    "efl": efl, "radial_deg": np.degrees(th_r)})
+                    "efl": efl, "radial_deg": r_field})
     nanc = np.full(1, np.nan)
     p0 = per[0]
     try:  # clear semi-diameters of every surface (the object sheet)
@@ -455,6 +459,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "catalog": d.catalog,
         "surfaces": [dc.asdict(s) for s in prob.system.surfaces],
         "z_launch": prob.system.z_launch,
+        "object_distance": prob.system.object_distance,
         "configs": [dc.asdict(c) for c in prob.configs],
         "targets": {"efl": t.efl, "max_distortion": t.max_distortion,
                     "max_track": t.max_track, "n_rings": t.n_rings, "n_arms": t.n_arms,
@@ -480,7 +485,7 @@ def engine_from_json(row: dict) -> EngineDesign:
     from ..engine.system import KEYS, Surface, System
 
     S = tuple(Surface(**{k: v for k, v in s.items() if k != "medium"}) for s in row["surfaces"])
-    system = System(S, row.get("z_launch", -20.0))
+    system = System(S, row.get("z_launch", -20.0), row.get("object_distance"))
     configs = tuple(EM.Config(**{k: _tuples(v) for k, v in c.items()}) for c in row["configs"])
     t = dict(row["targets"])
     region = None

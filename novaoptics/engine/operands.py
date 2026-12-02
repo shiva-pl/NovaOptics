@@ -175,10 +175,12 @@ class Context:
                                "jax.vmap: use ctx.vmap (see operands.py)") from e
 
     def epd(self):
-        """Entrance pupil diameter (from the stop size if the aperture floats with it)."""
-        from .trace import pupil_diameter
+        """Beam diameter for trace.launch: the entrance pupil diameter (from the stop
+        size if the aperture floats with it); for a finite object the beam diameter on
+        the z = 0 plane (trace.beam_diameter)."""
+        from .trace import beam_diameter
 
-        return pupil_diameter(self.surfs, self.system, self.spec)
+        return beam_diameter(self.surfs, self.system, self.spec)
 
     def in_config(self, k):
         """The context of configuration k (0-based)."""

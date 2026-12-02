@@ -80,15 +80,19 @@ class _Preview(QtWidgets.QDialog):
 
 class FieldSamplingDialog(_Preview):
     """Field points along y, along x or on an x-y grid, linear or equal-area spacing,
-    radial or rectangular normalization; the points are shown in an x-y plot."""
+    radial or rectangular normalization; the points are shown in an x-y plot.  `unit`:
+    "deg" (field angles, object at infinity) or "mm" (object heights, finite object)."""
 
     LAYOUTS = [("along y", "y"), ("along x", "x"), ("x-y grid", "grid")]
     SPACINGS = [("equal area", "equal_area"), ("linear", "linear")]
     NORMS = [("radial (by the largest field radius)", "radial"),
              ("rectangular (x and y separately)", "rectangular")]
 
-    def __init__(self, parent=None, fields=((0.0, 0.0), (0.0, 20.0)), norm="radial"):
+    def __init__(self, parent=None, fields=((0.0, 0.0), (0.0, 20.0)), norm="radial",
+                 unit="deg"):
         super().__init__(parent, "Field sampling", (4.2, 4.2))
+        self.unit = unit
+        top, suf = (90.0, "°") if unit == "deg" else (1e5, " mm")
         f = np.asarray(fields, float).reshape(-1, 2)
         R = float(np.max(np.hypot(f[:, 0], f[:, 1]))) or 20.0
         mx, my = float(np.max(np.abs(f[:, 0]))), float(np.max(np.abs(f[:, 1])))
@@ -99,9 +103,9 @@ class FieldSamplingDialog(_Preview):
         _select(self.norm, norm)
         self.n = _ispin(1, 101, max(len(f), 2) if mx == 0 or my == 0 else 5)
         self.nx = _ispin(1, 101, 5)
-        self.radius = _dspin(0.0, 90.0, R, 4, 1.0, "°")
-        self.max_x = _dspin(0.0, 90.0, mx or R, 4, 1.0, "°")
-        self.max_y = _dspin(0.0, 90.0, my or R, 4, 1.0, "°")
+        self.radius = _dspin(0.0, top, R, 4, 1.0, suf)
+        self.max_x = _dspin(0.0, top, mx or R, 4, 1.0, suf)
+        self.max_y = _dspin(0.0, top, my or R, 4, 1.0, suf)
         self.symmetric = QtWidgets.QCheckBox("from −max to +max (no symmetry)")
         rows = [("points", self.layout_box), ("spacing", self.spacing),
                 ("normalization", self.norm), ("points (y, or along the axis)", self.n),
@@ -125,7 +129,7 @@ class FieldSamplingDialog(_Preview):
                     max_y=self.max_y.value() if rect else R)
 
     def result(self):
-        """(field points [(x, y)] [deg], normalization "radial" | "rectangular")."""
+        """(field points [(x, y)] [deg or mm], normalization "radial" | "rectangular")."""
         s = self.settings()
         return Q.field_points(**s), s["norm"]
 
@@ -162,8 +166,9 @@ class FieldSamplingDialog(_Preview):
         ax.set_aspect("equal")
         ax.axhline(0, color=P.GRID, lw=0.6, zorder=0)
         ax.axvline(0, color=P.GRID, lw=0.6, zorder=0)
-        ax.set_xlabel("field x [deg]", fontsize=8, color=P.INK)
-        ax.set_ylabel("field y [deg]", fontsize=8, color=P.INK)
+        name = "field" if self.unit == "deg" else "object height"
+        ax.set_xlabel(f"{name} x [{self.unit}]", fontsize=8, color=P.INK)
+        ax.set_ylabel(f"{name} y [{self.unit}]", fontsize=8, color=P.INK)
         self.canvas.draw_idle()
         self.summary.setText(f"{len(pts)} field points; normalized coordinates (Hx, Hy) use "
                              f"the {s['norm']} normalization." if pts else

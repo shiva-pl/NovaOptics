@@ -327,9 +327,10 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
         efl_t = data["efl"]
         out.append(jnp.atleast_1d(data["use_efl"] * cfg["w_efl"] * (efl - efl_t) / efl_t))
         if targets.max_distortion is not None:
-            th = jnp.deg2rad(jnp.linalg.norm(data["fields"], axis=-1))
+            from .trace import ideal_image_height
+
             h = jnp.linalg.norm(ev["chief"][:, iref], axis=-1)
-            ideal = efl * jnp.tan(th)
+            ideal = ideal_image_height(surfs, system, data["fields"], data["ref"], efl)
             d = jnp.where(ideal > 1e-9, (h - ideal) / jnp.where(ideal > 1e-9, ideal, 1.0), 0.0)
             out.append(data["use_efl"] * cfg["w_dist"] *
                        _hinge(jnp.abs(d) - targets.max_distortion))

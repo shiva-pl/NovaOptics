@@ -932,8 +932,9 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ image analysis
     def _sync_fields(self, d):
         if isinstance(d, R.EngineDesign):
-            _, _, sp = _engine_model(d, max(self.analysis_config.currentIndex(), 0))
-            labels = [f"{x:g}°, {y:g}°" if x else f"{y:g}°" for x, y in sp.fields]
+            system, _, sp = _engine_model(d, max(self.analysis_config.currentIndex(), 0))
+            u = " mm" if system.finite else "°"
+            labels = [f"{x:g}{u}, {y:g}{u}" if x else f"{y:g}{u}" for x, y in sp.fields]
         else:
             labels = [f"{f * d.spec.half_field_deg:.1f}°" for f in d.spec.field_fracs]
         if [self.field_box.itemText(i) for i in range(self.field_box.count())] != labels:
@@ -1073,13 +1074,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if select:
             self._source_changed(self.source.currentText())
 
-    def _sync_rays(self, spec):
+    def _sync_rays(self, spec, finite=False):
         """Fill the field / wavelength choices of the layout's rays from a spec (engine
-        or element), keeping the current choice where it still exists."""
+        or element), keeping the current choice where it still exists; `finite`: the
+        fields are object heights [mm]."""
         if spec is None:
             return
         if hasattr(spec, "fields"):
-            fields = [f"{f[1]:g}°" if not f[0] else f"({f[0]:g}, {f[1]:g})°"
+            u = " mm" if finite else "°"
+            fields = [f"{f[1]:g}{u}" if not f[0] else f"({f[0]:g}, {f[1]:g}){u}"
                       for f in spec.fields]
         else:
             fields = [f"{f * spec.half_field_deg:g}°" for f in spec.field_fracs]
@@ -1115,7 +1118,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sn = snaps[min(i, len(snaps) - 1)]
         if isinstance(sn, _EngineSnap):
             d = sn.design
-            self._sync_rays(d.spec)  # (its spec may have been edited since)
+            # (its spec may have been edited since)
+            self._sync_rays(d.spec, d.problem.system.finite)
             c = max(self.layout_config.currentIndex(), 0)
             title = f"{d.name} · mean RMS WFE {d.perf.get('mean_wfe', float('nan')):.3f} waves"
             if len(d.problem.configs) > 1:
@@ -1159,7 +1163,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     if view.engine is self.objecteditor.design else None
                 draw_system(ax, surfs, system, spec, title=view.title, geometry=geo, highlight=hl,
                             wavelengths=wls, fields=fsel, color_by=color_by)
-                labels = [f"{np.hypot(*f):.0f}°" for f in spec.fields]
+                u = " mm" if system.finite else "°"
+                labels = [f"{np.hypot(*f):.3g}{u}" for f in spec.fields]
             else:
                 spec = view.spec
                 wls, fsel, color_by = _ray_selection(view, spec)
