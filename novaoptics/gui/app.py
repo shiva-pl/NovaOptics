@@ -60,6 +60,7 @@ class View:
     # (None: all, or an index)
     wl_sel: object = None
     field_sel: object = None
+    color_by: str = None  # "field" | "wavelength" (None: by wavelength if several)
 
 
 def _ray_selection(view, spec):
@@ -76,7 +77,8 @@ def _ray_selection(view, spec):
     n_f = len(spec.fields) if hasattr(spec, "fields") else len(spec.field_fracs)
     fields = (view.field_sel,) if isinstance(view.field_sel, int) and \
         0 <= view.field_sel < n_f else None
-    return sel, fields, "wavelength" if sel is not None and len(sel) > 1 else "field"
+    auto = "wavelength" if sel is not None and len(sel) > 1 else "field"
+    return sel, fields, view.color_by if view.color_by in ("field", "wavelength") else auto
 
 
 def _view(snap, spec, label):
@@ -538,6 +540,16 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.ray_field)
         row.addWidget(QtWidgets.QLabel("wavelength"))
         row.addWidget(self.ray_wl)
+        self.ray_color = QtWidgets.QComboBox()
+        self.ray_color.addItem("automatic", None)
+        self.ray_color.addItem("field", "field")
+        self.ray_color.addItem("wavelength", "wavelength")
+        self.ray_color.setToolTip("ray colors: by field or by wavelength (automatic: by "
+                                  "wavelength when several are drawn)")
+        self.ray_color.currentIndexChanged.connect(
+            lambda _: self._slider_changed(self.slider.value()))
+        row.addWidget(QtWidgets.QLabel("color by"))
+        row.addWidget(self.ray_color)
         row.addStretch(1)
         lay.addLayout(row)
         split.addWidget(w)
@@ -1110,12 +1122,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 title += f" · {self.layout_config.currentText()}"
             self.renderer.request(View(None, None, d.spec, 1.0, title, engine=d, config=c,
                                        wl_sel=self.ray_wl.currentData(),
-                                       field_sel=self.ray_field.currentData()))
+                                       field_sel=self.ray_field.currentData(),
+                                       color_by=self.ray_color.currentData()))
             return
         label = (self.snap_label.get(id(sn)) or getattr(sn, "label", None)
                  or name.replace("live: ", ""))
         v = _view(sn, self.path_spec[name], label)
         v.wl_sel, v.field_sel = self.ray_wl.currentData(), self.ray_field.currentData()
+        v.color_by = self.ray_color.currentData()
         self.renderer.request(v)
 
     def _update_step_label(self):
@@ -1155,7 +1169,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if color_by == "wavelength":
                 handles = [matplotlib.lines.Line2D([], [], color=P.WL_COLORS[i % len(P.WL_COLORS)],
                                                    lw=1.5, label=f"{w * 1e3:.0f} nm")
-                           for i, w in enumerate(wls)]
+                           for i, w in enumerate(wls or (spec.ref_wavelength,))]
             else:
                 handles = [matplotlib.lines.Line2D([], [], color=P.SERIES[i % len(P.SERIES)],
                                                    lw=1.5, label=lab)

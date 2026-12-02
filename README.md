@@ -855,8 +855,8 @@ recorded pipeline step streams into the **Layout** tab while it runs: the phase
 screens turn into glass live (dashed magenta = ideal phase that remains). After the
 run, the slider scrubs through every step of a design's path. Below it, *Rays*
 chooses what the drawing traces: every field or one, at the reference wavelength, at
-every wavelength (then colored by wavelength) or at one (surfaces keep the size all
-fields need). **Merit** shows the
+every wavelength or at one (surfaces keep the size all fields need), and colors the
+rays by field or by wavelength (automatic: by wavelength when several are drawn). **Merit** shows the
 trajectory (one line per architecture while running), **Performance** compares the
 selected designs on a dense field grid (RMS wavefront error, spot, AD field curves,
 distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of the

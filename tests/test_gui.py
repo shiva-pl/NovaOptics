@@ -247,6 +247,17 @@ def test_layout_rays_by_field_and_wavelength():
     w._on_geometry(v1, geo1)
     labels = [t.get_text() for t in w.layout_plot.figure.axes[0].get_legend().get_texts()]
     assert labels[0] == "3°"
+    w.ray_color.setCurrentIndex(w.ray_color.findData("wavelength"))  # forced: one wavelength
+    v2 = seen["view"]
+    w._on_geometry(v2, _geometry(v2))
+    labels = [t.get_text() for t in w.layout_plot.figure.axes[0].get_legend().get_texts()]
+    assert labels[0] == "486 nm"
+    w.ray_wl.setCurrentIndex(w.ray_wl.findData("all"))
+    w.ray_color.setCurrentIndex(w.ray_color.findData("field"))  # several wavelengths, by field
+    v3 = seen["view"]
+    w._on_geometry(v3, _geometry(v3))
+    labels = [t.get_text() for t in w.layout_plot.figure.axes[0].get_legend().get_texts()]
+    assert labels[0] == "3°" and "nm" not in labels[1]
     w.close()
     app.processEvents()
 
