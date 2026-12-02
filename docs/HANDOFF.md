@@ -1,0 +1,502 @@
+# NovaOptics — handoff
+
+State of branch `phase-first-poc` at commit `ff69540`, with a clean working tree. The
+pull request is https://github.com/shiva-pl/NovaOptics/pull/1.
+
+Everything below was checked against the code at that commit. Where this file and
+`README.md` disagree, this file is the more recent check (see *Open bugs → stale
+documentation*).
+
+---
+
+## 1. What is done
+
+### Phase-first pipeline (element model: `novaoptics/*.py`)
+
+- **Model:** an element is a glass slab plus a thin phase screen
+  (`novaoptics/system.py`), traced by `novaoptics/trace.py`.
+- **Stages** (`continuation.py`): IDEAL → DISTRIBUTE → COLOR → (GROW, `grow.py`) →
+  MATERIALIZE → (STOP-SHIFT, `stopshift.py`) → CATALOG → (SPHERIZE).
+- **Supporting modules:**
+  - architecture search over power patterns;
+  - Levenberg–Marquardt with exact JAX Jacobians (`optimize.py`);
+  - the conventional multi-start baseline (`baseline.py`);
+  - diagnostics (`diagnostics.py`: Seidel terms, exact paraxial color, real-ray
+    Hopkins fits, morph path gap);
+  - bending hops (`bending.py`, off by default).
+- **Glass:** AGF catalogs (`catalog.py`), a PCA glass space, a normal-glass regression
+  for continuous (n_d, V_d), and gradual snapping.
+- **Results and studies** are in `README.md` and `examples/output/`.
+
+### General surface engine (`novaoptics/engine/`)
+
+**Surfaces** (`system.py`, `trace.py`, `qpoly.py`)
+- Conic, even asphere, odd asphere (`shape="odd"`: all powers from r¹, so an r¹ term
+  is an axicon), Forbes Qbfs/Qcon.
+- Phase types: ideal, glass, diffractive, and grating.
+- A coordinate break (`shape="cb"`) with orders 0 and 1, which follow Zemax.
+- **Native placement breaks**, inserted by the object layer and never edited by the
+  user:
+  - 2: pose;
+  - 3: return;
+  - 4: global;
+  - 5: fold.
+- **Mirror blanks:** the parameters `bt`, `bc`, `bk` are used for drawing only.
+
+**Tracer** (`trace.trace_ray`, `trace.bundle`)
+- One interface law for refraction, reflection and phase.
+- Chief-ray aiming to a stop aiming point (`sx`, `sy`), differentiated implicitly
+  through a `custom_jvp`.
+- Misses and total internal reflection are flagged in `ok`, never NaN.
+- **Rule against backward rays** (`trace_ray`, around lines 160–175): the signed path
+  from one *acting* surface to the next acting surface, or to the image, must be
+  > −1e-9, or the ray is marked `ok=False`.
+  - Acting surfaces: a mirror, any phase surface, or a refraction between different
+    media.
+  - Dummy surfaces, the stop and coordinate breaks don't count.
+
+**Aperture and fields** (`Spec`)
+- Aperture: entrance pupil diameter (`aperture="epd"`) or stop size (`"stop"`, through
+  `trace.pupil_diameter`).
+- Field normalization: `field_norm` "radial" or "rectangular".
+- Apodization: cosine `cos(π/2·a·ρ)^n` or Gaussian `exp(−gρ²)` (`Spec.amplitude`).
+
+**Design model** (`engine/merit.py`, `engine/design.py`)
+- `Problem`, with multi-configuration through `Config` overrides batched with vmap.
+- Solves (`Problem.pickups`):
+  - 6-tuples: scale × source + offset;
+  - 3-tuples: an expression, evaluated by `merit.solve_value` / `apply_pickups`.
+- Operations: `optimize_design`, `add_element`, `cement`, `materialize`,
+  `dematerialize`, `snap_glasses`, `per_wavelength_focus`, `dense_report`,
+  `field_scan`.
+- `variables()` skips dummy surfaces.
+
+**Native objects** (`engine/objects.py`)
+- `objects()` groups the surfaces into objects (`Obj`).
+- Operations: `add_object`, `remove_object`, `set_placement` (along the axis or
+  global), `add_break_after`, `remove_breaks`, `set_grating`, `set_vary`,
+  `set_pickup`, `clear_semi_diameters`, `visible_free`.
+- Surface references are renumbered whenever objects change: configuration operands,
+  solves (including expressions), merit rows.
+
+**Components** (`engine/components.py`): groups surfaces into lens, cemented group,
+screen, mirror, stop, break, dummy and image.
+
+**Merit functions** (`engine/meritfn.py`, `engine/operands.py`, `engine/oplib.py`,
+`engine/meritscript.py`, `engine/merits/`)
+- `MeritFunction` = a `DefaultMerit` performance block + `Operand` rows.
+  - Each row carries a `config` field (None = all configurations), so there are no
+    CONF rows.
+  - Each row has a reference number `row`.
+- **Performance-block target:**
+  - `"point"`: `criterion` is `"wavefront"` or `"spot"`;
+  - `"script"`: a user-defined `residuals(rays, **args)`.
+- `ignore_lateral_color` references every wavelength to its own chief ray.
+- Wavelengths per configuration: `"all"`, `"own"`, or a list per configuration.
+- Rays that fail add `MISS = 1e3` residuals.
+- **Built-in merit script:** `merits/ring_focus.py`. It also defines the RING and RINW
+  operands, which register when the script loads.
+- **Standard operands** (`oplib.py`):
+  - first order and color: EFFL, AXCL;
+  - centroids: CENY, CENX, RAIN, CWPV;
+  - row arithmetic: MAXX, MINN, DIFF;
+  - mechanical bounds: CTGT, CTLT, MNCG, MXCG, MNCA, MXCA, MNEG, MNEA, DMLT, DMGT;
+  - aspheres: ASIN, ASCR, ASTI;
+  - real rays and the rest: REAY, REAX, RAGY, RAGZ, TOTR, WFNO, AMAG, OPLT, OPGT.
+- **User operands and macros:** `@operand` and `@macro(n)`, loaded from files with
+  `operands.load_file`.
+- **Zemax import:** `.mf` files and the operand section of `.zmx` files
+  (`parse_zemax`). An OPDX block is converted into the performance block
+  (`default_from_rows`).
+- **Serialization:** `to_dict` / `from_dict`. Files that used the old target
+  `"ring"` load as the `ring_focus` script.
+
+**Quadratures** (`engine/quadrature.py`)
+- Pupil: Gauss–Legendre in r² × arms.
+- Fields: equal-area.
+- Wavelengths: prolate-spheroidal (`pswf`, `spectral`), which reproduces the
+  published tables.
+
+**Analysis** (`engine/analysis.py`)
+- `opd_map`, `spot_diagram`, FFT `psf`, `mtf`, `focus_shifts`.
+- `psf_grid`:
+  - computed by matrix Fourier transform at any pixel or grid size;
+  - each wavelength about its own chief ray;
+  - tilt removed by default, or the PSF placed at its offset;
+  - windowed to one aliasing period; wavelengths whose PSF falls off the grid are
+    reported.
+- `compute` is the GUI entry point.
+
+**Rayleigh–Sommerfeld PSF** (`engine/rs.py`)
+- Angular-harmonic method ported from FastRSPolar.
+- Uses the compiled extension when it can be imported (`FASTRSPOLAR_PATH`), otherwise
+  numpy. The extension is *not* installed in this container, so the numpy path is
+  what the tests exercise.
+- Regions: a disc around the axis or an annulus. `rs.applicable` checks that the
+  on-axis bundle is coaxial with the image plane.
+
+**Polar ↔ cartesian resampling:** `novaoptics/polar.py`.
+
+**Zemax files** (`engine/zmx.py`)
+- **Import** (`load`, `from_text`):
+  - surface types STANDARD, EVENASPH, ODDASPH, COORDBRK, DGRATING, PARAXIAL;
+  - apertures ENPD, FNUM, FLOA;
+  - MIRR substrates;
+  - pickup solves CURV, PZUP, PPAR;
+  - multi-configuration rows THIC, CRVT, CONN (unused MOFF rows are skipped).
+- **Export** (`to_text`): a single configuration only.
+
+### GUI (`novaoptics/gui/`, PySide6)
+
+- **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
+  `gui/objects.py`), Merit, Performance, Image analysis, Prescription, System
+  (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+- **Back end:** `gui/runner.py` is Qt-free. It holds the run jobs, `evaluate_engine`
+  (design statistics, including split image planes and ignore lateral color), and JSON
+  save/load (`engine_to_json` / `engine_from_json`, `to_json` / `from_json`).
+
+### Recent changes (newest first)
+
+| commit | change |
+|---|---|
+| `ff69540` | performance-block target "script"; ring focus moved to `engine/merits/ring_focus.py` |
+| `39da8a1` | rays may not travel backwards between acting surfaces |
+| `fc1317c` | mirror blanks drawn behind the mirror |
+| `9c25e97` | object sheet: owned breaks, semi-diameters, gratings, mirror blanks, equation solves |
+| `8a21b49` | PSF/OPD of dispersed wavelengths about their own chief ray |
+| `54b5fe6` | optimizing imported mirror systems: dummy surfaces not variable; penalty for failed rays |
+
+---
+
+## 2. In progress / not started
+
+Nothing is half-implemented; the working tree is clean. Open items, roughly by
+priority:
+
+1. **Fix the two open bugs in §3:**
+   - edited merit scripts are not recompiled;
+   - the built-in merit doesn't penalize invalid rays.
+2. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+   mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
+   what's missing is a worked design and an example script.
+3. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+   `gui/app.py` `export_zmx` warns about this.
+4. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+   user, not requested). Imported systems keep their explicit coordinate breaks as
+   `Obj.before` / `Obj.after` and their negative distances after mirrors.
+5. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+   README *Performance*).
+6. **Pipeline next steps** listed in the README:
+   - multi-lens growth beyond 5 elements isn't monotone;
+   - architectures could be ranked by their materialized merit;
+   - Gaussian beamlets.
+
+---
+
+## 3. Open bugs (verified)
+
+1. **An edited merit script is not picked up once compiled.**
+   - Cause: `merit.compiled()` caches jitted functions by `(name, problem, spec)`.
+     `DefaultMerit` holds the script *path*, not its contents.
+   - `meritscript.load` re-reads a changed file, but the cached jitted merit (for
+     example `meritfn.merit_value`) is never retraced.
+   - Reproduced: changing the script's factor from 1 to 3 left `merit_value` unchanged
+     (1.3906 both times).
+   - Fix: add the script's mtime to the cache key in `merit.compiled` (or to
+     `DefaultMerit`), or clear `merit._JIT` when `meritscript.load` sees a new mtime.
+     Check the optimizer's own cache too (`optimize._compiled`, and whatever
+     `design.optimize_design` uses).
+2. **The rule against backward rays only reaches the optimizer through a
+   `MeritFunction` performance block.**
+   - Only `meritfn.default_residuals` penalizes `ok == False` (with `MISS`).
+   - The built-in design-model merit (`merit._config_residuals` /
+     `evaluate_config`, used when `problem.merit is None` or `MeritFunction.default
+     is None`) never reads `ok`. Neither do the operands in `oplib.py`.
+   - So designs without a performance block are not protected against gaps changing
+     sign, or against rays that miss a surface. For coaxial refracting runs, its
+     air-space constraints (`gmin`) partly cover the first case.
+   - Fix: add the same `MISS` term to `_config_residuals`.
+3. **Stale documentation** (text only):
+   - `README.md` *Limitations* says ray-data operands such as REAY "are not defined
+     yet". REAY, REAX, RAGY and RAGZ exist. The first bullet there describes the
+     element model, not the engine.
+   - `README.md` *GUI*: the object-editor paragraph describes the solve as only
+     "scale × another parameter + offset". Expression solves exist as well.
+   - The `engine/zmx.py` module docstring says multi-configuration data raises an
+     error. THIC, CRVT and CONN are imported.
+   - `engine/merit.py` `Problem.pickups` comment lists only the 6-tuple form, not the
+     3-tuple expression form.
+   - `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
+     the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
+     docstrings are current.
+
+---
+
+## 4. Known limitations
+
+- **Object at infinity only.** Only angle fields are supported (Zemax FTYP 0), and
+  OBNA apertures are not.
+- **Zemax import:**
+  - unsupported content raises `ZmxError` naming it, rather than being dropped;
+  - lens units MM/CM/IN/M are converted to mm;
+  - tilts pass through unchanged (both programs use right-handed angles in degrees).
+- **Agreement with Zemax** (user's files, not in the repo):
+  - SWIR spectrum-from-defocus lens: OPDX RMS 1–4% below Zemax (pupil sampling / ray
+    aiming), total merit 0.00433 vs 0.00449;
+  - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
+- **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
+  modelled. There is no vignetting analysis beyond `ok`, and no tolerance or ghost
+  analysis.
+- **The RS PSF** needs the on-axis bundle to be coaxial with the image plane
+  (`rs.applicable`). It is not available for designs that stay off-axis or tilted,
+  such as the spectrometer.
+- **`psf_grid` image window:** one aliasing period, λ / (NA · 2/(n − 1)). A wider PSF
+  needs more pupil samples `n`.
+- **Compilation cost:** the first evaluation of a large imported merit function
+  (2016 OPDX rows) takes about 70 s and 2.3 GB to compile, then milliseconds.
+- **Runtime:** JAX runs on the CPU (set in `novaoptics/__init__.py`). A GPU was about
+  1.5× slower for this latency-bound workload.
+- **Arbitrary code:** merit scripts, operand files (`operands.load_file`) and macros
+  run arbitrary Python. Solve expressions use `eval` with no builtins and a small
+  namespace, which is not a sandbox. Only load trusted files.
+- **Mirror blanks** (`bt`, `bc`, `bk`) are for drawing and `.zmx` MIRR only. Rays
+  reflect at the front surface.
+
+---
+
+## 5. Decisions and why (with the alternatives rejected)
+
+### Pipeline (details and numbers in README)
+
+- **Start from ideal phase, morph to glass** rather than from a known lens form.
+  - With free-curvature morph, catalog glass, gradual snap and a stop shift on the
+    glass system, this beats a conventional Cooke multi-start.
+  - The first version (thin-lens morph, Cauchy glass) lost.
+- **Virtual Petzval and dispersive phase** in the phase stages. Without them, phase
+  screens converge to forms glass can't realize.
+- **Glass representation:**
+  - continuous glasses are (n_d, V_d) with a regressed normal-glass dispersion shape;
+  - rejected: PCA coordinates as free variables (poorly conditioned, the feasible set
+    traps the optimizer);
+  - rejected: two-term Cauchy (it corrects color for glasses that don't exist).
+- **Snap timing:** gradual, with the pull ramping during the morph. Early and late
+  snapping were both worse.
+- **Stop shift on the glass system only.**
+  - Phase-space stop shift and an "axial color first" ordering were removed: they
+    misled the spherical designs.
+- **Bending:**
+  - rejected: two phase screens per element (carries almost no bending information);
+  - rejected: a third-order bending scan (no correlation with the outcome);
+  - kept: bending hops, but off by default.
+- **Optimizer:** Levenberg–Marquardt with Marquardt damping.
+  - Nielsen damping and a looser tolerance were reverted (worse final designs).
+  - vmap-batching independent optimizations gave no CPU speedup; threads
+    (`parallel.pmap`) did.
+- **Performance work:**
+  - implicit differentiation of the aiming;
+  - `fori_loop` Newton iterations;
+  - jit with an LRU of compiled programs (`merit.compiled`, bounded to 24 entries
+    because programs exhaust memory mappings);
+  - a persistent compilation cache.
+- **Glasses are data** (`params["disp"]`; `Surface.material` doesn't take part in
+  equality), so changing a glass never recompiles.
+
+### Engine and design model
+
+- **Merit functions don't copy Zemax's spreadsheet** (user decision):
+  - the configuration is a field of each row, not CONF rows;
+  - macro computations become defined operands (CWPV);
+  - the image-quality part is a block of settings, hidden by default.
+  - Exporting the native merit function to Zemax is not needed (user).
+- **Ring focus is a script, not a built-in target** (user: an edge case).
+  - Hence `target="script"` with built-in scripts in `engine/merits/`.
+  - A script can also register operands.
+- **No surface table in the GUI** (user): surfaces are only for Zemax import/export.
+  Users edit objects.
+- **Placement:** objects carry hidden placement breaks (pose, return, global, fold)
+  instead of user-edited coordinate breaks.
+  - Fold puts the reflected axis where the incoming axis meets the mirror, so
+    distances after a mirror stay positive.
+  - Imported Zemax breaks are kept as breaks the object owns (`Obj.before` /
+    `Obj.after`, like Zemax's surface tilt/decenter before/after), because removing
+    them broke systems. They are not converted.
+- **Gratings are a surface property** (`set_grating`, lines/µm in the UI) rather than
+  a hard-coded component.
+- **Mirrors are drawn on blanks** (flat and square by default) that grow away from
+  the incoming light. The side follows the central ray's arriving direction.
+- **Solves can be equations** (`R = -2 * R(5) + 3`) alongside Zemax-style
+  scale/offset. Surfaces are numbered as in Zemax, so the numbers mean the same thing.
+- **Stop-size aperture is offered for surface designs only**, in the System tab
+  (`gui/lensdata.py`). The phase-first start keeps its EPD / F-number definition, and
+  its specification panel doesn't offer the option.
+- **Spectrum-from-defocus split** (one wavelength per configuration) is an option, not
+  the default. By default all wavelengths share the configuration's image plane.
+- **PSF of dispersed wavelengths:**
+  - each wavelength is referenced to its own chief ray;
+  - rejected: a common reference sphere on the reference wavelength. For wavelengths
+    focused far away it adds second-order error (1.53 vs 0.060 waves RMS) and smeared
+    the spectrometer PSF into a line.
+  - The PSF uses a matrix Fourier transform rather than a padded FFT, so pixel and
+    grid sizes are free.
+  - The tilt moves the grid instead of being sampled, so a far-off PSF doesn't alias.
+- **Optimizing imported mirror systems:**
+  - dummy surfaces (air on both sides, no phase) are not variables (`variables()`);
+  - rays that fail cost `MISS`, so steps that break the system are rejected.
+  - This fixed the spectrometer "kingdom come" optimization.
+- **Gap sign** (user request): the rule lives in the tracer as a property of the ray
+  path, not as bounds on thickness signs.
+  - It holds for any parameterization: tilts, global placement, solves, and Zemax
+    systems whose distances after mirrors are legitimately negative.
+  - Dummy surfaces and the stop don't count, so virtual reference planes still work.
+- **RS PSF:** a numpy fallback for the FastRSPolar extension (they agree to 1e-12), so
+  the extension is optional. Images are synthesized from angular harmonics, which
+  replaced the slow Pol2Cart remapping.
+
+---
+
+## 6. Conventions
+
+### Units
+- **Lengths:** mm throughout. Zemax lens units are converted on import.
+- **Curvature:** `c` in 1/mm; R = 1/c (`"R"` in solves).
+- **Wavelengths:** µm (`Spec.wavelengths`; `wl_um` arguments).
+- **Angles** (field angles, tilts `tx/ty/tz`): degrees.
+- **Optical path and OPD** inside the tracer: mm. The merit and analyses report
+  waves (OPD / (λ·1e-3)).
+- **Ray errors:** mm in the merit spot block; µm in displays, PSF pixels and offsets.
+- **Grating frequency:** `freq` is stored in lines/mm. The object sheet and Zemax
+  DGRATING use lines/µm (`set_grating` multiplies by 1000).
+- **Phase coefficients `pcoef`:** mm of OPD for ideal/glass phase; waves for
+  diffractive phase. Both use ρ = r²/r_norm².
+- **Aspheres:** coefficients use u = r/r_norm. Zemax imports set `r_norm = 1`
+  (unnormalized). EVENASPH α₁ is the separate `a2`.
+- **Glass index** is relative to air.
+
+### Signs and coordinates
+- **Running frame:** each surface sits at the origin of the running frame. `t` is
+  the signed distance along the local z to the next surface. Zemax-style systems are
+  negative after a mirror; native folds keep it positive.
+- **Curvature sign:** `c > 0` puts the center of curvature on +z.
+- **Materials:** `material` is the medium *after* the surface. A mirror keeps the
+  medium.
+- **`frames()`** returns the global (origin, rotation) of every surface; the columns
+  of the rotation are the local axes.
+- **Tilts** are right-handed rotations about the local axes. The matrices are in
+  `system._rot`.
+- **Coordinate-break order:**
+  - order 0: decenter, then R·Rx·Ry·Rz;
+  - order 1: R·Rz·Ry·Rx, then decenter (it undoes an order-0 break with the opposite
+    values).
+- **Field direction:** (tan fx, tan fy, 1), normalized. A positive y field travels
+  toward +y.
+- **Pupil basis** (`pupil_basis`): e2 lies in the plane of the ray direction and y.
+- **Normalized fields** (Hx, Hy) scale by `Spec.field_scale()`: radial uses the
+  largest field radius; rectangular uses the largest |x| and |y| separately.
+- **Grating lines** run parallel to x, so the grating disperses in y.
+- **Image coordinates** are the image surface's local (x, y).
+
+### Numbering
+- **Engine surface indices:** 0-based, where surface 0 is the first optical surface.
+- **Zemax / GUI / solves / operands:** surfaces are 1-based as in Zemax, so engine
+  index = Zemax number − 1. In operands, surface 0 means the image.
+- **Operands:**
+  - wavelength and field numbers are 1-based (`Context.wavelength(k)`,
+    `Context.field(k)`);
+  - wavelength 0 means the configuration's primary wavelength.
+- **`Operand.config`:** 0-based, or None for all configurations.
+- **`DefaultMerit.wavelengths`:** an explicit per-configuration list uses 1-based
+  wavelength numbers.
+
+### Wavelength handling
+- **Reference wavelength:** `Spec.ref` is the reference index, by default the middle
+  wavelength (Zemax PWAV on import). `Spec.wl_weights` are the spectral weights.
+- **Per-configuration wavelengths and fields:** `Config.wavelengths` / `wl_weights` /
+  `fields` restrict what a configuration evaluates.
+- **Performance block:**
+  - `"all"`: every wavelength, normalized weights;
+  - `"own"`: configuration k evaluates wavelength k alone (clamped to the last),
+    weighted by that wavelength's share of the spectrum, so a spectral quadrature
+    integrates over the band;
+  - an explicit list per configuration.
+- **Merit reference:**
+  - default: the reference wavelength's chief ray, so lateral color counts;
+  - `ignore_lateral_color`: each wavelength's own chief ray, so only axial color
+    counts.
+- **Analysis reference:**
+  - `opd_map` uses the reference chief ray (lateral color shows as tilt), or the
+    wavelength's own chief ray with `remove_tilt`;
+  - `psf` and `psf_grid` always use each wavelength's own chief ray. In `psf_grid` the
+    PSF is centered, or placed at its offset when `remove_tilt=False`.
+- **Dispersion:**
+  - `"glass"` phase scales by (n(λ) − 1)/(n_d − 1);
+  - diffractive and grating phase scale with order·λ;
+  - model glass uses (n_d, V_d) with the normal-glass shape (λ_d = 0.5875618 µm);
+  - catalog glasses use AGF formulas evaluated from data.
+- **Spectral quadrature** (`quadrature.spectral`): nodes uniform in arcsin(0.1 µm/λ) by
+  default, or in λ.
+
+### Merit value
+sqrt(Σ w (v − t)² / Σ w) over the performance-block samples and the active rows, as
+Zemax reports it. Boundary operands return their target while they are satisfied.
+
+---
+
+## 7. Running the tests
+
+Run from the repository root. The virtual environment already exists at `.venv`
+(Python 3.13, jax 0.12.1, PySide6 6.12). To recreate it:
+
+```bash
+python -m venv .venv && .venv/bin/pip install -e ".[dev,gui]"
+```
+
+Full suite. The last run was 133 passed in 689 s (about 11.5 min on 4 CPU cores):
+
+```bash
+.venv/bin/python -m pytest -q
+```
+
+Single files, or the tests touched most recently:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_meritfn.py
+```
+
+```bash
+.venv/bin/python -m pytest -q tests/test_rs.py
+```
+
+```bash
+.venv/bin/python -m pytest -q tests/test_placement.py -k backwards
+```
+
+```bash
+.venv/bin/python -m pytest -q tests/test_gui.py -k merit_editor
+```
+
+Notes:
+- **GUI tests** set `QT_QPA_PLATFORM=offscreen` themselves, and skip when PySide6 is
+  missing. Offscreen, check `isHidden()`, not `isVisible()`.
+- **Results-file tests** in `test_engine.py`, `test_zmx.py` and `test_gui.py` skip
+  when `examples/output/results.json` (or the SCHOTT AGF) is missing. Both are in the
+  repository.
+- **No test depends on the user's private files** (`.zmx` / `.mf` / AGF files
+  uploaded during development, or `~/.novaoptics/catalogs`). Don't commit those
+  files.
+- **Compilation cache:** the first run compiles a lot. A persistent JAX cache in
+  `~/.cache/novaoptics/jax` (`NOVAOPTICS_JAX_CACHE`) speeds up later runs.
+
+Other environment variables:
+- `JAX_PLATFORMS`: override the CPU default.
+- `NOVAOPTICS_THREADS`: worker threads.
+- `NOVAOPTICS_CATALOGS`: extra AGF directories.
+- `FASTRSPOLAR_PATH`: the compiled RS extension.
+
+Examples are in the README (*Running*); `python examples/design_triplet.py --quick` is
+the smoke test.
+
+## 8. Working agreements
+
+- Commit and push after every change; a stop hook checks for uncommitted work.
+- Commit messages end with the co-author and session trailers used in `git log`.
+- No model identifiers in code or commits.
