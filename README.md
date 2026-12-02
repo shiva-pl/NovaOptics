@@ -587,7 +587,8 @@ two surfaces that act on it) adds a large residual (`MISS` = 1000 per ray, weigh
 like the image samples), so the optimizer never accepts a step that breaks the system.
 The performance block charges it; without a block (operand rows only, or no merit
 function: the built-in design merit), the built-in merit does, on its own sampling of
-every configuration.
+every configuration. Operand rows charge the rays they trace themselves (see the rule
+for operands below).
 
 The merit value is sqrt(Σ w (v − t)² / Σ w) over the block's samples and the rows, as
 Zemax reports it. The merit function is saved with the design and can be saved and
@@ -663,7 +664,17 @@ def cwpv(ctx, op):  # scope="system": evaluated once, reaches every configuratio
 
 The context gives an operand its configuration's surfaces, rays, centroids, focal
 length, paraxial focus, clear semi-diameters (a fixed DIAM, else from marginal rays),
-the other configurations and the values of earlier rows. Boundary operands return
+the other configurations and the values of earlier rows. Every failed ray an operand
+traces costs its row MISS (weighted by the row's weight), as in the performance block.
+
+**Rule for operands that trace rays** (built in or your own): failed rays must reach
+the merit. Trace through the context's helpers (`ctx.ray`, `ctx.image_xy`,
+`ctx.centroid`, `ctx.cos_incidence`, `ctx.clear_semi_diameters`, `ctx.paraxial_focus`),
+which record them; vectorize those helpers with `ctx.vmap(fn, *args)`, not `jax.vmap`
+(a plain vmap is reported as an error); and report rays traced directly with
+`trace_ray` or `bundle` with `ctx.note_failures(ok)` (as `merits/ring_focus.py` does
+for RING and RINW). A row whose rays fail otherwise returns a meaningless value with no
+cost, and the optimizer walks into broken systems. Boundary operands return
 their target while satisfied and the violating value otherwise, as Zemax does. Rows of
 one operand are evaluated together (vmap over the rows and over configurations of the
 same structure) when the function is written with array operations, else one by one.
@@ -848,6 +859,13 @@ distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of 
 selected design at a chosen field, and **Prescription** and **Log** show the details. **Stop** takes
 effect within one optimizer step.
 
+A design starts in one of three ways: the **phase-first** run above (ideal phase
+screens morphed into glass, or the conventional multi-start), **from scratch** (*File ›
+New empty design*, Ctrl+N, also a button in the Start design tab: the object at
+infinity, the aperture stop and the image surface, with the specification panel's
+aperture, fields and spectrum; you add the elements in the Layout tab), or by opening
+a saved design or importing a .zmx file.
+
 Surface designs are edited as **objects** under the layout (the selected object is
 highlighted in the drawing; lenses are drawn whole, off-axis mirror sections as used,
 mirrors on their blanks; each object shows its clear semi-diameter, computed from the
@@ -862,8 +880,11 @@ written); solves are equations, e.g. `R = -2 * R(5) + 3` or `t = 0.5 * t(4) + 2`
 mirrors, the stop and the image, and the selected object's parameters (radii, conics,
 shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
 the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup,
-scale × another parameter + offset, or an equation as above). *Add lens* / *Add mirror* insert an object after
-the selected one (a lens splits the space, a mirror folds the beam); *Remove* takes one
+scale × another parameter + offset, or an equation as above). *Add element…* inserts
+a lens (glass, catalog or n_d/V_d, and thickness), a mirror or a single surface before
+or after the selected object, also in front of the stop (a lens or a surface splits
+the space, a mirror folds the beam; a surface is a dummy until it gets a curvature
+and a medium after it, which makes it a refracting surface); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
 **System** tab holds the specification (aperture: entrance pupil or stop size, fields,
 wavelengths and weights, apodization, targets), the options of the design statistics

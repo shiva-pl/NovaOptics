@@ -226,7 +226,7 @@ def test_all_configurations_and_cross_configuration_operands():
     # CWPV: fields 1 (on axis) and 2; the deviations of field 2 from its mean
     dev = np.array(y) - np.mean(y)
     assert ve[3] == pytest.approx(dev.max() - dev.min(), rel=1e-8)
-    assert len(MF.operand_residuals(P, q, spec)) == 4
+    assert len(MF.operand_residuals(P, q, spec)) == 4 + 1  # rows, failed rays
 
 
 def test_merit_function_round_trip_and_row_numbers():
@@ -309,6 +309,44 @@ def test_edited_merit_script_recompiles(tmp_path):
     assert m1 > 0 and c1 > 0
     assert m3 == pytest.approx(3 * m1, rel=1e-9)
     assert c3 == pytest.approx(9 * c1, rel=1e-9)
+
+
+def test_operands_penalize_their_failed_rays():
+    """Operands that trace rays (real rays, centroids, clear semi-diameters, working
+    F-number, the system-scope CWPV) cost MISS per failed ray: batched over rows, over
+    configurations, and one by one.  A plain jax.vmap of the helpers is reported."""
+    import jax
+    import jax.numpy as jnp
+
+    prob0, P0, spec = _singlet((EM.Config(), EM.Config()))
+    cfg_rows = {
+        "REAY": [MF.Operand("REAY", None, 4, 1, (0, 1, 0, 1, 0, 0)),
+                 MF.Operand("REAY", None, 4, 1, (0, 1, 0, -1, 0, 0))],  # batched
+        "REAY one config": [MF.Operand("REAY", 1, 4, 1, (0, 0, 0, 1, 0, 0))],
+        "CENY": [MF.Operand("CENY", 0, 0, 1, (2, 0, 0, 0, 0, 0))],
+        "WFNO": [MF.Operand("WFNO", 0, 0, 1)],
+        "DMLT": [MF.Operand("DMLT", 0, 2, 0, target=100.0)],
+        "CWPV": [MF.Operand("CWPV", None, 0, 0)],
+    }
+    for label, ops in cfg_rows.items():
+        q = dataclasses.replace(prob0, merit=MF.MeritFunction(operands=tuple(ops)))
+        P = {"s": [dict(d) for d in P0["s"]], "mc": P0["mc"]}
+        good = np.asarray(MF.operand_residuals(P, q, spec))
+        assert good[-1] == 0.0, label
+        P["s"][1]["c"] = np.asarray(1.0)  # a 1 mm radius: the 8 mm beam misses it
+        bad = np.asarray(MF.operand_residuals(P, q, spec))
+        assert np.all(np.isfinite(bad)) and bad[-1] > 1e3 - 1e-9, label
+        assert MF.merit_value(P, q, spec)[0] > 100.0, label
+
+    @OPS.operand("TSTV", "leaks: jax.vmap over a tracing helper")
+    def tstv(ctx, op):
+        return jnp.sum(jax.vmap(lambda a: ctx.ray(ctx.field(1), 0.55, 0.0, a)["dir"][1])(
+            jnp.array([0.5, 1.0])))
+
+    q = dataclasses.replace(prob0, merit=MF.MeritFunction(operands=(MF.Operand("TSTV", 0),)))
+    with pytest.raises(RuntimeError, match="ctx.vmap"):
+        MF.operand_residuals(P0, q, spec)
+    OPS.REGISTRY.pop("TSTV")
 
 
 def test_pswf_quadrature_reproduces_the_tables():

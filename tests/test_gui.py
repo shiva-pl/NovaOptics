@@ -126,7 +126,7 @@ def test_system_and_object_editors():
     ed.show_design(d)
     assert ed.table.rowCount() == 3
     ed.table.setCurrentCell(1, 0)
-    ed._add("mirror")
+    ed.add_element("mirror")
     assert [o.kind for o in OB.objects(d.problem.system, d.params["s"])] == \
         ["stop", "lens", "mirror", "image"]
     ed.table.setCurrentCell(2, 0)
@@ -149,6 +149,58 @@ def test_system_and_object_editors():
     for x in (w, ed):
         x.close()
         x.deleteLater()
+    app.processEvents()
+
+
+def test_new_empty_design_and_add_element():
+    """File > New empty design: object at infinity, stop and image; elements (lens,
+    mirror, surface) are added before / after the selected object, also in front of
+    the stop; a surface becomes refracting when given a medium after it."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import objects as OB
+    from novaoptics.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    d = w.new_design()
+    kinds = lambda: [o.kind for o in OB.objects(d.problem.system, d.params["s"])]
+    assert kinds() == ["stop", "image"] and w.selected() == [d]
+    assert w.tabs.currentWidget() is w.layout_tab
+    assert "object at infinity" in w.objecteditor.info.text()
+    ed = w.objecteditor
+    ed.table.setCurrentCell(1, 0)  # the image: "after" means before it
+    ed.add_element("lens", material="N-SF5", thickness=3.0)
+    assert kinds() == ["stop", "lens", "image"]
+    lens = OB.objects(d.problem.system, d.params["s"])[1]
+    assert d.problem.system.surfaces[lens.first].material == "N-SF5"
+    assert float(d.params["s"][lens.first]["t"]) == pytest.approx(3.0)
+    ed.table.setCurrentCell(0, 0)
+    ed.add_element("surface", "before")  # in front of the stop
+    ed.add_element("lens", "after", material="1.6/40")  # a model glass
+    assert kinds() == ["dummy", "lens", "stop", "lens", "image"]
+    i = OB.objects(d.problem.system, d.params["s"])[1].first
+    assert d.problem.system.surfaces[i].material == "model"
+    assert float(d.params["s"][i]["nd"]) == pytest.approx(1.6)
+    ed.table.setCurrentCell(3, 0)
+    ed.add_element("mirror")
+    assert kinds() == ["dummy", "lens", "stop", "lens", "mirror", "image"]
+    # the surface: R and a medium after it make it a refracting surface (a lens object
+    # up to the next surface back in air)
+    ed.table.setCurrentCell(0, 0)
+    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
+    assert "R [mm]" in rows and "medium after" in rows
+    ed.props.item(rows.index("medium after"), 1).setText("N-BK7")
+    assert d.problem.system.surfaces[0].material == "N-BK7"
+    n = len(kinds())
+    with pytest.raises(KeyError):
+        ed.add_element("lens", material="NO-SUCH-GLASS")  # the dialog reports it
+    assert len(kinds()) == n
+    R.evaluate_engine(d)  # the grown design traces
+    assert np.isfinite(d.perf["mean_wfe"])
+    w.close()
     app.processEvents()
 
 

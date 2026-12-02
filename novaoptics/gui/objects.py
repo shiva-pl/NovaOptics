@@ -1,10 +1,13 @@
-"""Native object editor (under the layout): lenses, mirrors, the stop, the image.
+"""Native object editor (under the layout): lenses, mirrors, surfaces, the stop, the image.
 
 The design is edited as objects, never as surfaces (surfaces are only the exchange
 format of .zmx files).  The left table lists the objects; the right one holds the
 selected object's parameters, each with its vary flag and solve (a pickup: value =
 scale x another parameter + offset), its shape and glass, and its placement: along the
 beam axis (decenter / tilt about its vertex) or global (position and rotation).
+Elements (a lens, a mirror or a single surface) are added before or after the selected
+object with *Add element*, also to an empty design (stop and image only).  The object
+is at infinity.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from ..engine import objects as OB
 from . import runner as R
 
+ELEMENTS = [("lens", "lens"), ("mirror", "mirror"),
+            ("surface (one refracting surface, or a dummy)", "surface")]
 SHAPES = [("sphere / conic", "conic"), ("even asphere", "even"), ("odd asphere", "odd"),
           ("Qbfs (Forbes type 0)", "qbfs"), ("Qcon (Forbes type 1)", "qcon")]
 POSE_LABELS = {"axis": {"dx": "decenter x [mm]", "dy": "decenter y [mm]",
@@ -82,8 +87,7 @@ class ObjectEditor(QtWidgets.QWidget):
         self.table.currentCellChanged.connect(lambda r, *_: self._show_props(r))
         left.addWidget(self.table, 1)
         row = QtWidgets.QHBoxLayout()
-        for text, fn in (("Add lens", lambda: self._add("lens")),
-                         ("Add mirror", lambda: self._add("mirror")),
+        for text, fn in (("Add element…", self._add_dialog),
                          ("Remove", self._remove),
                          ("Add break after", self._add_break),
                          ("Remove breaks", self._remove_breaks)):
@@ -127,9 +131,9 @@ class ObjectEditor(QtWidgets.QWidget):
         cur = self.table.currentRow() if keep is None else keep
         S, P = d.problem.system, d.params["s"]
         self.obs = OB.objects(S, P)
-        self.info.setText(f"{d.name}: {len(self.obs)} objects")
+        self.info.setText(f"{d.name}: object at infinity, {len(self.obs)} objects")
         self.table.setRowCount(len(self.obs))
-        csd = d.perf.get("clear_sd") if isinstance(d.perf, dict) else None
+        csd = self._clear_sd()
         for r, o in enumerate(self.obs):
             gap = "" if o.kind == "image" else f"{float(P[o.gap_surface]['t']):.6g}"
             clear = "" if csd is None else f"{max(csd[i] for i in o.surfaces):.4g}"
@@ -143,6 +147,15 @@ class ObjectEditor(QtWidgets.QWidget):
                 self.table.setItem(r, c, QtWidgets.QTableWidgetItem(v))
         self.table.setCurrentCell(min(max(cur, 0), len(self.obs) - 1), 0)
         self._show_props(self.table.currentRow())
+
+    def _clear_sd(self):
+        """Clear semi-diameters of the last evaluation, if they still belong to the
+        system (a structural edit makes them stale until it is re-evaluated)."""
+        d = self.design
+        csd = d.perf.get("clear_sd") if isinstance(d.perf, dict) else None
+        if csd is None or len(csd) != len(d.problem.system.surfaces):
+            return None
+        return csd
 
     def selected_surface(self):
         r = self.table.currentRow()
@@ -182,7 +195,7 @@ class ObjectEditor(QtWidgets.QWidget):
                 i_, k_, j_, kj_, a_, b_ = pk
                 picked[(i_, k_)] = f"= {a_:g} × {OB.param_label(d.problem.system, P, j_, kj_)}" + (
                     f" + {b_:g}" if b_ else "")
-        csd = d.perf.get("clear_sd") if isinstance(d.perf, dict) else None
+        csd = self._clear_sd()
         nums = ", ".join(str(i + 1) for i in o.surfaces)
         self.props_label.setText(f"{o.kind} {o.label} (surface{'s' if o.last > o.first else ''} "
                                  f"{nums} in solves): double-click a solve cell for an equation")
@@ -261,6 +274,9 @@ class ObjectEditor(QtWidgets.QWidget):
             add("aperture aim x [mm]", "num", (o.first, "sx"), f"{float(P[o.first]['sx']):g}")
             add("aperture aim y [mm]", "num", (o.first, "sy"), f"{float(P[o.first]['sy']):g}")
             sd_rows(o.first, "")
+        elif o.kind == "dummy" and S[o.first].interact == "refract":  # a surface in air
+            surface_rows(o.first, "")
+            add("medium after", "glass", o.first, S[o.first].material or "air")
         elif o.kind in ("dummy", "image"):
             sd_rows(o.first, "")
         elif o.kind == "screen":
@@ -405,7 +421,9 @@ class ObjectEditor(QtWidgets.QWidget):
     def _set_glass(self, i, text):
         from ..engine import materials as M
 
-        if "/" in text:
+        if text.strip().lower() in M.AIR:
+            prob, prm = self._replace(i, material="air")
+        elif "/" in text:
             nd, vd = (float(x) for x in text.split("/"))
             prob, prm = self._replace(i, material="model")
             prm["s"][i]["nd"], prm["s"][i]["vd"] = jnp.asarray(nd), jnp.asarray(vd)
@@ -425,17 +443,81 @@ class ObjectEditor(QtWidgets.QWidget):
             return self.show_design(d)
         self._commit(prob, prm, free, keep=r)
 
-    def _add(self, kind):
+    def _add_dialog(self):
+        """Add element: a lens, a mirror or a single surface, before or after the
+        selected object."""
+        if self.design is None or not self.obs:
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Add element")
+        f = QtWidgets.QFormLayout(dlg)
+        kind = QtWidgets.QComboBox()
+        for text, key in ELEMENTS:
+            kind.addItem(text, key)
+        where = QtWidgets.QComboBox()
+        where.addItem("after the selected object", "after")
+        where.addItem("before the selected object", "before")
+        r = self.table.currentRow()
+        if 0 <= r < len(self.obs) and self.obs[r].kind == "image":
+            where.setCurrentIndex(1)
+        glass = QtWidgets.QLineEdit("N-BK7")
+        glass.setToolTip("catalog glass, or n_d/V_d for a model glass")
+        thick = QtWidgets.QDoubleSpinBox()
+        thick.setRange(0.0, 1e4)
+        thick.setDecimals(3)
+        thick.setValue(4.0)
+        thick.setSuffix(" mm")
+        f.addRow("element", kind)
+        f.addRow("insert", where)
+        f.addRow("lens glass", glass)
+        f.addRow("lens thickness", thick)
+        kind.currentIndexChanged.connect(
+            lambda _: [w.setEnabled(kind.currentData() == "lens") for w in (glass, thick)])
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
+                                        QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        f.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        try:
+            self.add_element(kind.currentData(), where.currentData(), glass.text().strip(),
+                             thick.value())
+        except (ValueError, KeyError) as e:
+            QtWidgets.QMessageBox.warning(self, "Add element", str(e).strip("'\""))
+
+    def add_element(self, kind, where="after", material="N-BK7", thickness=4.0):
+        """Insert a lens, mirror or surface before / after the selected object (after
+        the image means before it).  `material`: a catalog glass or "n_d/V_d".  Raises
+        ValueError / KeyError (unknown glass) without changing the design."""
         d = self.design
         r = self.table.currentRow()
-        if r < 0 or r >= len(self.obs) - 1:
-            r = len(self.obs) - 2  # before the image
-        try:
-            prob, prm, free = OB.add_object(d.problem, d.params, d.free, r, kind)
-        except ValueError as e:
-            QtWidgets.QMessageBox.warning(self, "Objects", str(e))
-            return
-        self._commit(prob, prm, free, keep=r + 1)
+        if not (0 <= r < len(self.obs)):
+            r = len(self.obs) - 1  # nothing selected: before the image
+        image = self.obs[r].kind == "image"
+        after = r - 1 if where == "before" or image else r  # -1: in front of everything
+        kw = {}
+        if kind == "lens":
+            from ..engine import materials as M
+
+            kw["thickness"] = thickness
+            if "/" not in material:
+                kw["material"] = M.resolve_name(material) if material else "N-BK7"
+        prob, prm, free = OB.add_object(d.problem, d.params, d.free, after, kind, **kw)
+        new = after + 1
+        if kind == "lens" and "/" in material:  # a model glass
+            nd, vd = (float(x) for x in material.split("/"))
+            i = OB.objects(prob.system, prm["s"])[new].first
+            prob, prm = self._model_glass(prob, prm, i, nd, vd)
+        self._commit(prob, prm, free, keep=new)
+
+    def _model_glass(self, prob, prm, i, nd, vd):
+        from ..engine.design import replace_surface
+
+        s = dataclasses.replace(prob.system.surfaces[i], material="model")
+        prob, prm = replace_surface(prob, prm, i, s)
+        prm["s"][i]["nd"], prm["s"][i]["vd"] = jnp.asarray(nd), jnp.asarray(vd)
+        return prob, prm
 
     def _remove(self):
         d = self.design

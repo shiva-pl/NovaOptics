@@ -88,6 +88,9 @@ Patterns that hold across the engine:
     travelling backwards between acting surfaces, see `trace.trace_ray`) cost
     `merit.MISS` each, exactly once: in the performance block if there is one, else
     in `merit._config_residuals` (built-in merit, or operand rows only).
+    Operand rows also charge MISS for the rays they trace: use the `Context` tracing
+    helpers, `ctx.vmap` (never `jax.vmap`) around them, and `ctx.note_failures(ok)`
+    for rays traced with `trace_ray` / `bundle` directly.
   - Compiled programs keyed by a `Problem` also include `Problem.cache_stamp()` (the
     merit script's path, mtime and size), so an edited script recompiles.
 - **Tracing.**

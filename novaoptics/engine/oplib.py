@@ -62,7 +62,7 @@ def cwpv(ctx, op):
     for k in range(ctx.n_configs()):
         c = ctx.in_config(k)
         wls, ws = c.config_wavelengths()
-        y = sum(w * jax.vmap(lambda f, wl=wl: c.centroid(f, wl, surface)[axis])(fields)
+        y = sum(w * c.vmap(lambda f, wl=wl: c.centroid(f, wl, surface)[axis], fields)
                 for wl, w in zip(wls, ws))
         per_config.append(y)
     y = jnp.stack(per_config)  # [configuration, field]
@@ -384,7 +384,7 @@ def wfno(ctx, op):
     th = jnp.arange(16) * 2 * jnp.pi / 16
     chief = ctx.ray(f0, wl, 0.0, 0.0)
     d0 = chief["dir"]
-    dirs = jax.vmap(lambda a: ctx.ray(f0, wl, jnp.cos(a), jnp.sin(a))["dir"])(th)
+    dirs = ctx.vmap(lambda a: ctx.ray(f0, wl, jnp.cos(a), jnp.sin(a))["dir"], th)
     sinU = jnp.sqrt(jnp.maximum(1.0 - (dirs @ d0) ** 2, 0.0))
     return 1.0 / (2.0 * chief["n_img"] * jnp.mean(sinU))
 

@@ -290,6 +290,10 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ construction
     def _build_menu(self):
         m = self.menuBar().addMenu("&File")
+        a = m.addAction("&New empty design", self.new_design)
+        a.setShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.New))
+        a.setToolTip("a design from scratch: object at infinity, stop and image; add "
+                     "elements in the Layout tab")
         a = m.addAction("&Open designs…", self.open_designs)
         a.setShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Open))
         a = m.addAction("&Save designs…", self.save_designs)
@@ -348,9 +352,18 @@ class MainWindow(QtWidgets.QMainWindow):
         sv = QtWidgets.QVBoxLayout(self.start_panel)
         note = QtWidgets.QLabel("How a new design is started from the specification (left): "
                                 "phase-first (ideal phase screens morphed into glass) or a "
-                                "conventional multi-start.  Run with Run (Ctrl+R).")
+                                "conventional multi-start.  Run with Run (Ctrl+R).  Or start "
+                                "from scratch: an empty design (object at infinity, stop, "
+                                "image) whose elements you add in the Layout tab.  Existing "
+                                "designs are opened or imported from the File menu.")
         note.setWordWrap(True)
         sv.addWidget(note)
+        row = QtWidgets.QHBoxLayout()
+        self.new_btn = QtWidgets.QPushButton("New empty design (Ctrl+N)")
+        self.new_btn.clicked.connect(lambda: self.new_design())
+        row.addWidget(self.new_btn)
+        row.addStretch(1)
+        sv.addLayout(row)
         g = QtWidgets.QGroupBox("Workflow")
         f = QtWidgets.QVBoxLayout(g)
         self.wf_phase = QtWidgets.QRadioButton("Phase-first (no starting design)")
@@ -1353,6 +1366,24 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bridge.merit_values.emit(d, res)
 
         threading.Thread(target=job, daemon=True, name="novaoptics-merit").start()
+
+    def new_design(self):
+        """An empty design from scratch (File > New empty design): the specification
+        panel's aperture, fields and spectrum, the stop and the image surface."""
+        opts = self.options()
+        n = 1 + sum(1 for d in self.designs if d.note == "new empty design")
+        d = R.engine_empty(R.engine_spec(opts.spec()), name=f"new design {n}")
+        d.catalog = opts.catalog
+        try:
+            R.evaluate_engine(d)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.critical(self, "NovaOptics", f"Cannot create a design:\n{e}")
+            return None
+        self.add_design(d)
+        self.tabs.setCurrentWidget(self.layout_tab)
+        self.status.setText("New empty design: select the stop or the image and use "
+                            "Add element to build it")
+        return d
 
     def import_zmx(self, path=None):
         if not path:

@@ -216,10 +216,10 @@ corrected):
   the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
   docstrings are current.
 
-Not covered by the fixes: operand rows that trace their own rays (REAY, CENY, ...)
-still don't read `ok`. With a performance block or the built-in merit present, a
-failed ray is penalized anyway, but only on that block's own pupil and field
-sampling.
+Operand rows that trace rays (REAY, CENY, WFNO, CWPV, DMLT, RING, ...) charge MISS
+for their failed rays too (`operands.Context` records them; one extra residual holds
+their weighted sum): `tests/test_meritfn.py::test_operands_penalize_their_failed_rays`.
+The rule for new operands is in README *Merit functions*.
 
 ---
 

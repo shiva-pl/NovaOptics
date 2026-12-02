@@ -18,6 +18,18 @@ editor); a file only needs
 
     from novaoptics.engine.operands import operand
 
+**Failed rays.**  An operand that traces rays must let the merit know when one fails
+(misses a surface, is totally reflected, travels backwards: `ok` False), so that a
+step breaking the system is never accepted.  The tracing helpers of the context
+(`ray`, `image_xy`, `centroid`, `cos_incidence`, `clear_semi_diameters`,
+`paraxial_focus`) record their failed rays themselves; each failed ray adds a MISS
+residual to the row.  Two rules follow:
+
+* vmap the helpers with `ctx.vmap(fn, *args)`, not `jax.vmap` (which would leak the
+  record out of its trace: an UnexpectedTracerError);
+* rays traced without the helpers (`trace_ray`, `bundle`) are reported with
+  `ctx.note_failures(ok)`.
+
 Rows whose operand has no definition stay in the merit function, inactive, so that a
 Zemax merit function can be imported first and its operands defined later.  `OPDX`
 (wavefront error referenced to the centroid, i.e. piston and tilt removed) is built in
@@ -112,7 +124,7 @@ class Context:
     """
 
     def __init__(self, surfs, system, spec, config, values, problem, params=None,
-                 lookup=None, cache=None, primary=None):
+                 lookup=None, cache=None, primary=None, fails=None):
         self.surfs, self.system, self.spec, self.config = surfs, system, spec, config
         self.values, self.problem, self.params = values, problem, params
         self._lookup = lookup
@@ -120,6 +132,47 @@ class Context:
         # that they are traced once per configuration
         self.cache = {} if cache is None else cache
         self._primary = primary  # primary wavelength (when config is not a Python int)
+        # counts of failed rays traced for the current row (shared with in_config)
+        self._fails = [] if fails is None else fails
+
+    # ---------------------------------------------------------------- failed rays
+    def note_failures(self, ok):
+        """Record the rays `ok` flags as failed (False); returns `ok`.  The tracing
+        helpers call it; call it for rays you trace yourself (trace_ray, bundle)."""
+        self._fails.append(jnp.sum(~jnp.asarray(ok, bool)).astype(float))
+        return ok
+
+    def failures(self):
+        """Number of failed rays recorded since the row started."""
+        return sum(self._fails, jnp.zeros(()))
+
+    def vmap(self, fn, *args):
+        """jax.vmap(fn)(*args) for functions that use the tracing helpers: their failed
+        rays are recorded here (a plain jax.vmap would leak the record out of its
+        trace)."""
+        saved = list(self._fails)
+
+        def inner(*a):
+            del self._fails[:]
+            out = fn(*a)
+            return out, self.failures()
+
+        try:
+            out, n = jax.vmap(inner)(*args)
+        finally:
+            self._fails[:] = saved
+        self._fails.append(jnp.sum(n))
+        return out
+
+    def run_row(self, fn, *args):
+        """(fn(*args), failed rays it traced): one row's value and its failures."""
+        del self._fails[:]
+        try:
+            out = fn(*args)
+            return out, self.failures()
+        except jax.errors.UnexpectedTracerError as e:
+            raise RuntimeError("an operand vmaps the context's tracing helpers with "
+                               "jax.vmap: use ctx.vmap (see operands.py)") from e
 
     def epd(self):
         """Entrance pupil diameter (from the stop size if the aperture floats with it)."""
@@ -132,7 +185,8 @@ class Context:
         from .merit import config_surfaces
 
         return Context(config_surfaces(self.params, self.problem, k), self.system, self.spec,
-                       k, self.values, self.problem, self.params, self._lookup, self.cache)
+                       k, self.values, self.problem, self.params, self._lookup, self.cache,
+                       fails=self._fails)
 
     def config_wavelengths(self):
         """(wavelengths, weights) this configuration evaluates (its own, or the design's)."""
@@ -178,7 +232,9 @@ class Context:
 
         xy = aim_chief(self.surfs, self.system, field_deg, wl)
         o, d = launch(xy, field_deg, px, py, self.epd(), self.system)
-        return trace_ray(self.surfs, self.system, wl, o, d)
+        r = trace_ray(self.surfs, self.system, wl, o, d)
+        self.note_failures(r["ok"])
+        return r
 
     def image_xy(self, field_deg, wl, px, py, surface=-1):
         return self.ray(field_deg, wl, px, py)["local"][surface, :2]
@@ -195,9 +251,11 @@ class Context:
 
         def one(a, b):
             o, d = launch(xy, field_deg, a, b, self.epd(), self.system)
-            return trace_ray(self.surfs, self.system, wl, o, d, fr)["local"][surface, :2]
+            r = trace_ray(self.surfs, self.system, wl, o, d, fr)
+            return r["local"][surface, :2], r["ok"]
 
-        pts = jax.vmap(one)(px, py)
+        pts, ok = jax.vmap(one)(px, py)
+        self.note_failures(ok)
         return jnp.sum(pts * wt[:, None], 0) / jnp.sum(wt)
 
     def surface(self, k):
@@ -230,15 +288,19 @@ class Context:
 
                 def one(pp):
                     o, d = launch(xy, f, pp[0], pp[1], self.epd(), self.system)
-                    return jnp.linalg.norm(
-                        trace_ray(self.surfs, self.system, w, o, d, fr)["local"][:, :2], axis=1)
+                    r = trace_ray(self.surfs, self.system, w, o, d, fr)
+                    return jnp.linalg.norm(r["local"][:, :2], axis=1), r["ok"]
 
-                return jnp.max(jax.vmap(one)(pupil), 0)
+                h, ok = jax.vmap(one)(pupil)
+                return jnp.max(h, 0), ok
 
-            h = jnp.max(jax.vmap(per_field)(jnp.asarray(self.spec.fields, float)), 0)
+            h, ok = jax.vmap(per_field)(jnp.asarray(self.spec.fields, float))
             fixed = jnp.stack([p["sd"] for p in self.surfs])
-            self.cache[key] = jnp.where(fixed > 0, fixed, h)
-        return self.cache[key]
+            self.cache[key] = (jnp.where(fixed > 0, fixed, jnp.max(h, 0)),
+                               jnp.sum(~ok).astype(float))
+        sd, n = self.cache[key]
+        self._fails.append(n)
+        return sd
 
     def clear_semi_diameter(self, i, wl=None):
         """Semi-diameter of engine surface i (see clear_semi_diameters)."""
@@ -272,6 +334,7 @@ class Context:
         o, d = launch(jnp.zeros(2), jnp.zeros(2), 0.0, 2 * h / self.spec.epd, self.spec.epd,
                       self.system)
         r = trace_ray(self.surfs, self.system, wl, o, d)
+        self.note_failures(r["ok"])
         dl = R.T @ r["dir"]
         y = r["local"][-1, 1]
         return -y * dl[2] / dl[1]

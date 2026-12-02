@@ -436,6 +436,12 @@ def _opdx_layout(problem, evals):
 
 def evaluation_values(params, problem, spec):
     """Value of every evaluation (see `evaluations`; NaN for undefined operands)."""
+    return _evaluate(params, problem, spec)[0]
+
+
+def _evaluate(params, problem, spec):
+    """(value, failed rays) of every evaluation: the rays an evaluation traced that
+    failed (operands.Context records them; each costs MISS in the residuals)."""
     from . import merit as EM
     from .trace import bundle
 
@@ -443,6 +449,7 @@ def evaluation_values(params, problem, spec):
     evals = evaluations(problem)
     n = len(evals)
     v = jnp.full(n, jnp.nan)
+    nf = jnp.zeros(n)
     ids = {}
     for e, (r, c) in enumerate(evals):
         ids.setdefault(ops[r].row, {})[c] = e
@@ -471,11 +478,13 @@ def evaluation_values(params, problem, spec):
         def per_field(h, px_f, py_f, w_f):
             b = bundle(surfs, problem.system, spec, ctx.field_angles(h[0], h[1]), wl, px_f, py_f,
                        ref_wl=wl)
-            return _remove_reference(b["opd"] / (wl * 1e-3), w_f, px_f, py_f, "centroid")
+            return (_remove_reference(b["opd"] / (wl * 1e-3), w_f, px_f, py_f, "centroid"),
+                    b["ok"])
 
-        opd = jax.vmap(per_field)(jnp.asarray(hxy), px, py, w)
+        opd, ok = jax.vmap(per_field)(jnp.asarray(hxy), px, py, w)
         keep = rows.ravel() >= 0
         v = v.at[rows.ravel()[keep]].set(opd.ravel()[keep])
+        nf = nf.at[rows.ravel()[keep]].set(jnp.where(ok, 0.0, 1.0).ravel()[keep])
     # registered operands: evaluations of the same operand in one vmapped batch (over
     # their rows and, when the configurations share their structure, over the
     # configurations) when the definition is written with array operations; the rest one
@@ -501,24 +510,26 @@ def evaluation_values(params, problem, spec):
             if len(set(cs)) == 1:
                 ctx = context(cs[0], v)
                 ctx.cache = dict(cache)  # what the batch computes stays in the batch
-                vals = jax.vmap(lambda a, b, d: jnp.asarray(
-                    fn(ctx, OPS.OpView(ops[rs[0]], a, b, d, config=cs[0])), float))(*args)
+                vals, fails = jax.vmap(lambda a, b, d: ctx.run_row(lambda: jnp.asarray(
+                    fn(ctx, OPS.OpView(ops[rs[0]], a, b, d, config=cs[0])), float)))(*args)
             else:
-                vals = _across_configs(params, problem, spec, fn, ops[rs[0]], cs, args, v,
-                                       lookup)
+                vals, fails = _across_configs(params, problem, spec, fn, ops[rs[0]], cs, args,
+                                              v, lookup)
         except (jax.errors.ConcretizationTypeError, jax.errors.TracerIntegerConversionError,
                 jax.errors.TracerBoolConversionError, TypeError, IndexError, KeyError):
             _UNBATCHABLE.add(name)  # needs Python values: evaluated one by one
             single += es
             continue
         v = v.at[jnp.asarray(es)].set(vals)
+        nf = nf.at[jnp.asarray(es)].set(fails)
     for e in sorted(single):
         r, c = evals[e]
         op = ops[r]
         ctx = context(c, v)
-        v = v.at[e].set(jnp.asarray(OPS.REGISTRY[op.name](ctx, OPS.OpView(op, config=c)),
-                                    float))
-    return v
+        val, fails = ctx.run_row(OPS.REGISTRY[op.name], ctx, OPS.OpView(op, config=c))
+        v = v.at[e].set(jnp.asarray(val, float))
+        nf = nf.at[e].set(fails)
+    return v, nf
 
 
 _UNBATCHABLE: set = set()  # operands found to need Python values (not vectorizable)
@@ -540,7 +551,7 @@ def _across_configs(params, problem, spec, fn, op0, cs, args, values, lookup):
             surfs[i][k] = ov_e[EM.key_name(i, k)]
         ctx = OPS.Context(EM.apply_pickups(surfs, problem.pickups), problem.system, spec, None,
                           values, problem, params=params, lookup=lookup, primary=prim_e)
-        return jnp.asarray(fn(ctx, OPS.OpView(op0, a, b, d)), float)
+        return ctx.run_row(lambda: jnp.asarray(fn(ctx, OPS.OpView(op0, a, b, d)), float))
 
     return jax.vmap(one)(ov, prim, *args)
 
@@ -554,12 +565,18 @@ def _targets_weights(problem):
 
 
 def operand_residuals(params, problem, spec):
+    """Weighted errors of the rows, then one residual for the rows' failed rays (MISS
+    per failed ray, weighted by the row's weight), so a step that makes a row's rays
+    fail is rejected, whatever value the row computes from them."""
     if not problem.merit.operands:
         return jnp.zeros(0)
-    v = evaluation_values(params, problem, spec)
+    v, nf = _evaluate(params, problem, spec)
     _, t, w = _targets_weights(problem)
-    r = jnp.sqrt(jnp.abs(w)) * (v - t)
-    return jnp.where(w != 0, r, 0.0)
+    r = jnp.where(w != 0, jnp.sqrt(jnp.abs(w)) * (v - t), 0.0)
+    # one residual with the rows' sum of w (MISS n_failed)^2: failure counts are piecewise
+    # constant (no gradient), so they only have to make the cost of a bad step large
+    miss = jax.lax.stop_gradient(jnp.sum(jnp.where(w != 0, jnp.abs(w) * nf**2, 0.0)))
+    return jnp.concatenate([r, MISS * jnp.sqrt(miss)[None]])
 
 
 def _per_row(problem, ve):
@@ -587,7 +604,8 @@ def merit_value(params, problem, spec):
     """(merit value, row values, row contributions %, performance-block contribution %).
 
     merit = sqrt(sum w (v - t)^2 / sum w) over the performance block's samples and the
-    active rows (as Zemax reports it)."""
+    active rows (as Zemax reports it); a row whose rays fail adds w (MISS n_failed)^2,
+    as in the optimizer's residuals."""
     from . import merit as EM
 
     mf = problem.merit
@@ -596,14 +614,14 @@ def merit_value(params, problem, spec):
     def both(p):
         d = default_residuals(p, problem, spec, cfg, spot=False) if mf.default is not None \
             else jnp.zeros(0)
-        e = evaluation_values(p, problem, spec) if mf.operands else jnp.zeros(0)
-        return d, e
+        e, nf = _evaluate(p, problem, spec) if mf.operands else (jnp.zeros(0), jnp.zeros(0))
+        return d, e, nf
 
     f = EM.compiled("merit value", problem, spec, both)
-    d, ve = (np.asarray(a, float) for a in f(params))
+    d, ve, nf = (np.asarray(a, float) for a in f(params))
     evals, t, w = _targets_weights(problem) if mf.operands else ([], np.zeros(0), np.zeros(0))
     ok = (w != 0) & np.isfinite(ve)
-    sq_e = np.where(ok, w * (ve - t) ** 2, 0.0)
+    sq_e = np.where(ok, w * (ve - t) ** 2, 0.0) + np.where(w != 0, np.abs(w) * (MISS * nf)**2, 0.0)
     sq_d = float(np.sum(d**2))
     W = float(w[ok].sum()) + default_weight(problem, spec)
     total = sq_d + float(sq_e.sum())

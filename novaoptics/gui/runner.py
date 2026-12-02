@@ -403,9 +403,13 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
         except Exception:  # noqa: BLE001 - e.g. afocal
             efl = float("nan")
         chief = np.linalg.norm(np.asarray(ev["chief"])[:, sp.iref], axis=-1)
-        ideal = efl * np.tan(th_r)
-        dist = np.where(np.abs(ideal) > 1e-9, (chief - np.abs(ideal)) /
-                        np.where(np.abs(ideal) > 1e-9, np.abs(ideal), 1), 0.0)
+        if np.isfinite(efl):
+            ideal = np.abs(efl * np.tan(th_r))
+            big = ideal > 1e-9
+            dist = np.where(big, (chief - ideal) / np.where(big, ideal, 1.0), 0.0)
+        else:  # no power yet (an empty design), or afocal: no distortion
+            efl = float("nan")
+            dist = np.full_like(chief, np.nan)
         per.append({"name": conf.name or f"config {c + 1}", "field_deg": coord,
                     "rms_wfe": rep["per_config"][c], "rms_spot_um": spot, "distortion": dist,
                     "efl": efl, "radial_deg": np.degrees(th_r)})
@@ -503,6 +507,34 @@ def engine_from_json(row: dict) -> EngineDesign:
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),
                         row.get("note", ""), row.get("catalog"), free=row.get("free"),
                         stats=row.get("stats") or {})
+
+
+def engine_spec(spec: Spec):
+    """The engine specification (entrance pupil, field angles, spectrum) of the
+    phase-first specification panel's first-order spec."""
+    from ..engine.system import Spec as ESpec
+
+    return ESpec(epd=spec.epd,
+                 fields=tuple((0.0, float(f * spec.half_field_deg)) for f in spec.field_fracs),
+                 wavelengths=tuple(spec.wavelengths), wl_weights=tuple(spec.wl_weights),
+                 field_weights=tuple(spec.field_weights))
+
+
+def engine_empty(spec=None, name="new design", image_distance=50.0) -> EngineDesign:
+    """A design from scratch: the object at infinity, the aperture stop and the image
+    surface `image_distance` behind it, nothing else.  Elements are added as objects
+    (objects.add_object); there are no focal-length targets until the user sets them."""
+    from ..engine import merit as EM
+    from ..engine.system import Builder
+    from ..engine.system import Spec as ESpec
+
+    b = Builder()
+    b.stop(t=float(image_distance), label="stop")
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system)
+    return EngineDesign(name, prob, EM.make_params(prm, prob), spec or ESpec(),
+                        note="new empty design")
 
 
 def engine_from_zmx(path, mf_path=None) -> EngineDesign:

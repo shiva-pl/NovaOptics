@@ -50,6 +50,7 @@ def _ring(ctx, op):
     px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(8, 16))
     f = ctx.field(op.data[0] if op.data[0] else 1)
     b = bundle(ctx.surfs, ctx.system, ctx.spec, f, ctx.wavelength(op.i2), px, py)
+    ctx.note_failures(b["ok"])  # rays traced without the context's helpers
     sr, st, mean = ring_coordinates(b["img"][None], b["chief_ref_img"][None], px, py, wt)
     return sr, mean, wt
 

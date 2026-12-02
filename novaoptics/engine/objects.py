@@ -252,23 +252,42 @@ def _splice(problem, params, free, at, remove, new_surfaces, new_params):
 
 def add_object(problem, params, free, after, kind="lens", gap=None, thickness=4.0,
                material="N-BK7", label=""):
-    """Insert a lens or a mirror after object `after` (index into objects()).  The space
-    after `after` is shared: the new object sits in its middle (a lens), or at its
-    distance (a mirror, which folds the beam: the objects after it follow the
-    reflected axis)."""
+    """Insert an element after object `after` (index into objects(); -1: in front of
+    the first object).  The space after `after` is shared:
+
+    lens      two surfaces in its middle (`thickness` of `material`);
+    surface   one flat surface in air in its middle (a dummy until it is given a
+              medium after it, a curvature with a medium, or a phase);
+    mirror    at its distance (it folds the beam: the objects after it follow the
+              reflected axis).
+
+    In front of the first object the element is placed `gap` (default 10 mm) before
+    it."""
     obs = objects(problem.system, params["s"])
-    o = obs[after]
-    if o.kind == "image":
-        raise ValueError("nothing can follow the image")
-    gs = o.gap_surface
-    g0 = float(params["s"][gs]["t"])
+    front = after < 0
+    if front:  # the element's own gap: the distance to what was the first object
+        gs, g0 = -1, 0.0
+        gap = 10.0 if gap is None else gap
+    else:
+        o = obs[after]
+        if o.kind == "image":
+            raise ValueError("nothing can follow the image")
+        gs = o.gap_surface
+        g0 = float(params["s"][gs]["t"])
     if kind == "lens":
         g = g0 if gap is None else gap
-        half = max((g - thickness) / 2, 0.5)
-        front = Surface(material=material, label=f"{label or 'new'} front")
+        half = gap if front else max((g - thickness) / 2, 0.5)
+        front_s = Surface(material=material, label=f"{label or 'new'} front")
         rear = Surface(label=f"{label or 'new'} rear")
-        new = [front, rear]
-        vals = [surface_params(front, t=thickness), surface_params(rear, t=half)]
+        new = [front_s, rear]
+        vals = [surface_params(front_s, t=thickness), surface_params(rear, t=half)]
+        prev_gap = half
+    elif kind == "surface":
+        g = g0 if gap is None else gap
+        half = gap if front else g / 2
+        surf = Surface(label=label or "surface")
+        new = [surf]
+        vals = [surface_params(surf, t=half)]
         prev_gap = half
     elif kind == "mirror":
         at_pose = gs + 1
@@ -282,7 +301,8 @@ def add_object(problem, params, free, after, kind="lens", gap=None, thickness=4.
     else:
         raise ValueError(f"cannot add a {kind!r}")
     prob, P, fs = _splice(problem, params, free, gs + 1, 0, new, vals)
-    P["s"][gs]["t"] = np.asarray(prev_gap)
+    if not front:
+        P["s"][gs]["t"] = np.asarray(prev_gap)
     return prob, P, fs
 
 
