@@ -91,9 +91,24 @@ class Problem:
     morphing: tuple = ()
     # a MeritFunction (meritfn.py) replacing the default residuals, or None
     merit: object = None
-    # pickup solves ((surface, key, from surface, from key, scale, offset), ...):
-    # value = scale * source + offset, applied in every configuration
+    # solves, applied in every configuration (apply_pickups):
+    #   (surface, key, from surface, from key, scale, offset): scale * source + offset
+    #   (surface, key, expression): an equation such as "-2 * R(5) + 3" (solve_value)
     pickups: tuple = ()
+
+    def cache_stamp(self):
+        """What compiled programs depend on beyond this (hashable) problem: the version
+        of the merit script, whose file can change while its path stays the same.
+        merit.compiled and optimize._compiled include it in their cache keys."""
+        dm = getattr(self.merit, "default", None)
+        if dm is None or dm.target != "script" or not dm.script:
+            return None
+        from .meritscript import stamp
+
+        return stamp(dm.script)
+
+
+MISS = 1e3  # residual of a ray that fails (sqrt-weighted like the image samples)
 
 
 def key_name(i, k):
@@ -212,13 +227,14 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
     def per_field(f):
         def per_wl(wl):
             b = bundle(surfs, system, spec, f, wl, px, py, ref_wl=wl if own_ref else ref)
-            return b["opd"], b["img"], b["chief_ref_img"], b["local"], b["chief_img"]
+            return (b["opd"], b["img"], b["chief_ref_img"], b["local"], b["chief_img"],
+                    b["ok"])
 
         return jax.vmap(per_wl)(wls)
 
-    opd, img, ref_img, local, chief = jax.vmap(per_field)(fields)
+    opd, img, ref_img, local, chief, ok = jax.vmap(per_field)(fields)
     return {"opd": opd, "img": img, "ref_img": ref_img[:, 0], "local": local,
-            "chief": chief, "wt": wt}
+            "chief": chief, "ok": ok, "wt": wt}
 
 
 def config_data(spec: Spec, conf: Config, targets: Targets):
@@ -281,11 +297,12 @@ def _any_efl(problem):
 
 
 def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_efl,
-                      image=True, first=True, mech=True):
+                      image=True, first=True, mech=True, miss=True):
     """Residuals of one configuration; `data` holds its wavelengths, fields, weights and
     focal-length target as arrays (see config_data).  `image`, `first`, `mech` switch
     the image-quality, first-order and mechanics / glass / phase blocks (a merit
-    function supplies its own image quality)."""
+    function supplies its own image quality); `miss` the MISS penalty for failed rays
+    (a merit function's performance block has its own)."""
     from .trace import sag
 
     system, targets = problem.system, problem.targets
@@ -302,6 +319,8 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     eps = (ev["img"] - ev["ref_img"][:, None, None, :]) / scale
     r_spot = (jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps).ravel()
     out = [r_wfe, r_spot] if image else []
+    if miss:  # rays that miss a surface, are totally reflected or travel backwards
+        out.append((jnp.where(ev["ok"], 0.0, MISS) * w).ravel())
 
     if any_efl and first:  # (configurations without a target get zero residuals)
         efl = focal_length(surfs, system, spec, wl_um=data["ref"])
@@ -399,16 +418,19 @@ def residuals(params, problem: Problem, spec: Spec, cfg):
     Configurations of the same structure are evaluated as one batch (vmap), so the
     compiled program does not grow with their number."""
     mf = problem.merit
-    blocks = dict(image=True, first=True, mech=True)
+    blocks = dict(image=True, first=True, mech=True, miss=True)
     extra = []
     if mf is not None:
         from . import meritfn as MF
 
-        blocks = dict(image=False, first=mf.first_order, mech=mf.constraints)
+        # failed rays are penalized once: by the performance block if there is one,
+        # else here (also when the merit is operands only)
+        blocks = dict(image=False, first=mf.first_order, mech=mf.constraints,
+                      miss=mf.default is None)
         if mf.default is not None:
             extra.append(MF.default_residuals(params, problem, spec, cfg))
         extra.append(MF.operand_residuals(params, problem, spec))
-        if not (mf.first_order or mf.constraints):
+        if not any(blocks.values()):
             return jnp.concatenate(extra)
     b = _batch(problem, spec)
     any_efl = _any_efl(problem)
@@ -427,17 +449,25 @@ def residuals(params, problem: Problem, spec: Spec, cfg):
     return jnp.concatenate(out + extra)
 
 
-_JIT: OrderedDict = OrderedDict()  # (name, problem, spec) -> compiled helper, LRU
+_JIT: OrderedDict = OrderedDict()  # (name, problem, spec, stamp) -> compiled helper, LRU
 _JIT_LOCK = threading.Lock()
 
 
+def cache_stamp(problem):
+    """Problem.cache_stamp() of a Problem; None for anything else (a System, a Layout)."""
+    f = getattr(problem, "cache_stamp", None)
+    return f() if callable(f) else None
+
+
 def compiled(name, problem, spec, fn):
-    """fn(params) compiled once per (name, problem, spec).  Eager evaluation would
-    compile every primitive separately into JAX's own caches, which grow without bound
-    (each program holds memory mappings; a long design session ran out of them)."""
+    """fn(params) compiled once per (name, problem, spec) and version of the problem's
+    merit script (Problem.cache_stamp; `problem` may also be a bare System).  Eager
+    evaluation would compile every primitive separately into JAX's own caches, which
+    grow without bound (each program holds memory mappings; a long design session ran
+    out of them)."""
     from ..optimize import memory_pressure, register_cache, release_memory
 
-    key = (name, problem, spec)
+    key = (name, problem, spec, cache_stamp(problem))
     with _JIT_LOCK:
         if key in _JIT:
             _JIT.move_to_end(key)

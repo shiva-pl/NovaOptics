@@ -121,6 +121,40 @@ def test_dummies_are_not_variables_and_misses_are_penalized():
     assert np.sum(bad**2) - np.sum(ok**2) > 1e5  # MISS per failed ray (weighted)
 
 
+def test_built_in_merit_penalizes_failed_rays():
+    """Without a performance block (no merit function, or operands only) a ray that
+    misses a surface still costs MISS, so the optimizer rejects steps that break the
+    system."""
+    import dataclasses
+
+    from novaoptics.engine import Spec
+
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=1 / 40.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 200.0, t=40.0)
+    b.image()
+    system, prm = b.build()
+    spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    cfg = EM.make_cfg()
+    only_ops = MF.MeritFunction(operands=(MF.Operand("EFFL", None, 0, 1, target=50.0),),
+                                constraints=False, first_order=False)
+    with_block = MF.MeritFunction(default=MF.DefaultMerit(spot=False), constraints=False,
+                                  first_order=False)
+    for merit in (None, only_ops, with_block):
+        prob = EM.Problem(system, (EM.Config(),), merit=merit)
+        P = EM.make_params([dict(d) for d in prm], prob)
+        good = np.asarray(EM.residuals(P, prob, spec, cfg))
+        P["s"][1]["c"] = np.asarray(1.0)  # a 1 mm radius: the 8 mm beam misses it
+        bad = np.asarray(EM.residuals(P, prob, spec, cfg))
+        assert np.all(np.isfinite(bad))
+        assert np.sum(bad**2) - np.sum(good**2) > 1e5, merit
+        if merit is with_block:  # penalized once, by the performance block
+            plain = np.asarray(MF.default_residuals(P, prob, spec, cfg))
+            assert np.sum(bad**2) == pytest.approx(np.sum(plain**2) + np.sum(
+                np.asarray(MF.operand_residuals(P, prob, spec))**2), rel=1e-9)
+
+
 def _zemax_style():
     """stop, dummy, an explicit break, a mirror (Zemax style: negative distance after),
     the image."""

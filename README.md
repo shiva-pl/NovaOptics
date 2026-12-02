@@ -582,13 +582,22 @@ settings instead of thousands of rows.
 * The built-in thickness / air-space / glass-map constraints and the design's
   focal-length targets, each switchable.
 
+A ray that fails (misses a surface, is totally reflected, or travels backwards between
+two surfaces that act on it) adds a large residual (`MISS` = 1000 per ray, weighted
+like the image samples), so the optimizer never accepts a step that breaks the system.
+The performance block charges it; without a block (operand rows only, or no merit
+function: the built-in design merit), the built-in merit does, on its own sampling of
+every configuration.
+
 The merit value is sqrt(Σ w (v − t)² / Σ w) over the block's samples and the rows, as
 Zemax reports it. The merit function is saved with the design and can be saved and
 opened on its own (`.merit.json`).
 
 **Operands** are Python functions. The standard ones are built in (`engine/oplib.py`):
-EFFL, AXCL, CENX/CENY, RAIN, MAXX/MINN/DIFF, the mechanical bounds CTGT/CTLT,
-MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT/DMGT, and **CWPV**, the centroid wander across
+EFFL, AXCL, CENX/CENY, RAIN, MAXX/MINN/DIFF, OPLT/OPGT, the mechanical bounds CTGT/CTLT,
+MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT/DMGT, real-ray data REAX/REAY (local) and
+RAGY/RAGZ (global), TOTR (total track), WFNO (working F-number), AMAG (angular
+magnification), and **CWPV**, the centroid wander across
 the configurations: for every field, the image centroid in each configuration (at its
 own wavelengths) minus its mean over the configurations, and the peak-to-valley of these
 deviations over all fields. CWPV needs no rows to work on.
@@ -617,7 +626,9 @@ configuration and wavelength the block evaluates, with the traced rays of all fi
 (image coordinates, chief ray, OPD, pupil coordinates and weights, the whole bundle) and
 the parameters entered next to the script (`name=value, …`), and returns weighted
 residuals (inside JAX: use `jax.numpy`). Failed rays are penalized as for the point
-focus. The editor offers the built-in scripts (`novaoptics/engine/merits/`) or any file:
+focus. Editing the script takes effect at the next evaluation or optimization: the
+compiled merit programs are keyed by the script's version (path, modification time
+and size), not only by its path. The editor offers the built-in scripts (`novaoptics/engine/merits/`) or any file:
 
 ```python
 import jax.numpy as jnp
@@ -850,8 +861,8 @@ written); solves are equations, e.g. `R = -2 * R(5) + 3` or `t = 0.5 * t(4) + 2`
 (surfaces numbered as in Zemax, renumbered when objects are added or removed): a table of the lenses,
 mirrors, the stop and the image, and the selected object's parameters (radii, conics,
 shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
-the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup:
-scale × another parameter + offset). *Add lens* / *Add mirror* insert an object after
+the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup,
+scale × another parameter + offset, or an equation as above). *Add lens* / *Add mirror* insert an object after
 the selected one (a lens splits the space, a mirror folds the beam); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
 **System** tab holds the specification (aperture: entrance pupil or stop size, fields,
@@ -899,7 +910,8 @@ novaoptics/
                    configuration), design.py (add element, cement, materialize,
                    dematerialize, glass snap, per-wavelength focus), zmx.py,
                    meritfn.py (merit functions, Zemax operands), operands.py (registry),
-                   oplib.py (standard operands), quadrature.py (pupil, field, spectrum),
+                   oplib.py (standard operands), meritscript.py (user merit scripts),
+                   merits/ (built-in merit scripts, e.g. ring_focus), quadrature.py (pupil, field, spectrum),
                    rs.py (Rayleigh-Sommerfeld PSF), objects.py (native objects:
                    placement, add / remove, vary flags, solves)
   polar.py         polar <-> cartesian image resampling
@@ -928,18 +940,24 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
 
 ## Limitations and next steps
 
-* **Model scope.** Rotationally symmetric systems, object at infinity, spherical
-  surfaces with optional even aspheres on rear surfaces. There is no vignetting,
-  ghost or tolerance analysis yet. Glasses come from AGF catalogs (SCHOTT preferred
-  by default, more on request); refractiveindex.info data is not wired in yet. Ray-data
-  operands beyond centroids and RAIN (REAY, TRAY, …) are not defined yet.
+* **Pipeline scope.** The phase-first pipeline (the element model) designs
+  rotationally symmetric refracting systems: spherical surfaces with optional even
+  aspheres on rear surfaces. Mirrors, folds, off-axis and tilted systems, gratings and
+  multi-configuration designs are handled by the surface engine, by optimizing from a
+  starting design rather than by the pipeline.
+* **Engine scope.** Objects at infinity only (angle fields; no object heights or
+  object-space NA). There is no vignetting analysis beyond flagging failed rays, and
+  no ghost or tolerance analysis. .zmx export writes a single configuration.
+* **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);
+  refractiveindex.info data is not wired in yet.
 * **Pupil.** Chief-ray aiming is exact, but the pupil grid is a circle on the
   incoming beam, so pupil aberrations are not modelled.
 * **Phase-space ranking is blind to "sphere-friendliness".** The best aspheric
   architecture need not be the best all-spherical one. Ranking architectures by
   their materialized (not just phase-space) merit is the obvious fix.
-* **Toward diffraction.** The rays already carry their local wavefront through AD.
-  Gaussian-beamlet launching from those rays is the natural route to PSF/MTF near
-  focus.
+* **Toward diffraction.** The FFT and Rayleigh–Sommerfeld PSFs work from the exit
+  pupil (the latter only for bundles coaxial with the image plane). The rays already
+  carry their local wavefront through AD, so Gaussian-beamlet launching from those
+  rays is the natural route to fields near focus and in tilted or off-axis systems.
 * **Toward freeform.** Nothing in the morph is tied to rotational symmetry. Phase
   screens and the phase-to-sag hand-off extend directly to XY polynomials.

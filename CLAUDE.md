@@ -85,8 +85,11 @@ Patterns that hold across the engine:
     (`engine/operands.py`; the standard set is in `engine/oplib.py`). They are vmapped
     over the rows. A `Context` gives them rays, centroids and the other configurations.
   - Failed rays (`ok == False`: missed surfaces, total internal reflection, or a ray
-    travelling backwards between acting surfaces, see `trace.trace_ray`) are penalized
-    only in the performance block (`meritfn.MISS`).
+    travelling backwards between acting surfaces, see `trace.trace_ray`) cost
+    `merit.MISS` each, exactly once: in the performance block if there is one, else
+    in `merit._config_residuals` (built-in merit, or operand rows only).
+  - Compiled programs keyed by a `Problem` also include `Problem.cache_stamp()` (the
+    merit script's path, mtime and size), so an edited script recompiles.
 - **Tracing.**
   - `trace.trace_ray` uses one interface law for refraction, reflection and phase.
   - `bundle` aims the chief ray at the stop (implicit `custom_jvp`) and returns image

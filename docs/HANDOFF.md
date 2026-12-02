@@ -1,6 +1,7 @@
 # NovaOptics — handoff
 
-State of branch `phase-first-poc` at commit `ff69540`, with a clean working tree. The
+State of branch `phase-first-poc` after the merit fixes (edited merit scripts
+recompile; the built-in merit penalizes failed rays), with a clean working tree. The
 pull request is https://github.com/shiva-pl/NovaOptics/pull/1.
 
 Everything below was checked against the code at that commit. Where this file and
@@ -93,7 +94,12 @@ screen, mirror, stop, break, dummy and image.
   - `"script"`: a user-defined `residuals(rays, **args)`.
 - `ignore_lateral_color` references every wavelength to its own chief ray.
 - Wavelengths per configuration: `"all"`, `"own"`, or a list per configuration.
-- Rays that fail add `MISS = 1e3` residuals.
+- Rays that fail add `MISS = 1e3` residuals (`merit.MISS`), exactly once: in the
+  performance block if there is one, else in the built-in merit
+  (`merit._config_residuals`, also when the merit function has operand rows only).
+- Editing a merit script recompiles: `Problem.cache_stamp()` (the script's path, mtime
+  and size, `meritscript.stamp`) is part of the keys of `merit.compiled` and
+  `optimize._compiled`.
 - **Built-in merit script:** `merits/ring_focus.py`. It also defines the RING and RINW
   operands, which register when the script loads.
 - **Standard operands** (`oplib.py`):
@@ -159,6 +165,7 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
+| (this branch, after `9339513`) | edited merit scripts recompile; built-in merit penalizes failed rays; README corrected |
 | `ff69540` | performance-block target "script"; ring focus moved to `engine/merits/ring_focus.py` |
 | `39da8a1` | rays may not travel backwards between acting surfaces |
 | `fc1317c` | mirror blanks drawn behind the mirror |
@@ -173,9 +180,7 @@ screen, mirror, stop, break, dummy and image.
 Nothing is half-implemented; the working tree is clean. Open items, roughly by
 priority:
 
-1. **Fix the two open bugs in §3:**
-   - edited merit scripts are not recompiled;
-   - the built-in merit doesn't penalize invalid rays.
+1. **Stale docstrings** (§3).
 2. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
@@ -195,40 +200,26 @@ priority:
 
 ## 3. Open bugs (verified)
 
-1. **An edited merit script is not picked up once compiled.**
-   - Cause: `merit.compiled()` caches jitted functions by `(name, problem, spec)`.
-     `DefaultMerit` holds the script *path*, not its contents.
-   - `meritscript.load` re-reads a changed file, but the cached jitted merit (for
-     example `meritfn.merit_value`) is never retraced.
-   - Reproduced: changing the script's factor from 1 to 3 left `merit_value` unchanged
-     (1.3906 both times).
-   - Fix: add the script's mtime to the cache key in `merit.compiled` (or to
-     `DefaultMerit`), or clear `merit._JIT` when `meritscript.load` sees a new mtime.
-     Check the optimizer's own cache too (`optimize._compiled`, and whatever
-     `design.optimize_design` uses).
-2. **The rule against backward rays only reaches the optimizer through a
-   `MeritFunction` performance block.**
-   - Only `meritfn.default_residuals` penalizes `ok == False` (with `MISS`).
-   - The built-in design-model merit (`merit._config_residuals` /
-     `evaluate_config`, used when `problem.merit is None` or `MeritFunction.default
-     is None`) never reads `ok`. Neither do the operands in `oplib.py`.
-   - So designs without a performance block are not protected against gaps changing
-     sign, or against rays that miss a surface. For coaxial refracting runs, its
-     air-space constraints (`gmin`) partly cover the first case.
-   - Fix: add the same `MISS` term to `_config_residuals`.
-3. **Stale documentation** (text only):
-   - `README.md` *Limitations* says ray-data operands such as REAY "are not defined
-     yet". REAY, REAX, RAGY and RAGZ exist. The first bullet there describes the
-     element model, not the engine.
-   - `README.md` *GUI*: the object-editor paragraph describes the solve as only
-     "scale × another parameter + offset". Expression solves exist as well.
-   - The `engine/zmx.py` module docstring says multi-configuration data raises an
-     error. THIC, CRVT and CONN are imported.
-   - `engine/merit.py` `Problem.pickups` comment lists only the 6-tuple form, not the
-     3-tuple expression form.
-   - `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
-     the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
-     docstrings are current.
+The two merit bugs listed here before are fixed, with regression tests that fail on
+the old code:
+
+- *An edited merit script was not picked up once compiled* (the caches keyed on the
+  script's path): `tests/test_meritfn.py::test_edited_merit_script_recompiles`.
+- *The built-in merit ignored failed rays* (only a performance block read `ok`):
+  `tests/test_objects.py::test_built_in_merit_penalizes_failed_rays`.
+
+Remaining: **stale docstrings** (text only; the stale `README.md` passages are
+corrected):
+- The `engine/zmx.py` module docstring says multi-configuration data raises an
+  error. THIC, CRVT and CONN are imported.
+- `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
+  the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
+  docstrings are current.
+
+Not covered by the fixes: operand rows that trace their own rays (REAY, CENY, ...)
+still don't read `ok`. With a performance block or the built-in merit present, a
+failed ray is penalized anyway, but only on that block's own pupil and field
+sampling.
 
 ---
 

@@ -38,9 +38,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import operands as OPS
+from .merit import MISS  # residual of a ray that fails (in units of the block's residuals)
 
 SEPARATORS = ("BLNK", "CONF", "DMFS")
-MISS = 1e3  # residual of a ray that fails (in units of the block's residuals)
 
 
 @dataclass(frozen=True)

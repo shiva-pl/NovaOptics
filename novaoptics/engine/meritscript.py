@@ -78,16 +78,33 @@ def resolve(name) -> Path:
     return p.resolve()
 
 
+def _version(p: Path):
+    st = p.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def stamp(name):
+    """(path, mtime, size) of the script, or None if it cannot be found.  Compiled merit
+    programs include it in their cache keys (merit.Problem.cache_stamp), so editing the
+    script recompiles them; the script's path alone would keep the old program."""
+    try:
+        p = resolve(name)
+        return (str(p),) + _version(p)
+    except (OSError, ValueError):
+        return None
+
+
 def load(name):
     """The script's namespace (re-read when the file changes)."""
     p = resolve(name)
-    key = (str(p), p.stat().st_mtime_ns)
-    if key not in _CACHE:
+    version = _version(p)
+    hit = _CACHE.get(str(p))
+    if hit is None or hit[0] != version:
         ns = runpy.run_path(str(p), run_name="novaoptics_merit")
         if not callable(ns.get("residuals")):
             raise ValueError(f"{p.name}: a merit script defines residuals(rays, **args)")
-        _CACHE[key] = ns
-    return _CACHE[key]
+        hit = _CACHE[str(p)] = (version, ns)
+    return hit[1]
 
 
 def describe(name):

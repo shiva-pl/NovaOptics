@@ -281,6 +281,36 @@ def test_user_merit_script(tmp_path):
         MS.load(str(tmp_path / "missing.py"))
 
 
+def test_edited_merit_script_recompiles(tmp_path):
+    """Compiled merits follow edits to their script: the compile caches (merit.compiled
+    and the optimizer's) key on the script's version, not only its path."""
+    import os
+
+    from novaoptics.engine import design as ED
+
+    script = tmp_path / "scaled_spot.py"
+
+    def write(factor):
+        script.write_text(
+            "def residuals(rays):\n"
+            f"    return {factor} * (rays.w[..., None] * (rays.img - rays.chief[:, None, :])).ravel()\n")
+        st = script.stat()  # the same size: make sure the time differs too
+        os.utime(script, ns=(st.st_atime_ns, st.st_mtime_ns + factor * 10**9))
+
+    prob0, P, spec = _singlet()
+    dm = MF.DefaultMerit(reference="chief", rings=4, arms=8, spot=False, target="script",
+                         script=str(script))
+    prob = dataclasses.replace(prob0, merit=MF.MeritFunction(default=dm, constraints=False,
+                                                              first_order=False))
+    write(1)
+    m1, c1 = MF.merit_value(P, prob, spec)[0], ED.cost(prob, P, spec)
+    write(3)
+    m3, c3 = MF.merit_value(P, prob, spec)[0], ED.cost(prob, P, spec)
+    assert m1 > 0 and c1 > 0
+    assert m3 == pytest.approx(3 * m1, rel=1e-9)
+    assert c3 == pytest.approx(9 * c1, rel=1e-9)
+
+
 def test_pswf_quadrature_reproduces_the_tables():
     from novaoptics.engine import quadrature as Q
 
