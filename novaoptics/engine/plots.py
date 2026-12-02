@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..plot import GRID, INK, MUTED, SERIES, _style
+from ..plot import GRID, INK, MUTED, SERIES, WL_COLORS, _style
 
 # wavelength colors: short -> long
-WL_COLORS = [SERIES[0], SERIES[2], SERIES[1], SERIES[3], SERIES[4]]
 
 
 def _label(ax, title):
@@ -210,16 +209,20 @@ def analysis_figure(fig, sp, o, p, m, title=""):
 _GEOM: dict = {}
 
 
-def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
+def system_geometry(surfs, system, spec, n_rays=7, n_pts=61, wavelengths=None):
     """Ray paths, clear semi-diameters and global surface curves (y-z) for drawing;
-    compiled once per (system, spec)."""
+    compiled once per (system, spec, wavelengths).  The paths are [wavelength x field,
+    ray, surface, 3] (wavelength-major) at `wavelengths` (default: the reference
+    wavelength alone, so [field, ray, surface, 3]); every field is traced, so the drawn
+    surfaces do not depend on which rays are shown."""
     import jax
     import jax.numpy as jnp
 
     from .system import frames
     from .trace import aim_chief, launch, sag, trace_ray
 
-    key = (system, spec, n_rays, n_pts)
+    wls = tuple(float(w) for w in wavelengths) if wavelengths else (spec.ref_wavelength,)
+    key = (system, spec, n_rays, n_pts, wls)
     if key not in _GEOM:
         from .components import group
 
@@ -229,7 +232,6 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
         # surfaces
         lens_groups = [list(c.surfaces) for c in group(system)
                        if c.kind in ("lens", "screen") and c.end > c.start]
-        wl = spec.ref_wavelength
         py = jnp.linspace(-1, 1, n_rays)
         fields = jnp.asarray(spec.fields, float)
 
@@ -239,14 +241,15 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61):
             fr = frames(surfs, system)
             epd = pupil_diameter(surfs, system, spec)
 
-            def per_field(f):
+            def per_field(f, wl):
                 xy = aim_chief(surfs, system, f, wl)
                 one = lambda b: trace_ray(surfs, system, wl,
                                           *launch(xy, f, 0.0, b, epd, system), fr)
                 r = jax.vmap(one)(py)
                 return r["pts"], r["local"]
 
-            pts, loc = jax.vmap(per_field)(fields)
+            pts, loc = zip(*[jax.vmap(per_field, (0, None))(fields, wl) for wl in wls])
+            pts, loc = jnp.concatenate(pts, 0), jnp.concatenate(loc, 0)
             sd = jnp.sqrt(jnp.max(loc[..., 0] ** 2 + loc[..., 1] ** 2, axis=(0, 1))) * 1.02
             # surfaces whose used part contains the vertex are drawn whole (symmetric);
             # others are off-axis sections (e.g. of a paraboloid) and drawn as used
@@ -296,7 +299,8 @@ HIGHLIGHT = "#e8590c"
 
 
 def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, problem=None,
-                geometry=None, highlight=None):
+                geometry=None, highlight=None, wavelengths=None, fields=None,
+                color_by="field"):
     """Meridional (y-z) drawing of an engine system: surfaces as sag curves placed with
     their coordinate frames, glass shaded between consecutive refracting surfaces,
     mirrors as thick lines, rays of every field at the reference wavelength.
@@ -304,7 +308,10 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     `params` is a list of surface dicts, or a design tree {"s", "mc"} with `problem`
     and `config` (configuration index) to draw one configuration.  `geometry`: a
     precomputed system_geometry() result (e.g. from a worker thread).  `highlight`:
-    (first, last) surface indices of an object to emphasize (the selected one)."""
+    (first, last) surface indices of an object to emphasize (the selected one).
+    `wavelengths`: those whose rays are traced (default: the reference wavelength; a
+    `geometry` must have been computed with the same); `fields`: indices of the fields
+    whose rays are drawn (None: all); `color_by`: "field" or "wavelength"."""
     from matplotlib.patches import Polygon
 
     from ..plot import GLASS, GLASS_EDGE, PHASE
@@ -317,12 +324,16 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
         spec = config_spec(spec, problem.configs[c])
     else:
         surfs = params
-    pts, sd, curves, O_img, R_img, backs = geometry or system_geometry(surfs, system, spec,
-                                                                       n_rays)
+    pts, sd, curves, O_img, R_img, backs = geometry or system_geometry(
+        surfs, system, spec, n_rays, wavelengths=wavelengths)
+    from ..plot import ray_color
+
     for j in range(pts.shape[0]):
+        col = ray_color(j, len(spec.fields), fields, color_by)
+        if col is None:
+            continue
         for k in range(pts.shape[1]):
-            ax.plot(pts[j, k, :, 2], pts[j, k, :, 1], color=SERIES[j % len(SERIES)], lw=0.6,
-                    alpha=0.85)
+            ax.plot(pts[j, k, :, 2], pts[j, k, :, 1], color=col, lw=0.6, alpha=0.85)
     S = system.surfaces
     drawn = [s.shape != "cb" and not (i == system.n - 1 and s.interact == "none")
              for i, s in enumerate(S)]

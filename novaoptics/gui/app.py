@@ -56,6 +56,27 @@ class View:
     title: str
     engine: object = None  # an EngineDesign: drawn as a surface system
     config: int = 0
+    # rays drawn: wavelengths (None: the reference one, "all", or an index) and fields
+    # (None: all, or an index)
+    wl_sel: object = None
+    field_sel: object = None
+
+
+def _ray_selection(view, spec):
+    """(wavelengths to trace or None, field indices to draw or None, color_by) of a
+    view, for an engine or element spec.  Several wavelengths are colored by
+    wavelength, otherwise the rays are colored by field."""
+    wls = tuple(spec.wavelengths)
+    if view.wl_sel == "all":
+        sel = wls
+    elif isinstance(view.wl_sel, int) and 0 <= view.wl_sel < len(wls):
+        sel = (wls[view.wl_sel],)
+    else:
+        sel = None
+    n_f = len(spec.fields) if hasattr(spec, "fields") else len(spec.field_fracs)
+    fields = (view.field_sel,) if isinstance(view.field_sel, int) and \
+        0 <= view.field_sel < n_f else None
+    return sel, fields, "wavelength" if sel is not None and len(sel) > 1 else "field"
 
 
 def _view(snap, spec, label):
@@ -115,8 +136,10 @@ def _geometry(view):
         from ..engine.plots import system_geometry
 
         system, surfs, spec = _engine_model(view.engine, view.config)
-        return system_geometry(surfs, system, spec)
-    return P.layout_geometry(view.params, view.layout, view.spec, view.beta)
+        return system_geometry(surfs, system, spec,
+                               wavelengths=_ray_selection(view, spec)[0])
+    return P.layout_geometry(view.params, view.layout, view.spec, view.beta,
+                             wavelengths=_ray_selection(view, view.spec)[0])
 
 
 def _engine_model(d, config=0, common=False):
@@ -501,6 +524,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.layout_config.setToolTip("configuration (multi-configuration designs)")
         self.layout_config.currentIndexChanged.connect(self._config_changed)
         row.addWidget(self.layout_config)
+        lay.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        self.ray_field = QtWidgets.QComboBox()
+        self.ray_field.setToolTip("rays of every field, or of one field")
+        self.ray_wl = QtWidgets.QComboBox()
+        self.ray_wl.setToolTip("rays at the reference wavelength, at every wavelength "
+                               "(colored by wavelength), or at one wavelength")
+        for box in (self.ray_field, self.ray_wl):
+            box.setMinimumWidth(170)
+            box.currentIndexChanged.connect(lambda _: self._slider_changed(self.slider.value()))
+        row.addWidget(QtWidgets.QLabel("Rays: field"))
+        row.addWidget(self.ray_field)
+        row.addWidget(QtWidgets.QLabel("wavelength"))
+        row.addWidget(self.ray_wl)
+        row.addStretch(1)
         lay.addLayout(row)
         split.addWidget(w)
         self.objecteditor = ObjectEditor()
@@ -1023,7 +1061,32 @@ class MainWindow(QtWidgets.QMainWindow):
         if select:
             self._source_changed(self.source.currentText())
 
+    def _sync_rays(self, spec):
+        """Fill the field / wavelength choices of the layout's rays from a spec (engine
+        or element), keeping the current choice where it still exists."""
+        if spec is None:
+            return
+        if hasattr(spec, "fields"):
+            fields = [f"{f[1]:g}°" if not f[0] else f"({f[0]:g}, {f[1]:g})°"
+                      for f in spec.fields]
+        else:
+            fields = [f"{f * spec.half_field_deg:g}°" for f in spec.field_fracs]
+        items = [("all fields", None)] + [(f"field {k + 1}: {t}", k)
+                                          for k, t in enumerate(fields)]
+        wls = [("reference wavelength", None), ("all wavelengths", "all")] + [
+            (f"λ{k + 1}: {w * 1e3:.1f} nm", k) for k, w in enumerate(spec.wavelengths)]
+        for box, its in ((self.ray_field, items), (self.ray_wl, wls)):
+            cur = box.currentData()
+            box.blockSignals(True)
+            box.clear()
+            for text, data in its:
+                box.addItem(text, data)
+            k = box.findData(cur) if cur is not None else 0
+            box.setCurrentIndex(max(k, 0))
+            box.blockSignals(False)
+
     def _source_changed(self, name):
+        self._sync_rays(self.path_spec.get(name))
         snaps = self.paths.get(name, [])
         self.slider.blockSignals(True)
         self.slider.setRange(0, max(len(snaps) - 1, 0))
@@ -1040,15 +1103,20 @@ class MainWindow(QtWidgets.QMainWindow):
         sn = snaps[min(i, len(snaps) - 1)]
         if isinstance(sn, _EngineSnap):
             d = sn.design
+            self._sync_rays(d.spec)  # (its spec may have been edited since)
             c = max(self.layout_config.currentIndex(), 0)
             title = f"{d.name} · mean RMS WFE {d.perf.get('mean_wfe', float('nan')):.3f} waves"
             if len(d.problem.configs) > 1:
                 title += f" · {self.layout_config.currentText()}"
-            self.renderer.request(View(None, None, d.spec, 1.0, title, engine=d, config=c))
+            self.renderer.request(View(None, None, d.spec, 1.0, title, engine=d, config=c,
+                                       wl_sel=self.ray_wl.currentData(),
+                                       field_sel=self.ray_field.currentData()))
             return
         label = (self.snap_label.get(id(sn)) or getattr(sn, "label", None)
                  or name.replace("live: ", ""))
-        self.renderer.request(_view(sn, self.path_spec[name], label))
+        v = _view(sn, self.path_spec[name], label)
+        v.wl_sel, v.field_sel = self.ray_wl.currentData(), self.ray_field.currentData()
+        self.renderer.request(v)
 
     def _update_step_label(self):
         n = len(self.paths.get(self.source.currentText(), []))
@@ -1072,17 +1140,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 from ..engine.plots import draw_system
 
                 system, surfs, spec = _engine_model(view.engine, view.config)
+                wls, fsel, color_by = _ray_selection(view, spec)
                 hl = self.objecteditor.selected_range() \
                     if view.engine is self.objecteditor.design else None
-                draw_system(ax, surfs, system, spec, title=view.title, geometry=geo, highlight=hl)
+                draw_system(ax, surfs, system, spec, title=view.title, geometry=geo, highlight=hl,
+                            wavelengths=wls, fields=fsel, color_by=color_by)
                 labels = [f"{np.hypot(*f):.0f}°" for f in spec.fields]
             else:
-                P.draw_layout(ax, view.params, view.layout, view.spec, view.beta,
-                              title=view.title, geometry=geo)
-                labels = [f"{f * view.spec.half_field_deg:.0f}°" for f in view.spec.field_fracs]
-            handles = [matplotlib.lines.Line2D([], [], color=P.SERIES[i % len(P.SERIES)],
-                                               lw=1.5, label=lab)
-                       for i, lab in enumerate(labels)]
+                spec = view.spec
+                wls, fsel, color_by = _ray_selection(view, spec)
+                P.draw_layout(ax, view.params, view.layout, spec, view.beta,
+                              title=view.title, geometry=geo, fields=fsel, color_by=color_by)
+                labels = [f"{f * spec.half_field_deg:.0f}°" for f in spec.field_fracs]
+            if color_by == "wavelength":
+                handles = [matplotlib.lines.Line2D([], [], color=P.WL_COLORS[i % len(P.WL_COLORS)],
+                                                   lw=1.5, label=f"{w * 1e3:.0f} nm")
+                           for i, w in enumerate(wls)]
+            else:
+                handles = [matplotlib.lines.Line2D([], [], color=P.SERIES[i % len(P.SERIES)],
+                                                   lw=1.5, label=lab)
+                           for i, lab in enumerate(labels) if fsel is None or i in fsel]
             handles += [matplotlib.lines.Line2D([], [], color=P.PHASE, lw=1.8,
                                                 ls=(0, (2, 1.5)), label="ideal phase"),
                         matplotlib.patches.Rectangle((0, 0), 1, 1, fc=P.GLASS, ec=P.GLASS_EDGE,

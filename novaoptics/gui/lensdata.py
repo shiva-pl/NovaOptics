@@ -67,9 +67,18 @@ class LensDataEditor(QtWidgets.QWidget):
         self.wls.setToolTip("wavelengths [um]; the middle one is the reference")
         self.wlw = QtWidgets.QLineEdit()
         self.wlw.setToolTip("wavelength weights (empty: equal)")
-        self.quad_btn = QtWidgets.QPushButton("Spectral quadrature…")
-        self.quad_btn.setToolTip("wavelengths and weights from a Gaussian quadrature over a band")
+        self.quad_btn = QtWidgets.QPushButton("Wavelength sampling…")
+        self.quad_btn.setToolTip("wavelengths and weights over a band: Gaussian quadrature or "
+                                 "equal spacing")
         self.quad_btn.clicked.connect(self.spectral_quadrature)
+        self.field_btn = QtWidgets.QPushButton("Field sampling…")
+        self.field_btn.setToolTip("field points along y, x or on a grid, equal-area or linear")
+        self.field_btn.clicked.connect(self.field_sampling)
+        self.field_norm = QtWidgets.QComboBox()
+        self.field_norm.addItem("radial", "radial")
+        self.field_norm.addItem("rectangular", "rectangular")
+        self.field_norm.setToolTip("normalized field coordinates (Hx, Hy) of operands: by the "
+                                   "largest field radius, or x and y separately")
         self.efl = QtWidgets.QLineEdit()
         self.efl.setToolTip("focal-length target [mm] (empty: none)")
         self.track = QtWidgets.QLineEdit()
@@ -85,7 +94,8 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
         rows = [[("aperture", self.aperture), ("entrance pupil diameter [mm]", self.epd),
                  ("stop semi-diameter [mm]", self.stop_sd)],
-                [("fields [deg]", self.fields)],
+                [("fields [deg]", self.fields), ("normalization", self.field_norm),
+                 ("", self.field_btn)],
                 [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
                 [("apodization", self.apod), ("a", self.apod_a), ("n", self.apod_n),
                  ("g", self.apod_g)],
@@ -138,7 +148,7 @@ class LensDataEditor(QtWidgets.QWidget):
     def _set_enabled(self, on):
         for w in (self.ctable, self.apply_btn, self.aperture, self.stop_sd, self.epd,
                   self.st_ilc, self.st_split,
-                  self.fields, self.wls, self.wlw,
+                  self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
                   self.apod_g):
             w.setEnabled(on)
@@ -163,6 +173,7 @@ class LensDataEditor(QtWidgets.QWidget):
         self.stop_sd.setText(f"{float(d.params['s'][stop]['sd']):.10g}")
         self._aperture_changed()
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
+        self.field_norm.setCurrentIndex(1 if spec.field_norm == "rectangular" else 0)
         self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
         ww = spec.wl_weights
         self.wlw.setText("" if len(set(ww)) <= 1 else " ".join(f"{w:.8g}" for w in ww))
@@ -260,15 +271,33 @@ class LensDataEditor(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ apply
     def spectral_quadrature(self):
-        from ..engine import quadrature as Q
+        """Wavelength sampling dialog (Gaussian quadrature or equal spacing)."""
+        from .samplers import WavelengthSamplingDialog
 
-        got = _quadrature_dialog(self, _floats(self.wls.text()) or [0.4861327, 0.6562725])
-        if got is None:
-            return
-        lo, hi, n, mapping = got
-        lam, w = Q.spectral(lo, hi, n, mapping=mapping)
+        dlg = WavelengthSamplingDialog(self, _floats(self.wls.text()) or [0.4861327, 0.6562725])
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            self.set_wavelengths(*dlg.result())
+
+    def set_wavelengths(self, lam, w):
         self.wls.setText(" ".join(f"{x:.10g}" for x in lam))
         self.wlw.setText(" ".join(f"{x:.8g}" for x in w))
+
+    def field_sampling(self):
+        """Field sampling dialog (along y / x / a grid, equal-area or linear)."""
+        from .samplers import FieldSamplingDialog
+
+        dlg = FieldSamplingDialog(self, self._fields() or ((0.0, 0.0), (0.0, 20.0)),
+                                  self.field_norm.currentData())
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            self.set_fields(*dlg.result())
+
+    def set_fields(self, points, norm="radial"):
+        self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in points))
+        self.field_norm.setCurrentIndex(1 if norm == "rectangular" else 0)
+
+    def _fields(self):
+        return tuple(tuple(_floats(f)[:2] + [0.0] * (2 - len(_floats(f)[:2])))
+                     for f in self.fields.text().split(";") if f.strip())
 
     def build(self):
         """(problem, params, spec, free) from the tables (the objects are unchanged)."""
@@ -301,8 +330,7 @@ class LensDataEditor(QtWidgets.QWidget):
             mc.append(vals)
         if not configs:
             configs, mc = [EM.Config()], [{}]
-        fields = tuple(tuple(_floats(f)[:2] + [0.0] * (2 - len(_floats(f)[:2])))
-                       for f in self.fields.text().split(";") if f.strip())
+        fields = self._fields()
         wls = tuple(_floats(self.wls.text())) or (0.5875618,)
         ww = tuple(_floats(self.wlw.text()))
         stop_mode = self.aperture.currentIndex() == 1
@@ -315,7 +343,7 @@ class LensDataEditor(QtWidgets.QWidget):
             P[d.problem.system.stop]["sd"] = jnp.asarray(sd)
         spec = dataclasses.replace(
             d.spec, epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
-            aperture="stop" if stop_mode else "epd",
+            aperture="stop" if stop_mode else "epd", field_norm=self.field_norm.currentData(),
             wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls),
             field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,
             ref=None if len(wls) != len(d.spec.wavelengths) else d.spec.ref,
@@ -350,35 +378,3 @@ class LensDataEditor(QtWidgets.QWidget):
         d.stats = dict(d.stats or {}, ignore_lateral_color=self.st_ilc.isChecked(),
                        split=self.st_split.isChecked())
         self.changed.emit(d)
-
-
-def _quadrature_dialog(parent, wls):
-    """(l_min, l_max, n, mapping) from a small dialog, or None."""
-    dlg = QtWidgets.QDialog(parent)
-    dlg.setWindowTitle("Spectral quadrature")
-    f = QtWidgets.QFormLayout(dlg)
-    lo = QtWidgets.QDoubleSpinBox()
-    hi = QtWidgets.QDoubleSpinBox()
-    for b, val in ((lo, min(wls)), (hi, max(wls))):
-        b.setDecimals(4)
-        b.setRange(0.1, 30.0)
-        b.setSingleStep(0.01)
-        b.setValue(val)
-    n = QtWidgets.QSpinBox()
-    n.setRange(1, 40)
-    n.setValue(max(len(wls), 2))
-    mapping = QtWidgets.QComboBox()
-    mapping.addItems(["uniform in arcsin(0.1 µm / λ) (≈ wavenumber)", "uniform in λ"])
-    for lab, w in (("shortest [µm]", lo), ("longest [µm]", hi), ("wavelengths", n),
-                   ("nodes", mapping)):
-        f.addRow(lab, w)
-    f.addRow(QtWidgets.QLabel("Prolate-spheroidal (band-limited) Gaussian quadrature; the "
-                              "end nodes are the band edges."))
-    bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
-                                    QtWidgets.QDialogButtonBox.Cancel)
-    bb.accepted.connect(dlg.accept)
-    bb.rejected.connect(dlg.reject)
-    f.addRow(bb)
-    if dlg.exec() != QtWidgets.QDialog.Accepted:
-        return None
-    return lo.value(), hi.value(), n.value(), ("arcsin", "linear")[mapping.currentIndex()]

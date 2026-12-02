@@ -204,6 +204,53 @@ def test_new_empty_design_and_add_element():
     app.processEvents()
 
 
+def test_layout_rays_by_field_and_wavelength():
+    """The layout draws the rays of all fields or one, at the reference wavelength, at
+    all wavelengths (colored by wavelength) or at one; surfaces keep their size."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import Builder
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine.system import Spec as ESpec
+    from novaoptics.gui.app import MainWindow, _geometry
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=1 / 40.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 200.0, t=40.0)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system)
+    d = R.EngineDesign("rays", prob, EM.make_params(prm, prob),
+                       ESpec(epd=8.0, fields=((0.0, 0.0), (0.0, 3.0))))
+    w = MainWindow()
+    w.add_design(R.evaluate_engine(d))
+    assert w.ray_wl.count() == 2 + 3 and w.ray_field.count() == 1 + 2
+    seen = {}
+    w.renderer.request = lambda v: seen.update(view=v)  # capture instead of threading
+    w.ray_wl.setCurrentIndex(w.ray_wl.findData("all"))
+    v = seen["view"]
+    geo = _geometry(v)
+    assert geo[0].shape[0] == 3 * 2  # wavelength x field fans
+    w._on_geometry(v, geo)
+    labels = [t.get_text() for t in w.layout_plot.figure.axes[0].get_legend().get_texts()]
+    assert labels[:3] == ["486 nm", "588 nm", "656 nm"]
+    w.ray_field.setCurrentIndex(2)  # field 2 alone, one wavelength
+    w.ray_wl.setCurrentIndex(w.ray_wl.findData(0))
+    v1 = seen["view"]
+    geo1 = _geometry(v1)
+    assert geo1[0].shape[0] == 2 and v1.field_sel == 1
+    np.testing.assert_allclose(geo1[1], _geometry(v)[1], rtol=0.05)  # same surface sizes
+    w._on_geometry(v1, geo1)
+    labels = [t.get_text() for t in w.layout_plot.figure.axes[0].get_legend().get_texts()]
+    assert labels[0] == "3°"
+    w.close()
+    app.processEvents()
+
+
 def test_merit_editor_and_saved_merit_function(tmp_path):
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

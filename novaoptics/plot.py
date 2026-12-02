@@ -16,6 +16,8 @@ from .trace import launch, trace_ray
 
 # Reference categorical palette (light mode), slots in fixed order.
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
+# wavelengths, short to long (blue, green, orange, ...), as in the analysis plots
+WL_COLORS = [SERIES[0], SERIES[2], SERIES[1], SERIES[3], SERIES[4]]
 INK = "#2b2b29"
 MUTED = "#8a8980"
 GRID = "#e4e3dd"
@@ -34,12 +36,18 @@ def _style(ax):
     ax.tick_params(colors=MUTED, labelcolor=INK, labelsize=8)
 
 
-def meridional_rays(params, layout: Layout, spec: Spec, beta=1.0, n_rays=7, fracs=None):
-    """Ray paths [field, ray, point, 3] at the reference wavelength."""
+def meridional_rays(params, layout: Layout, spec: Spec, beta=1.0, n_rays=7, fracs=None,
+                    wavelengths=None):
+    """Ray paths [wavelength x field, ray, point, 3] (wavelength-major) at `wavelengths`
+    (default: the reference wavelength alone, so [field, ray, point, 3])."""
     thetas = A.field_angles(spec, fracs)
-    wl = spec.ref_wavelength
+    wls = tuple(wavelengths) if wavelengths else (spec.ref_wavelength,)
     py = jnp.linspace(-1, 1, n_rays)
+    out = [_meridional(params, layout, beta, thetas, wl, py, spec) for wl in wls]
+    return jnp.concatenate(out, 0)
 
+
+def _meridional(params, layout, beta, thetas, wl, py, spec):
     def per_field(th):
         y0 = A.aim_chief(params, layout, th, wl, beta)
 
@@ -55,28 +63,44 @@ def meridional_rays(params, layout: Layout, spec: Spec, beta=1.0, n_rays=7, frac
 _GEOM_JIT: dict = {}
 
 
-def layout_geometry(params, layout: Layout, spec: Spec, beta=1.0):
-    """Clear semi-diameters and meridional ray paths for drawing (compiled per layout)."""
-    key = (layout, spec)
+def layout_geometry(params, layout: Layout, spec: Spec, beta=1.0, wavelengths=None):
+    """Clear semi-diameters and meridional ray paths for drawing (compiled per layout);
+    `wavelengths`: those to trace (default: the reference wavelength), see
+    meridional_rays."""
+    wls = tuple(float(w) for w in wavelengths) if wavelengths else None
+    key = (layout, spec, wls)
     if key not in _GEOM_JIT:
         if len(_GEOM_JIT) > 32:
             _GEOM_JIT.clear()
 
         def geom(p, b):
             sd = A.clear_semi_diameters(A.evaluate(p, layout, spec, b))
-            return sd, meridional_rays(p, layout, spec, b)
+            return sd, meridional_rays(p, layout, spec, b, wavelengths=wls)
 
         _GEOM_JIT[key] = jax.jit(geom)
     sd, paths = _GEOM_JIT[key](params, jnp.asarray(beta, float))
     return np.asarray(sd), np.asarray(paths)
 
 
+def ray_color(j, n_fields, fields=None, color_by="field"):
+    """Color of ray fan j of a wavelength-major [wavelength x field] stack, or None if
+    its field is not drawn (`fields`: indices to draw; None: all)."""
+    w, f = divmod(j, n_fields)
+    if fields is not None and f not in fields:
+        return None
+    if color_by == "wavelength":
+        return WL_COLORS[w % len(WL_COLORS)]
+    return SERIES[f % len(SERIES)]
+
+
 def draw_layout(ax, params, layout: Layout, spec: Spec, beta=1.0, title=None, sd=None,
-                geometry=None):
+                geometry=None, fields=None, color_by="field"):
     """Glass elements, residual phase screens, stop, image plane and meridional rays.
 
     `geometry` = layout_geometry(...) output, when computed elsewhere (e.g. off the GUI
-    thread)."""
+    thread); its rays may hold several wavelengths (wavelength-major).  `fields`: indices
+    of the fields whose rays are drawn (None: all); `color_by`: "field" or
+    "wavelength"."""
     from .glass import resolve
 
     p = {k: np.asarray(v) for k, v in resolve(params, layout).items()}
@@ -84,9 +108,13 @@ def draw_layout(ax, params, layout: Layout, spec: Spec, beta=1.0, title=None, sd
                                                                         beta)
     sd = sd_g if sd is None else sd
     vp = vertex_positions(params, layout)
-    for f in range(paths.shape[0]):
+    n_f = len(A.field_angles(spec, None))
+    for j in range(paths.shape[0]):
+        col = ray_color(j, n_f, fields, color_by)
+        if col is None:
+            continue
         for r in range(paths.shape[1]):
-            ax.plot(paths[f, r, :, 2], paths[f, r, :, 1], color=SERIES[f], lw=0.6, alpha=0.85)
+            ax.plot(paths[j, r, :, 2], paths[j, r, :, 1], color=col, lw=0.6, alpha=0.85)
     for i in range(layout.n_elem):
         z1, z2 = float(vp["elem_front"][i]), float(vp["elem_back"][i])
         h = max(sd[2 * i], sd[2 * i + 1])

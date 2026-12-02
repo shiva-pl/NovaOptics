@@ -1,7 +1,8 @@
 # NovaOptics — handoff
 
 State of branch `phase-first-poc` after the merit fixes (edited merit scripts
-recompile; the built-in merit penalizes failed rays), with a clean working tree. The
+recompile; the built-in merit and operand rows penalize failed rays) and the
+design-from-scratch / sampling GUI work (§1 GUI), with a clean working tree. The
 pull request is https://github.com/shiva-pl/NovaOptics/pull/1.
 
 Everything below was checked against the code at that commit. Where this file and
@@ -157,6 +158,22 @@ screen, mirror, stop, break, dummy and image.
 - **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
   `gui/objects.py`), Merit, Performance, Image analysis, Prescription, System
   (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+- **Starting a design:** phase-first / conventional run (Start design tab), *File ›
+  New empty design* (`runner.engine_empty`: object at infinity, stop, image; spec from
+  the panel via `runner.engine_spec`), or open / import.
+- **Object editor:** *Add element…* (lens with glass and thickness, mirror, or one
+  surface; before / after the selected object, also in front of the stop:
+  `objects.add_object(after=-1)`). A surface in air is a `dummy` object; it shows R,
+  conic, shape and *medium after*, and becomes refracting with a medium.
+- **Layout rays:** all fields or one; reference wavelength, all (colored by
+  wavelength) or one. `engine.plots.system_geometry(wavelengths=...)` and
+  `plot.layout_geometry(wavelengths=...)` trace wavelength-major
+  [wavelength × field] fans; all fields are always traced so surface sizes don't
+  change; `plot.ray_color` filters / colors.
+- **Sampling dialogs** (`gui/samplers.py`, System tab): field points
+  (`quadrature.field_points`: y / x / grid, linear / equal-area, radial /
+  rectangular normalization, which sets `Spec.field_norm`) and wavelengths
+  (`quadrature.spectral` or `equal_spacing`).
 - **Back end:** `gui/runner.py` is Qt-free. It holds the run jobs, `evaluate_engine`
   (design statistics, including split image planes and ignore lateral color), and JSON
   save/load (`engine_to_json` / `engine_from_json`, `to_json` / `from_json`).
@@ -165,7 +182,9 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch, after `9339513`) | edited merit scripts recompile; built-in merit penalizes failed rays; README corrected |
+| (this branch) | layout ray choice (field, wavelength); field / wavelength sampling dialogs |
+| `fce6150` | operands charge failed rays (`Context`, `ctx.vmap`); New empty design; Add element |
+| `65019a9` | edited merit scripts recompile; built-in merit penalizes failed rays; README corrected |
 | `ff69540` | performance-block target "script"; ring focus moved to `engine/merits/ring_focus.py` |
 | `39da8a1` | rays may not travel backwards between acting surfaces |
 | `fc1317c` | mirror blanks drawn behind the mirror |
@@ -181,6 +200,9 @@ Nothing is half-implemented; the working tree is clean. Open items, roughly by
 priority:
 
 1. **Stale docstrings** (§3).
+1. **Finite object distances** are not supported (the empty design's object is at
+   infinity; the object table says so). A finite object would need an object surface,
+   object-height fields and NA apertures in the tracer and `Spec`.
 2. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.

@@ -683,7 +683,8 @@ Int1 = macro number) can be ported as functions registered with `@macro(n)`.
 
 **Quadratures** (`engine/quadrature.py`): the pupil (Gauss–Legendre in r² times
 equally spaced arms, as Zemax's default merit function), equal-area field heights, and
-wavelengths over a band (*Spectral quadrature…* in the lens data editor): the
+wavelengths over a band (*Wavelength sampling…* in the System tab, which also offers
+equal spacing with equal weights): the
 prolate-spheroidal (band-limited) Gaussian quadrature used for wavelength sampling,
 computed for any number of wavelengths. The published tables (2–12 wavelengths) are the
 generalized Gaussian quadratures of the prolate spheroidal functions of bandwidth c =
@@ -852,7 +853,10 @@ manufacturing limits (left) and, in the **Start design** tab, the workflow
 (phase-first or conventional multi-start), architectures and threads, then **Run**. The run happens in a background thread, and every
 recorded pipeline step streams into the **Layout** tab while it runs: the phase
 screens turn into glass live (dashed magenta = ideal phase that remains). After the
-run, the slider scrubs through every step of a design's path. **Merit** shows the
+run, the slider scrubs through every step of a design's path. Below it, *Rays*
+chooses what the drawing traces: every field or one, at the reference wavelength, at
+every wavelength (then colored by wavelength) or at one (surfaces keep the size all
+fields need). **Merit** shows the
 trajectory (one line per architecture while running), **Performance** compares the
 selected designs on a dense field grid (RMS wavefront error, spot, AD field curves,
 distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of the
@@ -886,12 +890,21 @@ or after the selected object, also in front of the stop (a lens or a surface spl
 the space, a mirror folds the beam; a surface is a dummy until it gets a curvature
 and a medium after it, which makes it a refracting surface); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
-**System** tab holds the specification (aperture: entrance pupil or stop size, fields,
-wavelengths and weights, apodization, targets), the options of the design statistics
+**System** tab holds the specification (aperture: entrance pupil or stop size, fields
+and their normalization, wavelengths and weights, apodization, targets), the options of the design statistics
 (ignore lateral color: each wavelength about its own chief ray / centroid, for
 dispersing designs; configurations at their own wavelengths or all wavelengths on each
 image plane; the Performance tab adds the field scan: radial, or across the fields' x
 or y range, e.g. along a slit) and the configurations, whose operands are object parameters.
+Two generators fill the specification, each in a dialog with a preview: *Field
+sampling…* places field points along y, along x or on an x-y grid, linear or equal-area
+(radii ∝ √k: equal areas of the field between them), from 0 or from −max to +max,
+with radial normalization (one largest radius; grid points outside the disc dropped)
+or rectangular (largest |x| and |y| separately), which also becomes the normalization
+of the operands' (Hx, Hy); the points are shown in an x-y plot. *Wavelength
+sampling…* gives the prolate-spheroidal Gaussian quadrature (nodes and weights) or
+equally spaced wavelengths with equal weights, uniform in λ or in arcsin(0.1 µm/λ)
+(≈ wavenumber); the weights are plotted.
 Surface-by-surface data is used only for Zemax files. Designs can be saved and reopened as JSON, including
 their layout and catalog, and figures can be exported.
 
@@ -923,7 +936,8 @@ novaoptics/
   gui/runner.py    Qt-free run options, jobs, evaluation, JSON save/load
   gui/app.py       PySide6 main window; gui/objects.py object editor (under the layout);
                    gui/lensdata.py system editor (specification, configurations);
-                   gui/meriteditor.py merit function editor
+                   gui/meriteditor.py merit function editor; gui/samplers.py field
+                   and wavelength sampling dialogs
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
                    OPD, PSF, MTF, field curves), plots.py, convert.py,

@@ -16,6 +16,10 @@
 * `spectral(l_min, l_max, n)`: wavelengths and weights over a band: the PSWF nodes on a
   uniform grid in theta = arcsin(l1 / lambda) (nearly uniform in wavenumber), weights
   times d lambda / d theta, normalized to 1, ascending in wavelength.
+* `equal_spacing(l_min, l_max, n)`: n equally spaced wavelengths, equal weights.
+* `field_points(...)`: field angles along y, along x, or on an x-y grid, spaced
+  linearly or by equal area, for radial or rectangular field normalization (the
+  field sampling generator of the System tab).
 """
 
 from __future__ import annotations
@@ -135,3 +139,65 @@ def spectral(l_min, l_max, n, c=None, l1=0.1, mapping="arcsin"):
         wl = 0.5 * (t_max - t_min) * w * jac
     order = np.argsort(lam)
     return lam[order], wl[order] / wl.sum()
+
+
+def equal_spacing(l_min, l_max, n, mapping="linear", l1=0.1):
+    """(wavelengths ascending [um], equal weights summing to 1): n points equally spaced
+    in lambda ("linear") or in arcsin(l1 / lambda) ("arcsin", nearly wavenumber), the end
+    points on the band edges (one point: the middle of the band)."""
+    if n == 1:
+        lam = np.array([0.5 * (l_min + l_max)])
+    elif mapping == "linear":
+        lam = np.linspace(l_min, l_max, n)
+    else:
+        th = np.linspace(np.arcsin(l1 / l_max), np.arcsin(l1 / l_min), n)
+        lam = np.sort(l1 / np.sin(th))
+    return lam, np.full(n, 1.0 / n)
+
+
+def _axis(n, h, spacing, symmetric):
+    """n coordinates over [0, h] (or [-h, h] when symmetric), linear or equal-area
+    (sqrt: equal areas of the field disc between consecutive radii)."""
+    if n == 1:
+        return np.array([0.0 if symmetric else h])
+    t = np.linspace(-1.0 if symmetric else 0.0, 1.0, n)
+    u = np.sign(t) * np.sqrt(np.abs(t)) if spacing == "equal_area" else t
+    return h * u
+
+
+def field_points(layout="y", n=5, max_x=0.0, max_y=20.0, spacing="equal_area",
+                 norm="radial", symmetric=False, nx=None):
+    """Field angles [(x, y)] [deg] for the field sampling generator.
+
+    layout     "y": along y, "x": along x, "grid": an x-y grid (nx by n points);
+    spacing    "linear" or "equal_area" (coordinates ~ sqrt: equal areas of the field
+               between consecutive points, for a radially symmetric field);
+    norm       "radial": the field is the disc of radius max(max_x, max_y) (grid points
+               outside it are dropped); "rectangular": |x| <= max_x and |y| <= max_y;
+    symmetric  from -max to +max instead of 0 to max (systems without symmetry).
+
+    The points can be written as normalized coordinates (Hx, Hy) of the same
+    normalization (Spec.field_norm)."""
+    if norm == "radial":
+        R = max(abs(max_x), abs(max_y))
+        hx = hy = R
+    else:
+        hx, hy = abs(max_x), abs(max_y)
+    if layout == "y":
+        pts = [(0.0, y) for y in _axis(n, hy, spacing, symmetric)]
+    elif layout == "x":
+        pts = [(x, 0.0) for x in _axis(n, hx, spacing, symmetric)]
+    elif layout == "grid":
+        xs = _axis(nx or n, hx, spacing, symmetric)
+        ys = _axis(n, hy, spacing, symmetric)
+        pts = [(x, y) for y in ys for x in xs]
+        if norm == "radial":
+            pts = [(x, y) for x, y in pts if x * x + y * y <= R * R * (1 + 1e-9)]
+    else:
+        raise ValueError(f"field layout {layout!r}")
+    out = []
+    for x, y in pts:  # no duplicates (e.g. the origin of a symmetric grid), clean zeros
+        p = (round(float(x), 10) + 0.0, round(float(y), 10) + 0.0)
+        if p not in out:
+            out.append(p)
+    return out
