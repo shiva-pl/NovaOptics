@@ -26,6 +26,16 @@ APOD = [("none", "none"), ("cosine: cos(π/2 · a · ρ)ⁿ", "cosine"), ("Gauss
                                                                       "gaussian")]
 
 
+# aperture type -> (label of the value field, its tooltip)
+APERTURE_VALUE = {
+    "epd": ("entrance pupil diameter [mm]", "diameter of the entrance pupil [mm]"),
+    "stop": ("stop semi-diameter [mm]", "semi-diameter of the aperture stop [mm]: it sets "
+             "the beam, the entrance pupil follows"),
+    "na": ("object-space NA", "sin of the marginal-ray angle at the object (finite "
+           "objects, object in air)"),
+}
+
+
 def _floats(text):
     return [float(x) for x in text.replace(",", " ").replace(";", " ").split()]
 
@@ -71,11 +81,12 @@ class LensDataEditor(QtWidgets.QWidget):
                                  "object-space NA: sin of the marginal-ray angle at the "
                                  "object (finite objects)")
         self.aperture.currentIndexChanged.connect(self._aperture_changed)
-        self.na = QtWidgets.QLineEdit("0.1")
-        self.na.setToolTip("object-space numerical aperture (object in air)")
-        self.stop_sd = QtWidgets.QLineEdit()
-        self.stop_sd.setToolTip("semi-diameter of the aperture stop [mm]")
-        self.epd = QtWidgets.QLineEdit()
+        # one value field for the chosen aperture type; the values of the other types are
+        # kept (shown again when their type is chosen)
+        self.ap_label = QtWidgets.QLabel(APERTURE_VALUE["epd"][0])
+        self.ap_value = QtWidgets.QLineEdit()
+        self._ap_kind = "epd"
+        self._ap_values = {"epd": "", "stop": "", "na": "0.1"}
         self.fields = QtWidgets.QLineEdit()
         self.fields.setToolTip("field angles x,y [deg] separated by ';'  e.g. 0,0; 0,14; 0,20")
         self.wls = QtWidgets.QLineEdit()
@@ -109,8 +120,7 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
         self.fields_label = QtWidgets.QLabel("fields [deg]")
         rows = [[("object", self.obj_inf), ("object distance [mm]", self.obj_dist)],
-                [("aperture", self.aperture), ("entrance pupil diameter [mm]", self.epd),
-                 ("stop semi-diameter [mm]", self.stop_sd), ("NA", self.na)],
+                [("aperture", self.aperture), (self.ap_label, self.ap_value)],
                 [(self.fields_label, self.fields), ("normalization", self.field_norm),
                  ("", self.field_btn)],
                 [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
@@ -164,8 +174,8 @@ class LensDataEditor(QtWidgets.QWidget):
         self._set_enabled(False)
 
     def _set_enabled(self, on):
-        for w in (self.ctable, self.apply_btn, self.aperture, self.stop_sd, self.epd,
-                  self.obj_inf, self.obj_dist, self.na,
+        for w in (self.ctable, self.apply_btn, self.aperture, self.ap_value,
+                  self.obj_inf, self.obj_dist,
                   self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
@@ -192,15 +202,16 @@ class LensDataEditor(QtWidgets.QWidget):
         self._set_enabled(True)
         self.info.setText(f"{d.name}  ({d.note})" if d.note else d.name)
         prob, spec = d.problem, d.spec
-        self.epd.setText(f"{spec.epd:.10g}")
         system = d.problem.system
         self.obj_inf.setChecked(not system.finite)
         if system.finite:
             self.obj_dist.setText(f"{system.object_distance:.10g}")
-        self.na.setText(f"{spec.na:.10g}")
+        self._ap_values = {"epd": f"{spec.epd:.10g}", "na": f"{spec.na:.10g}",
+                           "stop": f"{float(d.params['s'][system.stop]['sd']):.10g}"}
+        self._ap_kind = None  # (nothing to keep from the previous design)
+        self.aperture.blockSignals(True)
         self.aperture.setCurrentIndex(max(self.aperture.findData(spec.aperture), 0))
-        stop = system.stop
-        self.stop_sd.setText(f"{float(d.params['s'][stop]['sd']):.10g}")
+        self.aperture.blockSignals(False)
         self._object_changed()
         self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
         self.field_norm.setCurrentIndex(1 if spec.field_norm == "rectangular" else 0)
@@ -232,11 +243,24 @@ class LensDataEditor(QtWidgets.QWidget):
         self._aperture_changed()
 
     def _aperture_changed(self, *_):
-        on = self.design is not None and isinstance(self.design, R.EngineDesign)
+        """Show the value of the chosen aperture type in the one value field (keeping the
+        value typed for the previous type)."""
         ap = self.aperture.currentData()
-        self.epd.setEnabled(on and ap == "epd")
-        self.stop_sd.setEnabled(on and ap == "stop")
-        self.na.setEnabled(on and ap == "na")
+        if self._ap_kind is not None and self._ap_kind != ap:
+            self._ap_values[self._ap_kind] = self.ap_value.text()
+        if self._ap_kind != ap:
+            self.ap_value.setText(self._ap_values.get(ap, ""))
+        self._ap_kind = ap
+        label, tip = APERTURE_VALUE[ap]
+        self.ap_label.setText(label)
+        self.ap_value.setToolTip(tip)
+
+    def aperture_values(self):
+        """{"epd", "stop", "na": text}: the field's value for the chosen type, the kept
+        values for the others."""
+        out = dict(self._ap_values)
+        out[self.aperture.currentData()] = self.ap_value.text()
+        return out
 
     def _header(self, col, i, k):
         d = self.design
@@ -389,7 +413,14 @@ class LensDataEditor(QtWidgets.QWidget):
             system = dataclasses.replace(system, object_distance=D)
         else:
             system = dataclasses.replace(system, object_distance=None)
-        na = float(self.na.text() or 0)
+        vals = self.aperture_values()
+        try:
+            value = float(vals[ap] or 0)
+        except ValueError:
+            raise ValueError(f"{APERTURE_VALUE[ap][0]}: not a number") from None
+        na = value if ap == "na" else float(vals["na"] or 0.1)
+        if ap == "epd" and not value > 0:
+            raise ValueError("the entrance pupil diameter must be positive")
         if ap == "na":
             if not system.finite:
                 raise ValueError("an object-space NA needs a finite object distance")
@@ -397,13 +428,13 @@ class LensDataEditor(QtWidgets.QWidget):
                 raise ValueError("the object-space NA must be between 0 and 1")
         P = d.params["s"]
         if stop_mode:
-            sd = float(self.stop_sd.text() or 0)
+            sd = value
             if sd <= 0:
                 raise ValueError("a floating aperture needs the stop's semi-diameter")
             P = [dict(p) for p in P]
             P[d.problem.system.stop]["sd"] = jnp.asarray(sd)
         spec = dataclasses.replace(
-            d.spec, epd=float(self.epd.text()), fields=fields or ((0.0, 0.0),),
+            d.spec, epd=value if ap == "epd" else d.spec.epd, fields=fields or ((0.0, 0.0),),
             aperture=ap, na=na, field_norm=self.field_norm.currentData(),
             wavelengths=wls, wl_weights=ww if len(ww) == len(wls) else (1.0,) * len(wls),
             field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,

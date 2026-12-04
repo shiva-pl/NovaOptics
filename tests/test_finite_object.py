@@ -163,9 +163,18 @@ def test_system_tab_sets_the_object_distance():
     assert ed.obj_dist.isEnabled() and ed.fields_label.text() == "object heights [mm]"
     ed.obj_dist.setText("250")
     ed.fields.setText("0,0; 0,5")
+    # one value field for the chosen aperture type
+    assert ed.ap_label.text() == "entrance pupil diameter [mm]"
+    epd0 = ed.ap_value.text()
     ed.aperture.setCurrentIndex(ed.aperture.findData("na"))
-    assert ed.na.isEnabled() and not ed.epd.isEnabled()
-    ed.na.setText("0.05")
+    assert ed.ap_label.text() == "object-space NA" and ed.ap_value.text() == "0.1"
+    ed.ap_value.setText("0.05")
+    ed.aperture.setCurrentIndex(ed.aperture.findData("stop"))
+    assert ed.ap_label.text() == "stop semi-diameter [mm]"
+    ed.aperture.setCurrentIndex(ed.aperture.findData("epd"))
+    assert ed.ap_value.text() == epd0  # each type keeps its value
+    ed.aperture.setCurrentIndex(ed.aperture.findData("na"))
+    assert ed.ap_value.text() == "0.05"
     prob, params, spec, _ = ed.build()
     assert prob.system.object_distance == 250.0 and spec.aperture == "na"
     assert spec.epd == pytest.approx(2 * 250.0 * np.tan(np.arcsin(0.05)), rel=1e-6)

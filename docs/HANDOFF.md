@@ -193,6 +193,9 @@ screen, mirror, stop, break, dummy and image.
   choices. One wavelength or another configuration's field curves are computed by
   `runner.engine_performance` on a `Renderer` thread and cached per design in
   `app._PERF` (keyed by the design's `perf` object, so an edit invalidates them).
+- **System tab aperture:** one value field (`LensDataEditor.ap_value`) for the type in
+  the aperture list (EPD [mm], stop semi-diameter [mm] or object-space NA); the other
+  types' values are kept in `_ap_values` (`aperture_values()`).
 - **Removing designs:** `MainWindow.remove_designs` (File menu, Delete, context menu).
   Refused while `self.running`; the layout paths ("design k: name") are renumbered,
   editors get `show_design(None)`, and `_refresh_design` ignores removed designs.

@@ -910,7 +910,8 @@ the space, a mirror folds the beam; a surface is a dummy until it gets a curvatu
 and a medium after it, which makes it a refracting surface); *Remove* takes one
 out; references to surfaces (configuration operands, solves, merit rows) follow. The
 **System** tab holds the specification (the object at infinity or at a distance;
-aperture: entrance pupil, stop size or, for a finite object, object-space NA; fields,
+aperture: entrance pupil, stop size or, for a finite object, object-space NA, chosen
+in a list with one value field for the chosen type, each type keeping its value; fields,
 angles or object heights, and their normalization, wavelengths and weights, apodization, targets), the options of the design statistics
 (ignore lateral color: each wavelength about its own chief ray / centroid, for
 dispersing designs; configurations at their own wavelengths or all wavelengths on each
