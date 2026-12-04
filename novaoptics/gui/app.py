@@ -130,7 +130,10 @@ class Renderer(QObject):
                 out = self._fn(item)
             except Exception as e:  # noqa: BLE001 - shown in the plot
                 out = e
-            self.ready.emit(item, out)
+            try:
+                self.ready.emit(item, out)
+            except RuntimeError:  # the window closed while this was computed
+                return
 
 
 def _geometry(view):

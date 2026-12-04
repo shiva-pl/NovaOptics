@@ -18,12 +18,14 @@ import jax.numpy as jnp
 from PySide6 import QtWidgets
 from PySide6.QtCore import Qt, Signal
 
+from ..engine import apodization as AP
 from ..engine import merit as EM
 from ..engine import objects as OB
 from . import runner as R
 
-APOD = [("none", "none"), ("cosine: cos(π/2 · a · ρ)ⁿ", "cosine"), ("Gaussian: exp(−g ρ²)",
-                                                                      "gaussian")]
+APOD = [("none", "none"), ("cosine: cos(π/2 · a · ρ)ⁿ", "cosine"),
+        ("Gaussian: exp(−g ρ²)", "gaussian"), ("script: amplitude(x, y) on the pupil [mm]",
+                                               "script")]
 
 
 # aperture type -> (label of the value field, its tooltip)
@@ -118,14 +120,45 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_n.setToolTip("exponent n (>= 1)")
         self.apod_g = QtWidgets.QLineEdit("1")
         self.apod_g.setToolTip("Gaussian factor g: amplitude exp(-g) at the rim")
+        # a user script: amplitude(x, y, pupil) on the entrance pupil in mm
+        self.apod_script = QtWidgets.QComboBox()
+        self.apod_script.setEditable(True)
+        self.apod_script.addItems(AP.builtins())
+        self.apod_script.setMinimumWidth(130)
+        self.apod_script.setToolTip("a built-in apodization script or the path of your own "
+                                    ".py file defining amplitude(x, y, pupil) (see "
+                                    "engine/apodization.py); its parameters are set in it")
+        self.apod_browse = QtWidgets.QToolButton()
+        self.apod_browse.setText("…")
+        self.apod_browse.setToolTip("choose an apodization script file")
+        self.apod_browse.clicked.connect(self._browse_apod_script)
+        self.apod_doc = QtWidgets.QLabel("")
+        self.apod_doc.setStyleSheet("color: gray")
+        self.apod_script.currentTextChanged.connect(self._apod_changed)
+        self.apod.currentIndexChanged.connect(self._apod_changed)
+        self.apod_box = QtWidgets.QWidget()
+        hb = QtWidgets.QHBoxLayout(self.apod_box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        self._apod_widgets = {}
+        for lab, w, kinds in (("a", self.apod_a, ("cosine",)), ("n", self.apod_n, ("cosine",)),
+                              ("g", self.apod_g, ("gaussian",)),
+                              ("script", self.apod_script, ("script",)),
+                              ("", self.apod_browse, ("script",)),
+                              ("", self.apod_doc, ("script",))):
+            if lab:
+                lw = QtWidgets.QLabel(lab)
+                hb.addWidget(lw)
+                self._apod_widgets[lw] = kinds
+            hb.addWidget(w, 1 if w is self.apod_doc else 0)
+            self._apod_widgets[w] = kinds
+        hb.addStretch(1)
         self.fields_label = QtWidgets.QLabel("fields [deg]")
         rows = [[("object", self.obj_inf), ("object distance [mm]", self.obj_dist)],
                 [("aperture", self.aperture), (self.ap_label, self.ap_value)],
                 [(self.fields_label, self.fields), ("normalization", self.field_norm),
                  ("", self.field_btn)],
                 [("wavelengths [µm]", self.wls), ("weights", self.wlw), ("", self.quad_btn)],
-                [("apodization", self.apod), ("a", self.apod_a), ("n", self.apod_n),
-                 ("g", self.apod_g)],
+                [("apodization", self.apod), ("", self.apod_box)],
                 [("focal-length target [mm]", self.efl), ("max track [mm]", self.track)]]
         for r, items in enumerate(rows):
             c = 0
@@ -179,7 +212,7 @@ class LensDataEditor(QtWidgets.QWidget):
                   self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
-                  self.apod_g):
+                  self.apod_g, self.apod_script, self.apod_browse):
             w.setEnabled(on)
 
     # ------------------------------------------------------------------ load
@@ -222,12 +255,42 @@ class LensDataEditor(QtWidgets.QWidget):
         self.apod_a.setText(f"{spec.apod_a:g}")
         self.apod_n.setText(f"{spec.apod_n:g}")
         self.apod_g.setText(f"{spec.apod_g:g}")
+        self.apod_script.setCurrentText(spec.apod_script or
+                                        (AP.builtins()[0] if AP.builtins() else ""))
+        self._apod_changed()
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
         st = d.stats or {}
         self.st_ilc.setChecked(bool(st.get("ignore_lateral_color", False)))
         self.st_split.setChecked(bool(st.get("split", True)))
         self._load_configs()
+
+    def _apod_changed(self, *_):
+        """Show the parameters of the chosen apodization (a script: its picker and the
+        first line of its docstring)."""
+        kind = self.apod.currentData()
+        for w, kinds in self._apod_widgets.items():
+            w.setVisible(kind in kinds)
+        if kind == "script":
+            name = self.apod_script.currentText().strip()
+            self.apod_doc.setText(AP.describe(name) if name else "")
+
+    def _apod_script_name(self):
+        """The chosen apodization script ("" unless the apodization is a script); it must
+        exist."""
+        if self.apod.currentData() != "script":
+            return ""
+        name = self.apod_script.currentText().strip()
+        if not name:
+            raise ValueError("choose an apodization script")
+        AP.load(name)  # it exists and defines amplitude(x, y, pupil)
+        return name
+
+    def _browse_apod_script(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Apodization script", "",
+                                                        "Python scripts (*.py)")
+        if path:
+            self.apod_script.setCurrentText(path)
 
     def _finite(self):
         return not self.obj_inf.isChecked()
@@ -440,7 +503,8 @@ class LensDataEditor(QtWidgets.QWidget):
             field_weights=None if len(fields) != len(d.spec.fields) else d.spec.field_weights,
             ref=None if len(wls) != len(d.spec.wavelengths) else d.spec.ref,
             apodization=self.apod.currentData(), apod_a=float(self.apod_a.text() or 1),
-            apod_n=float(self.apod_n.text() or 2), apod_g=float(self.apod_g.text() or 1))
+            apod_n=float(self.apod_n.text() or 2), apod_g=float(self.apod_g.text() or 1),
+            apod_script=self._apod_script_name())
         t = d.problem.targets
         targets = dataclasses.replace(
             t, efl=float(self.efl.text()) if self.efl.text().strip() else None,

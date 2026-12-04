@@ -113,7 +113,9 @@ def free_mask(params, free):
 def _compiled(layout: Layout, spec: Spec, unravel, idx_key, transform, residual_fn=None):
     # an engine Problem's merit script can change on disk under the same (hashable) path
     stamp = getattr(layout, "cache_stamp", None)
-    key = (layout, spec, idx_key, transform, residual_fn, stamp() if callable(stamp) else None)
+    sstamp = getattr(spec, "cache_stamp", None)
+    key = (layout, spec, idx_key, transform, residual_fn, stamp() if callable(stamp) else None,
+           sstamp() if callable(sstamp) else None)
     with _LOCK:
         return _compiled_locked(key, layout, spec, unravel, idx_key, transform, residual_fn)
 

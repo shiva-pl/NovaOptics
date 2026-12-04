@@ -805,6 +805,14 @@ tracers agree to 1e-14 mm on all four example designs.
   n ≥ 1) or exp(−g ρ²), ρ the normalized entrance-pupil radius. It shapes the FFT and
   Rayleigh–Sommerfeld PSFs (and so the MTF; Strehl is relative to the apodized perfect
   pupil) and weights the wavefront RMS of the merit by the pupil intensity.
+  A **script** (`apodization="script"`, `Spec.apod_script`: a path or a built-in name
+  in `engine/apodizations/`) defines `amplitude(x, y, pupil)` on the entrance pupil in
+  millimetres (`engine/apodization.py`). It gets Cartesian coordinates and a `Pupil`
+  descriptor (today always `shape="circle"` with its `radius`; the program applies the
+  outline), so scripts carry over to non-circular pupils later. Parameters live in the
+  script; an edited script is re-read and recompiles (`Spec.cache_stamp`). Built in:
+  `zone_rings`, an opaque central dot of diameter `WIDTH` (1 mm) and then alternating
+  transparent and opaque rings `WIDTH` wide.
 * **Analysis** (`engine.analysis`): OPD maps; spot diagrams with RMS, GEO and Airy
   radius; FFT PSF (polychromatic, with Strehl ratio), sampled from the real image-space
   direction cosines; and sagittal/tangential MTF against the diffraction limit. These
@@ -912,7 +920,8 @@ out; references to surfaces (configuration operands, solves, merit rows) follow.
 **System** tab holds the specification (the object at infinity or at a distance;
 aperture: entrance pupil, stop size or, for a finite object, object-space NA, chosen
 in a list with one value field for the chosen type, each type keeping its value; fields,
-angles or object heights, and their normalization, wavelengths and weights, apodization, targets), the options of the design statistics
+angles or object heights, and their normalization, wavelengths and weights, apodization
+(cosine, Gaussian or a script, picked from the built-ins or a file), targets), the options of the design statistics
 (ignore lateral color: each wavelength about its own chief ray / centroid, for
 dispersing designs; configurations at their own wavelengths or all wavelengths on each
 image plane; the Performance tab adds the field scan: radial, or across the fields' x

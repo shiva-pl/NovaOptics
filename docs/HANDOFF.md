@@ -69,7 +69,14 @@ documentation*).
   `focal_length` uses `at_infinity(system)`; distortion uses
   `trace.ideal_image_height` (paraxial magnification for finite objects).
 - Field normalization: `field_norm` "radial" or "rectangular".
-- Apodization: cosine `cos(π/2·a·ρ)^n` or Gaussian `exp(−gρ²)` (`Spec.amplitude`).
+- Apodization: cosine `cos(π/2·a·ρ)^n`, Gaussian `exp(−gρ²)` or a script
+  (`engine/apodization.py`, built-ins in `engine/apodizations/`). Every caller goes
+  through `Spec.pupil_amplitude(px, py, epd)`: normalized pupil coordinates, scaled to mm
+  by the real entrance pupil diameter (`merit.script_epd`, traced, so a floating stop
+  rescales the pattern). Scripts take `(x, y, pupil)` with `pupil.shape == "circle"`
+  for now; a non-circular pupil would add shapes and its outline in the samplers, not
+  change the script API. `Spec.cache_stamp()` (script version) is in the keys of
+  `merit.compiled` and `optimize._compiled`.
 
 **Design model** (`engine/merit.py`, `engine/design.py`)
 - `Problem`, with multi-configuration through `Config` overrides batched with vmap.
@@ -207,7 +214,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
+| (this branch) | apodization scripts (`zone_rings`); one aperture value field |
+| `4ad0ed4` | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
 | `edd07c6` | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |
 | `e6fa293` | layout rays colored by field or wavelength |
 | `f9c3a92` | layout ray choice (field, wavelength); field / wavelength sampling dialogs |

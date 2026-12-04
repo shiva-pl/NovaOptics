@@ -335,13 +335,13 @@ def default_residuals(params, problem, spec, cfg, spot=True):
     dm = problem.merit.default
     if dm.target == "script" and not dm.script:
         raise ValueError("the merit's target is a script, but no script is chosen")
-    px, py, wt = (jnp.asarray(a) for a in Q.pupil(dm.rings, dm.arms, dm.arm_phase))
-    wt = Q.apodize(spec, px, py, wt)
+    px, py, wt0 = (jnp.asarray(a) for a in Q.pupil(dm.rings, dm.arms, dm.arm_phase))
     fields = jnp.asarray(_default_fields(dm, spec))
     configs = list(_default_configs(dm, problem))
     with_spot = dm.spot and spot
 
     def one(surfs, d):
+        wt = Q.apodize(spec, px, py, wt0, EM.script_epd(surfs, problem.system, spec))
         surfs = EM.virtual_petzval(surfs, problem.system, cfg["virtual_petzval"])
         out = []
         for j in range(d["wls"].shape[0]):

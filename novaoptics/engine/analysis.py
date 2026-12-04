@@ -179,7 +179,7 @@ def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
     W = np.asarray(opd).reshape(n, n) / (wl * 1e-3) if aberrated else np.zeros((n, n))
     W = W - W[mask].mean()
     P = np.zeros((n, n), complex)
-    amp = np.asarray(spec.amplitude(np.sqrt(X**2 + Y**2))) if hasattr(spec, "amplitude") else 1.0
+    amp = _pupil_amplitude(params, system, spec, X, Y)
     P[mask] = (amp * np.exp(2j * np.pi * W))[mask] if np.ndim(amp) else np.exp(2j * np.pi * W[mask])
     N = n * pad
     Pp = np.zeros((N, N), complex)
@@ -281,8 +281,8 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     g = np.linspace(-1.0, 1.0, n)
     X, Y = np.meshgrid(g, g)
     disc = X**2 + Y**2 <= 1.0
-    amp = np.asarray(spec.amplitude(np.sqrt(X**2 + Y**2))) if hasattr(spec, "amplitude") \
-        else np.ones_like(X)
+    amp = _pupil_amplitude(params, system, spec, X, Y)
+    amp = np.ones_like(X) if np.ndim(amp) == 0 else amp
     R_img = np.asarray(frames(params, system)[-1][1])
     total = ideal = None
     x = None
@@ -343,6 +343,17 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
 
 
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
+
+
+def _pupil_amplitude(params, system, spec, X, Y):
+    """Apodization amplitude on normalized pupil coordinates X, Y (1.0: none; an
+    apodization script is scaled by the actual entrance pupil diameter)."""
+    if not hasattr(spec, "pupil_amplitude") or spec.apodization == "none":
+        return 1.0
+    from .merit import script_epd
+
+    epd = script_epd(params, system, spec)
+    return np.asarray(spec.pupil_amplitude(X, Y, None if epd is None else float(epd)), float)
 
 
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),

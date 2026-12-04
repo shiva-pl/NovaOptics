@@ -219,7 +219,7 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
     from .quadrature import apodize
 
     px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(targets.n_rings, targets.n_arms))
-    wt = apodize(spec, px, py, wt)
+    wt = apodize(spec, px, py, wt, script_epd(surfs, system, spec))
     fields = jnp.asarray(spec.fields, float) if fields is None else fields
     wls = jnp.asarray(spec.wavelengths, float) if wls is None else wls
     ref = spec.ref_wavelength if ref_wl is None else ref_wl
@@ -460,6 +460,16 @@ def cache_stamp(problem):
     return f() if callable(f) else None
 
 
+def script_epd(surfs, system, spec):
+    """The entrance pupil diameter an apodization script is scaled by (None: no script,
+    nothing to compute)."""
+    if getattr(spec, "apodization", "none") != "script":
+        return None
+    from .trace import pupil_diameter
+
+    return pupil_diameter(surfs, system, spec)
+
+
 def compiled(name, problem, spec, fn):
     """fn(params) compiled once per (name, problem, spec) and version of the problem's
     merit script (Problem.cache_stamp; `problem` may also be a bare System).  Eager
@@ -468,7 +478,7 @@ def compiled(name, problem, spec, fn):
     out of them)."""
     from ..optimize import memory_pressure, register_cache, release_memory
 
-    key = (name, problem, spec, cache_stamp(problem))
+    key = (name, problem, spec, cache_stamp(problem), cache_stamp(spec))
     with _JIT_LOCK:
         if key in _JIT:
             _JIT.move_to_end(key)

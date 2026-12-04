@@ -371,6 +371,12 @@ def psf(surfs, system, spec, wl=None, region=None, n_r=None, nmax=None, n_u=48, 
     n_rho = suggest_n_rho(a, z, lam_m, ro_max, rho_margin)
     rho, w = gauss_legendre(a, n_rho)
     P = np.zeros((len(rho), n_phi), complex)
+    apod = getattr(spec, "apodization", "none") != "none"
+    epd = None
+    if getattr(spec, "apodization", "none") == "script":
+        from .trace import pupil_diameter
+
+        epd = float(pupil_diameter(surfs, system, spec, wl))
     for m in range(n_phi):
         col = ok[:, m]
         uu, rr, ww = u[col], rho_p[col, m], W[col, m]
@@ -382,7 +388,10 @@ def psf(surfs, system, spec, wl=None, region=None, n_r=None, nmax=None, n_u=48, 
         rd = r_of_u(ud)
         dens = ud / np.maximum(rd * np.abs(r_of_u(ud, 1)), 1e-300)  # |dA_e / dA_p|
         dens[0] = dens[1]
-        dens = dens * np.asarray(spec.amplitude(ud)) ** 2  # apodization (entrance pupil)
+        if apod:  # apodization (entrance pupil), along this azimuth
+            ph = phi_e[m]
+            dens = dens * np.asarray(spec.pupil_amplitude(ud * np.cos(ph), ud * np.sin(ph),
+                                                          epd), float) ** 2
         inside = rho <= rd[-1]
         ui = np.interp(rho[inside], rd, ud)
         amp = np.sqrt(np.interp(ui, ud, dens))

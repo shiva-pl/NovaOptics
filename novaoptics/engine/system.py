@@ -94,7 +94,8 @@ class Spec:
     wl_weights: tuple = (1.0, 1.0, 1.0)
     field_weights: tuple = None
     ref: int = None  # index of the reference wavelength (default: middle)
-    # pupil apodization (amplitude, rho = normalized entrance-pupil radius):
+    # pupil apodization (amplitude, rho = normalized entrance-pupil radius); "script":
+    # a user script on the entrance pupil in mm (apod_script, see engine/apodization.py)
     #   "cosine"   cos(pi/2 a rho)^n, a in [0, 1] (1: zero at the rim), n >= 1
     #   "gaussian" exp(-g rho^2)
     # system aperture: "epd" (entrance pupil diameter `epd`) or "stop" (float by stop
@@ -118,9 +119,37 @@ class Spec:
     apod_a: float = 1.0
     apod_n: float = 2.0
     apod_g: float = 1.0
+    # apodization "script": a script (path or built-in name) defining
+    # amplitude(x, y, pupil) on the entrance pupil in mm (engine/apodization.py)
+    apod_script: str = ""
+
+    def cache_stamp(self):
+        """What compiled programs depend on beyond this (hashable) spec: the version of
+        the apodization script (its file can change while its name stays the same)."""
+        if self.apodization != "script" or not self.apod_script:
+            return None
+        from .apodization import stamp
+
+        return stamp(self.apod_script)
+
+    def pupil_amplitude(self, px, py, epd=None):
+        """Pupil amplitude at normalized entrance-pupil coordinates (px, py) (the unit
+        disc); epd: the entrance pupil diameter [mm] (default self.epd), which scales
+        them to the millimetres an apodization script works in."""
+        if self.apodization == "script":
+            from .apodization import Pupil, amplitude
+
+            if not self.apod_script:
+                raise ValueError("the apodization is a script, but no script is chosen")
+            R = 0.5 * (self.epd if epd is None else epd)
+            return amplitude(self.apod_script, px * R, py * R, Pupil("circle", R))
+        return self.amplitude(jnp.sqrt(px * px + py * py))
 
     def amplitude(self, rho):
-        """Pupil amplitude at normalized radius rho (numpy or jax arrays)."""
+        """Pupil amplitude at normalized radius rho (numpy or jax arrays) of the
+        rotationally symmetric apodizations (a script: pupil_amplitude)."""
+        if self.apodization == "script":
+            return self.pupil_amplitude(rho, 0.0 * rho)
         if self.apodization == "cosine":
             c = jnp.cos(0.5 * jnp.pi * self.apod_a * jnp.clip(rho, 0.0, 1.0))
             return jnp.maximum(c, 0.0) ** self.apod_n
