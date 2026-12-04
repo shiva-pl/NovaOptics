@@ -342,6 +342,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.perf_worker.ready.connect(self._on_performance)
         self._perf_shown = None
         self._analysis_shown = None
+        self._analysis_drawn = None  # (panels, view, title) of the analysis on screen
 
         self._build_menu()
         split = QtWidgets.QSplitter(Qt.Horizontal)
@@ -738,6 +739,10 @@ class MainWindow(QtWidgets.QMainWindow):
                                  "around the reference chief ray, lateral color included)")
         self.psf_pixel = _spin(0.0, 1000.0, 0.0, 0.1, 3, " µm")
         self.psf_pixel.setToolTip("PSF pixel size (0: automatic, a quarter of λ / 2NA)")
+        self.psf_log = QtWidgets.QCheckBox("log scale")
+        self.psf_log.setChecked(True)
+        self.psf_log.setToolTip("PSF images (FFT and Rayleigh-Sommerfeld) on a log10 scale "
+                                "(4 decades); off: linear")
         self.psf_grid = _ispin(16, 1024, 128)
         self.psf_grid.setToolTip("PSF grid size [pixels]")
         self.sampling = QtWidgets.QComboBox()
@@ -749,6 +754,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._opt_widgets = {}
         for w_, lab, views_ in ((self.opd_tilt, "", ("overview", "opd")),
                                 (self.psf_tilt, "", ("overview", "psf")),
+                                (self.psf_log, "", ("overview", "psf", "rs")),
                                 (self.psf_pixel, "pixel", ("overview", "psf")),
                                 (self.psf_grid, "grid", ("overview", "psf")),
                                 (self.sampling, "pupil sampling", ("overview", "psf", "mtf"))):
@@ -763,6 +769,7 @@ class MainWindow(QtWidgets.QMainWindow):
         r3.addStretch(1)
         for w_ in (self.opd_tilt, self.psf_tilt):
             w_.toggled.connect(lambda _: self._refresh_analysis())
+        self.psf_log.toggled.connect(lambda _: self._draw_analysis())  # no recomputation
         for w_ in (self.psf_pixel, self.psf_grid):
             w_.editingFinished.connect(self._refresh_analysis)
         self.sampling.currentIndexChanged.connect(lambda _: self._refresh_analysis())
@@ -1037,7 +1044,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self.paths[name] = d.snaps or [_FinalSnap(d)]
             self.path_spec[name] = d.spec
-        self._analysis_shown = self._perf_shown = None
+        self._analysis_shown = self._perf_shown = self._analysis_drawn = None
         self._sync_sources()
         if self.designs:
             self.table.selectRow(min(self.table.currentRow(), len(self.designs) - 1)
@@ -1156,18 +1163,27 @@ class MainWindow(QtWidgets.QMainWindow):
         d, k, _, view, split = key[:5]
         if key != self._analysis_shown:
             return  # a newer request is on its way
-        fig = self.analysis_plot.figure
         if isinstance(res, Exception):
+            self._analysis_drawn = None
             self.analysis_plot.message(f"analysis failed: {res}")
             self.analysis_status.setText("")
             return
-        from ..engine.plots import analysis_views
-
         where = "on-axis field" if view == "rs" else f"field {self.field_box.itemText(k)}"
         mode = " · each wavelength on its own image plane" if split else ""
-        analysis_views(fig, res, view, f"{d.name} · {where}{mode}")
-        self.analysis_plot.canvas.draw_idle()
+        self._analysis_drawn = (res, view, f"{d.name} · {where}{mode}")
+        self._draw_analysis()
         self.analysis_status.setText(_analysis_summary(res))
+
+    def _draw_analysis(self):
+        """(Re)draw the last analysis result (e.g. with the other PSF scale)."""
+        if self._analysis_drawn is None:
+            return
+        from ..engine.plots import analysis_views
+
+        res, view, title = self._analysis_drawn
+        analysis_views(self.analysis_plot.figure, res, view, title,
+                       log=self.psf_log.isChecked())
+        self.analysis_plot.canvas.draw_idle()
 
     def _refresh_rx(self, sel):
         out = []

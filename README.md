@@ -849,7 +849,9 @@ tilt removed by default (centered on its own image point) or placed where it lan
 around the reference chief ray (dispersion and lateral color visible; the tilt moves
 the grid instead of being sampled on the pupil, so a far-off PSF does not alias); the
 pupil sampling of the PSF and MTF (it sets the image window, λ / (NA · 2/(n − 1)), and
-the MTF's resolution). By default all wavelengths
+the MTF's resolution); *log scale* (on by default) shows the FFT and Rayleigh–Sommerfeld
+PSF images over four decades (log10), off shows them linear (redrawn without
+recomputing). By default all wavelengths
 are evaluated on the selected configuration's image plane, polychromatic or one
 wavelength. For multi-configuration designs whose configurations evaluate their own
 wavelengths (spectrum from defocus), *wavelength per configuration* shows a matrix:

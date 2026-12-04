@@ -351,6 +351,15 @@ def test_image_analysis_views_and_wavelength_split():
     panels = _analysis((d, 0, 0, "rs", True, 0, 0.0, 30.0, "cartesian"))
     analysis_views(fig, panels, "rs")
     assert [p[1]["rs"]["region"] for p in panels] == [("disc", 0.015)] * 2
+    # linear PSF scale: the colorbars say so
+    analysis_views(fig, panels, "rs", log=False)
+    labels = [ax.get_ylabel() for ax in fig.axes]
+    assert "relative to the perfect peak" in labels and not any("log10" in t for t in labels)
+    (_, ov), = _analysis((d, 0, 0, "overview", False, 0, 0.0, 0.0, "cartesian"))
+    for log in (True, False):
+        analysis_views(fig, [("sfd", ov)], "overview", log=log)
+        assert any(("log10" in ax.get_ylabel()) == log and "perfect peak" in ax.get_ylabel()
+                   for ax in fig.axes)
 
 
 def _two_config_design():
@@ -444,6 +453,9 @@ def test_rs_cartesian_and_polar_views():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = MainWindow()
     assert w.rs_cart.isChecked() and w._rs_view() == "cartesian"
+    assert w.psf_log.isChecked()  # PSF images: log scale by default
+    w._analysis_drawn = None
+    w.psf_log.setChecked(False)  # nothing drawn yet: nothing to redraw
     assert w.rs_phi_box.isHidden()
     w.rs_polar.setChecked(True)
     assert not w.rs_phi_box.isHidden() and w._rs_view() == ("polar", 0.0, 360.0)

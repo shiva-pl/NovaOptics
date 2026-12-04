@@ -150,36 +150,39 @@ def draw_rs(fig, ax, r, log=True):
     _label(ax, f"RS PSF ({kind}, {where})  peak {r['peak']:.3f}")
 
 
-def draw_view(fig, ax, data, view, title=None):
-    """One analysis panel: view in ("spot", "opd", "psf", "mtf", "rs")."""
+def draw_view(fig, ax, data, view, title=None, log=True):
+    """One analysis panel: view in ("spot", "opd", "psf", "mtf", "rs"); log: the PSF
+    images on a log10 scale (else linear)."""
     if view == "spot":
         draw_spots(ax, data["spot"])
     elif view == "opd":
         draw_opd(fig, ax, data["opd"])
     elif view == "psf":
-        draw_psf(fig, ax, data["psf"])
+        draw_psf(fig, ax, data["psf"], log=log)
     elif view == "mtf":
         draw_mtf(ax, data["mtf"])
     elif view == "rs":
-        draw_rs(fig, ax, data["rs"])
+        draw_rs(fig, ax, data["rs"], log=log)
     if title:
         ax.set_title(title + "\n" + ax.get_title(loc="left"), fontsize=8, color=INK,
                      loc="left")
 
 
-def analysis_views(fig, panels, view, title=""):
+def analysis_views(fig, panels, view, title="", log=True):
     """Analysis figure.  panels: [(label, data)], one per configuration evaluated (one:
     the usual layout; several: a matrix, one column per configuration / wavelength).
     view: "overview" (spot, OPD, PSF, MTF; with several panels: spots and PSFs) or one of
-    the analyses."""
+    the analyses.  log: PSF images (FFT and Rayleigh-Sommerfeld) on a log10 scale, else
+    linear."""
     fig.clear()
     if len(panels) == 1:
         label, data = panels[0]
         if view == "overview":
-            analysis_figure(fig, data["spot"], data["opd"], data["psf"], data["mtf"], title)
+            analysis_figure(fig, data["spot"], data["opd"], data["psf"], data["mtf"], title,
+                            log=log)
             return
         ax = fig.subplots(1, 1)
-        draw_view(fig, ax, data, view)
+        draw_view(fig, ax, data, view, log=log)
     else:
         rows_of = ("spot", "psf") if view == "overview" else (view,)
         if view == "mtf":  # one plot: a pair of curves per configuration
@@ -205,17 +208,17 @@ def analysis_views(fig, panels, view, title=""):
             a = np.atleast_2d(fig.subplots(len(rows_of), n, squeeze=False))
             for i, v in enumerate(rows_of):
                 for j, (label, data) in enumerate(panels):
-                    draw_view(fig, a[i, j], data, v, label if i == 0 else None)
+                    draw_view(fig, a[i, j], data, v, label if i == 0 else None, log=log)
     if title:
         fig.suptitle(title, fontsize=9, color=INK, x=0.01, ha="left")
 
 
-def analysis_figure(fig, sp, o, p, m, title=""):
+def analysis_figure(fig, sp, o, p, m, title="", log=True):
     fig.clear()
     a = fig.subplots(2, 2)
     draw_spots(a[0, 0], sp)
     draw_opd(fig, a[0, 1], o)
-    draw_psf(fig, a[1, 0], p)
+    draw_psf(fig, a[1, 0], p, log=log)
     draw_mtf(a[1, 1], m)
     if title:
         fig.suptitle(title, fontsize=9, color=INK, x=0.01, ha="left")
