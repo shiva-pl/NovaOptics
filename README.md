@@ -820,7 +820,11 @@ tracers agree to 1e-14 mm on all four example designs.
   integral is a short sum and the radial one composite Gauss–Legendre. The field is
   computed on a disc around the axis (default) or on an annulus of given radius and
   width (ring foci, axicons), and kept as angular harmonics on Chebyshev radii, so
-  cartesian images are synthesized exactly. The compiled FastRSPolar extension is used
+  images are synthesized exactly: *cartesian* (an x-y image of the disc or of the
+  whole annulus) or *polar* (radius across the annulus' width, r − w/2 … r + w/2,
+  against the azimuth, 0 … 2π by default or any range; the azimuths are summed by FFT
+  with enough samples for the 2·nmax harmonics of the intensity), chosen in the Image
+  analysis tab. The compiled FastRSPolar extension is used
   when importable (`FASTRSPOLAR_PATH`), else the same algorithm in numpy; the two agree
   to 1e-12. Checked against the brute-force 2-D integral (1e-9), the FFT PSF of a
   singlet (Strehl 0.9995 / 0.9921 / 0.801 vs 0.9995 / 0.9921 / 0.803 from F/21 to F/7)
@@ -911,7 +915,9 @@ angles or object heights, and their normalization, wavelengths and weights, apod
 (ignore lateral color: each wavelength about its own chief ray / centroid, for
 dispersing designs; configurations at their own wavelengths or all wavelengths on each
 image plane; the Performance tab adds the field scan: radial, or across the fields' x
-or y range, e.g. along a slit) and the configurations, whose operands are object parameters.
+or y range, e.g. along a slit, and shows all configurations or one, polychromatic or
+at one wavelength, computed in the background) and the configurations, whose operands
+are object parameters.
 Two generators fill the specification, each in a dialog with a preview: *Field
 sampling…* places field points along y, along x or on an x-y grid, linear or equal-area
 (radii ∝ √k: equal areas of the field between them), from 0 or from −max to +max,
@@ -922,7 +928,9 @@ sampling…* gives the prolate-spheroidal Gaussian quadrature (nodes and weights
 equally spaced wavelengths with equal weights, uniform in λ or in arcsin(0.1 µm/λ)
 (≈ wavenumber); the weights are plotted.
 Surface-by-surface data is used only for Zemax files. Designs can be saved and reopened as JSON, including
-their layout and catalog, and figures can be exported.
+their layout and catalog, and figures can be exported. Designs leave the list with
+*File › Remove selected designs…* (or Delete / the table's context menu), after a
+confirmation, except while a run is in progress.
 
 ![GUI during a run](docs/gui_live_morph.png)
 

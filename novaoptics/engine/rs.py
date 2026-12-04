@@ -220,6 +220,35 @@ class RSResult:
         X, Y = np.meshgrid(x, x)
         return x, x, self.intensity(np.hypot(X, Y), np.arctan2(Y, X))
 
+    def polar_samples(self, phi_range=(0.0, 2 * np.pi)):
+        """Azimuth samples that resolve the intensity over phi_range: the field holds
+        harmonics up to nmax, its intensity up to 2 nmax."""
+        frac = max((phi_range[1] - phi_range[0]) / (2 * np.pi), 1e-3)
+        return int(min(max(721, 2 * (4 * self.nmax + 1) * frac), 16384))
+
+    def polar(self, n_r=201, phi_range=(0.0, 2 * np.pi), n_phi=None):
+        """(r, phi, I [n_r, n_phi]) on a polar grid: r across the computed radii (the
+        annulus' width, or the disc's radius), phi over phi_range [rad]; I in Strehl
+        units.  The azimuths are summed by FFT."""
+        p0, p1 = (float(v) for v in phi_range)
+        n_phi = self.polar_samples((p0, p1)) if n_phi is None else int(n_phi)
+        r = np.linspace(self.ro[0], self.ro[-1], n_r)
+        Ur = barycentric(self.ro, self.Un, r)  # [n_r, 2 nmax + 1]
+        span = p1 - p0
+        full = abs(span - 2 * np.pi) < 1e-12
+        phi = p0 + span * np.arange(n_phi) / (n_phi if full else max(n_phi - 1, 1))
+        n = np.arange(-self.nmax, self.nmax + 1)
+        if full and n_phi >= 2 * self.nmax + 1:  # an FFT over the whole circle
+            C = np.zeros((n_r, n_phi), complex)
+            C[:, n % n_phi] = Ur * np.exp(1j * n * p0)[None, :]
+            U = np.fft.ifft(C, axis=1) * n_phi
+        else:
+            U = np.zeros((n_r, n_phi), complex)
+            for k in range(0, n_phi, 512):  # in blocks (memory)
+                ph = phi[k:k + 512]
+                U[:, k:k + 512] = Ur @ np.exp(1j * n[:, None] * ph[None, :])
+        return r, phi, np.abs(U) ** 2 / self.norm
+
     def profile(self, n=400, phi=np.pi / 2):
         r = np.linspace(self.ro[0], self.ro[-1], n)
         return r, self.intensity(r, np.full_like(r, phi))

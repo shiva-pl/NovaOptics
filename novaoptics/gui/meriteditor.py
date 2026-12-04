@@ -174,6 +174,10 @@ class MeritEditor(QtWidgets.QWidget):
         from . import runner as R
 
         self.design = d
+        if d is None:  # no design (all removed)
+            self.info.setText("No design.")
+            self.setEnabled(False)
+            return
         if not isinstance(d, R.EngineDesign):
             self.info.setText(f"{d.name}: an element design; its merit is the pipeline's. Use "
                               "Design → Edit as objects to give it a merit function.")

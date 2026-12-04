@@ -107,27 +107,42 @@ def draw_mtf(ax, m, max_freq=None):
 
 def draw_rs(fig, ax, r, log=True):
     """Rayleigh-Sommerfeld PSF (analysis.rs_psf): the cartesian image (a disc around the
-    axis, a window on the annulus, or the whole ring)."""
-    if "ring" in r:
+    axis, or the whole annulus) or the polar one (radius against azimuth)."""
+    polar = "polar" in r
+    if polar:
+        rr, ph, I = r["polar"]
+        p0, p1 = r.get("polar_range", (ph[0], ph[-1]))
+        extent = (p0, p1, rr[0], rr[-1])
+    elif "ring" in r:
         x, y, I = r["ring"]
-        x, y, unit = x, y, "mm"
+        extent, unit = (x[0], x[-1], y[0], y[-1]), "mm"
     else:
         x, y, I, unit = r["x_um"], r["y_um"], r["I"], "µm"
+        extent = (x[0], x[-1], y[0], y[-1])
     # a ring spreads its light around the circumference: scale it to its own peak (the
     # title keeps the peak relative to a perfect point focus)
     ring = r["region"][0] == "annulus"
     if ring:
         I = I / np.nanmax(I)
     img = np.log10(np.maximum(I, 1e-6)) if log else I
-    im = ax.imshow(img, origin="lower", extent=(x[0], x[-1], y[0], y[-1]), cmap="magma",
-                   vmin=-4 if log else 0, vmax=0 if log else None)
+    im = ax.imshow(img, origin="lower", extent=extent, cmap="magma",
+                   vmin=-4 if log else 0, vmax=0 if log else None,
+                   aspect="auto" if polar else "equal", interpolation="nearest" if polar
+                   else "antialiased")
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
     cb.ax.tick_params(labelsize=7)
     cb.set_label(("log10 " if log else "") + ("relative to the ring's peak" if ring else
                                               "relative to the perfect peak"), fontsize=7)
     ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
-    ax.set_xlabel(f"x [{unit}]", fontsize=8, color=INK)
-    ax.set_ylabel(f"y [{unit}]", fontsize=8, color=INK)
+    if polar:
+        k = np.arange(np.ceil(p0 / (np.pi / 2) - 1e-9), np.floor(p1 / (np.pi / 2) + 1e-9) + 1)
+        names = {0: "0", 1: "π/2", 2: "π", 3: "3π/2", 4: "2π"}
+        ax.set_xticks(k * np.pi / 2, [names.get(int(v), f"{v / 2:g}π") for v in k])
+        ax.set_xlabel("azimuth φ [rad]", fontsize=8, color=INK)
+        ax.set_ylabel("radius r [mm]", fontsize=8, color=INK)
+    else:
+        ax.set_xlabel(f"x [{unit}]", fontsize=8, color=INK)
+        ax.set_ylabel(f"y [{unit}]", fontsize=8, color=INK)
     wls = r["wavelengths"]
     kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
     reg = r["region"]

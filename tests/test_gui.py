@@ -336,18 +336,124 @@ def test_image_analysis_views_and_wavelength_split():
     d = R.EngineDesign("sfd", prob, P, spec)
     fig = Figure()
     # default: both wavelengths on configuration 1's image plane
-    (_, one), = _analysis((d, 0, 0, "spot", False, 0, 0.0, 0.0, False))
+    (_, one), = _analysis((d, 0, 0, "spot", False, 0, 0.0, 0.0, "cartesian"))
     assert len(one["spot"]["spots"]) == 2
-    (_, mono), = _analysis((d, 0, 0, "psf", False, 2, 0.0, 0.0, False))
+    (_, mono), = _analysis((d, 0, 0, "psf", False, 2, 0.0, 0.0, "cartesian"))
     assert mono["psf"]["wavelengths"] == [0.6]
     # split: one panel per configuration, its own wavelength on its own image plane
-    panels = _analysis((d, 1, 0, "overview", True, 0, 0.0, 0.0, False))
+    panels = _analysis((d, 1, 0, "overview", True, 0, 0.0, 0.0, "cartesian"))
     assert len(panels) == 2 and [p[1]["psf"]["wavelengths"] for p in panels] == [[0.5], [0.6]]
     analysis_views(fig, panels, "overview")
     assert len(fig.axes) >= 4
     # Rayleigh-Sommerfeld PSF on axis (and as a matrix over the configurations)
-    (_, r), = _analysis((d, 0, 0, "rs", False, 1, 0.0, 0.0, False))
+    (_, r), = _analysis((d, 0, 0, "rs", False, 1, 0.0, 0.0, "cartesian"))
     assert r["rs"]["region"][0] == "disc" and 0 < r["rs"]["peak"] <= 1.0
-    panels = _analysis((d, 0, 0, "rs", True, 0, 0.0, 30.0, False))
+    panels = _analysis((d, 0, 0, "rs", True, 0, 0.0, 30.0, "cartesian"))
     analysis_views(fig, panels, "rs")
     assert [p[1]["rs"]["region"] for p in panels] == [("disc", 0.015)] * 2
+
+
+def _two_config_design():
+    from novaoptics.engine import Builder, Spec as ESpec
+    from novaoptics.engine import design as ED
+    from novaoptics.engine import merit as EM
+
+    b = Builder()
+    b.stop(t=0.0)
+    b.add(c=1 / 51.68, t=4.0, material="N-BK7")
+    b.add(c=-1 / 300.0, t=83.0)
+    b.image()
+    system, prm = b.build()
+    spec = ESpec(epd=8.0, fields=((0.0, 0.0), (0.0, 2.0)), wavelengths=(0.5, 0.6),
+                 wl_weights=(1.0, 1.0))
+    prob = EM.Problem(system, (EM.Config(),))
+    prob, P = ED.per_wavelength_focus(prob, EM.make_params(prm, prob), spec)
+    key = EM.key_name(len(system.surfaces) - 2, "t")
+    P["mc"][1][key] = P["mc"][1][key] + 0.5  # the second configuration focuses further
+    return R.evaluate_engine(R.EngineDesign("sfd", prob, P, spec))
+
+
+def test_performance_configuration_and_wavelength():
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.gui.app import MainWindow, _cached_performance, _performance
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    d = _two_config_design()
+    w.add_design(d)
+    w.tabs.setCurrentWidget(w.perf_plot.parentWidget())
+    assert [w.perf_config.itemData(i) for i in range(w.perf_config.count())] == [None, 0, 1]
+    assert not w.perf_config.isHidden()
+    assert [w.perf_wl.itemData(i) for i in range(w.perf_wl.count())] == [None, 0.5, 0.6]
+    # one wavelength: computed off the GUI thread (here directly), then drawn
+    w.perf_wl.setCurrentIndex(1)
+    w.perf_config.setCurrentIndex(2)
+    key = w._perf_key([d])
+    assert key == ((d,), 0.5, 1) and _cached_performance(key) is None
+    (q,) = _performance(key)
+    assert q["wavelength"] == 0.5 and q["curve_config"] == 1
+    assert len(q["configs"]) == 2
+    # configuration 2 is defocused: at one wavelength it is worse than configuration 1
+    assert q["configs"][1]["rms_wfe"][0] > q["configs"][0]["rms_wfe"][0]
+    w._refresh_perf([d])
+    assert w.perf_plot.figure.axes and "500.0 nm" in w.perf_plot.figure.texts[0].get_text()
+    w.close()
+    app.processEvents()
+
+
+def test_remove_designs_from_the_list():
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    a, b, c = w.new_design(), w.new_design(), w.new_design()
+    assert w.table.rowCount() == 3 and w._design_path_name(c) in w.paths
+    w.running = True  # a run in progress may still use or add designs
+    assert w.remove_designs([b], confirm=False) == 0 and w.table.rowCount() == 3
+    w.running = False
+    assert w.remove_designs([b], confirm=False) == 1
+    assert w.designs == [a, c] and w.table.rowCount() == 2
+    assert [w.table.item(r, 0).text() for r in range(2)] == [a.name, c.name]
+    # the layout paths are renumbered: "design 2" is now c
+    names = [n for n in w.paths if n.startswith("design ")]
+    assert names == [f"design 1: {a.name}", f"design 2: {c.name}"]
+    assert w.selected() and w.lensdata.design in (a, c)
+    w._refresh_design(b)  # a re-evaluation that finishes after the removal is ignored
+    assert w.remove_designs([a, c], confirm=False) == 2
+    assert w.designs == [] and w.table.rowCount() == 0
+    assert w.lensdata.design is None and w.objecteditor.design is None
+    assert not [n for n in w.paths if n.startswith("design ")]
+    w.close()
+    app.processEvents()
+
+
+def test_rs_cartesian_and_polar_views():
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.gui.app import MainWindow, _analysis
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    assert w.rs_cart.isChecked() and w._rs_view() == "cartesian"
+    assert w.rs_phi_box.isHidden()
+    w.rs_polar.setChecked(True)
+    assert not w.rs_phi_box.isHidden() and w._rs_view() == ("polar", 0.0, 360.0)
+    w.rs_phi0.setValue(90.0)
+    w.rs_phi1.setValue(90.0)  # an empty range: the whole ring from there
+    assert w._rs_view() == ("polar", 90.0, 450.0)
+    d = _two_config_design()
+    (_, r), = _analysis((d, 0, 0, "rs", False, 1, 0.0, 30.0, ("polar", 0.0, 180.0)))
+    rr, phi, img = r["rs"]["polar"]
+    assert rr[0] == 0.0 and rr[-1] == pytest.approx(0.015)
+    assert phi[0] == 0.0 and phi[-1] == pytest.approx(np.pi) and img.shape == (201, len(phi))
+    w.close()
+    app.processEvents()

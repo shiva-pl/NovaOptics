@@ -181,7 +181,7 @@ def _analysis(req):
     or, split by wavelength, one panel per configuration on its own image plane."""
     from ..engine import analysis as EA
 
-    d, k, c, view, split, wl_idx, rs_R, rs_w, ring = req[:9]
+    d, k, c, view, split, wl_idx, rs_R, rs_w, rs_view = req[:9]
     o = dict(req[9]) if len(req) > 9 else {}
     opts = dict(opd_remove_tilt=o.get("opd_tilt", False), psf_remove_tilt=o.get("psf_tilt", True),
                 psf_pixel_um=o.get("pixel") or None, psf_size=int(o.get("grid", 128)),
@@ -202,13 +202,58 @@ def _analysis(req):
             field = spec.fields[min(k, len(spec.fields) - 1)]
             wl = ", ".join(f"{w * 1e3:.0f} nm" for w in spec.wavelengths)
             panels.append((f"{conf.name or f'config {ci + 1}'} ({wl})",
-                           EA.compute(params, system, spec, field, views, None, region, ring,
+                           EA.compute(params, system, spec, field, views, None, region, rs_view,
                                       **opts)))
         return panels
     system, params, spec = _engine_model(d, c, common=True)
     field = spec.fields[min(k, len(spec.fields) - 1)]
     wl = None if wl_idx <= 0 else spec.wavelengths[min(wl_idx - 1, len(spec.wavelengths) - 1)]
-    return [(d.name, EA.compute(params, system, spec, field, views, wl, region, ring, **opts))]
+    return [(d.name, EA.compute(params, system, spec, field, views, wl, region, rs_view, **opts))]
+
+
+_PERF = {}  # (id(design), wavelength, configuration) -> (design.perf it was made for, stats)
+
+
+def _perf_wanted(d, wl, conf):
+    """None if the design's own statistics serve (polychromatic, first configuration's
+    field curves), else the (wavelength, curve configuration) to compute."""
+    if not isinstance(d, R.EngineDesign) or (wl is None and not conf):
+        return None
+    return wl, int(conf or 0)
+
+
+def _cached_performance(key):
+    """The statistics of every design of a Performance request, or None if some must be
+    computed first (see _performance)."""
+    sel, wl, conf = key
+    out = []
+    for d in sel:
+        want = _perf_wanted(d, wl, conf)
+        if want is None:
+            out.append(d.perf)
+            continue
+        hit = _PERF.get((id(d),) + want)
+        if hit is None or hit[0] is not d.perf:  # none yet, or the design changed
+            return None
+        out.append(hit[1])
+    return out
+
+
+def _performance(key):
+    """Compute (off the GUI thread) and cache what _cached_performance lacks."""
+    sel, wl, conf = key
+    for d in sel:
+        want = _perf_wanted(d, wl, conf)
+        if want is None:
+            continue
+        hit = _PERF.get((id(d),) + want)
+        if hit is None or hit[0] is not d.perf:
+            if len(_PERF) > 64:
+                _PERF.clear()
+            perf = d.perf
+            _PERF[(id(d),) + want] = (perf, R.engine_performance(d, wavelength=want[0],
+                                                                 curve_config=want[1]))
+    return _cached_performance(key)
 
 
 def _analysis_summary(panels):
@@ -290,6 +335,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.renderer.ready.connect(self._on_geometry)
         self.analyzer = Renderer(_analysis, "novaoptics-analysis")
         self.analyzer.ready.connect(self._on_analysis)
+        self.perf_worker = Renderer(_performance, "novaoptics-performance")
+        self.perf_worker.ready.connect(self._on_performance)
+        self._perf_shown = None
         self._analysis_shown = None
 
         self._build_menu()
@@ -328,6 +376,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction("&Import .zmx…", self.import_zmx)
         m.addAction("Load &glass catalogs (.agf)…", self.load_catalogs)
         m.addAction("E&xport .zmx…", self.export_zmx)
+        m.addSeparator()
+        a = m.addAction("&Remove selected designs…", lambda: self.remove_designs())
+        a.setToolTip("remove the selected designs from the list (not while a run is going)")
         m.addSeparator()
         a = m.addAction("&Quit", self.close)
         a.setShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Quit))
@@ -579,6 +630,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_box.activated.connect(lambda _: self._scan_changed())
         row.addWidget(QtWidgets.QLabel("Field scan"))
         row.addWidget(self.scan_box)
+        self.perf_config = QtWidgets.QComboBox()
+        self.perf_config.setToolTip("the configurations of the selected surface designs: all "
+                                    "(the further ones dashed) or one; the field curves are "
+                                    "of the first or the chosen one")
+        self.perf_config_label = QtWidgets.QLabel("Configuration")
+        row.addWidget(self.perf_config_label)
+        row.addWidget(self.perf_config)
+        self.perf_wl = QtWidgets.QComboBox()
+        self.perf_wl.setToolTip("polychromatic (each configuration at its wavelengths) or "
+                                "one wavelength for every configuration")
+        row.addWidget(QtWidgets.QLabel("Wavelength"))
+        row.addWidget(self.perf_wl)
+        for box in (self.perf_config, self.perf_wl):
+            box.activated.connect(lambda _: self._refresh_perf(self.selected()))
         row.addStretch(1)
         lay.addLayout(row)
         self.perf_plot = PlotPanel((9, 6))
@@ -625,13 +690,36 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rs_width = _spin(0.0, 1e5, 0.0, 5.0, 2, " µm")
         self.rs_width.setToolTip("width of the annulus, or the diameter of the disc on axis "
                                  "(0: automatic, 16 Airy radii)")
-        self.rs_ring = QtWidgets.QCheckBox("whole ring")
+        self.rs_cart = QtWidgets.QRadioButton("cartesian")
+        self.rs_cart.setToolTip("an x-y image: the disc on axis, or the whole annulus")
+        self.rs_polar = QtWidgets.QRadioButton("polar")
+        self.rs_polar.setToolTip("radius (across the width) against the azimuth")
+        self.rs_cart.setChecked(True)
+        grp = QtWidgets.QButtonGroup(self.rs_row)
+        grp.addButton(self.rs_cart)
+        grp.addButton(self.rs_polar)
+        self.rs_phi0 = _spin(-360.0, 360.0, 0.0, 15.0, 1, "°")
+        self.rs_phi1 = _spin(-360.0, 720.0, 360.0, 15.0, 1, "°")
+        self.rs_phi0.setToolTip("polar view: first azimuth")
+        self.rs_phi1.setToolTip("polar view: last azimuth (default: the whole ring)")
         for lab, w_ in (("annulus radius", self.rs_radius), ("width", self.rs_width)):
             r2.addWidget(QtWidgets.QLabel(lab))
             r2.addWidget(w_)
             w_.editingFinished.connect(self._refresh_analysis)
-        self.rs_ring.toggled.connect(lambda _: self._refresh_analysis())
-        r2.addWidget(self.rs_ring)
+        r2.addWidget(self.rs_cart)
+        r2.addWidget(self.rs_polar)
+        self.rs_phi_box = QtWidgets.QWidget()
+        hb = QtWidgets.QHBoxLayout(self.rs_phi_box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.addWidget(QtWidgets.QLabel("φ"))
+        hb.addWidget(self.rs_phi0)
+        hb.addWidget(QtWidgets.QLabel("to"))
+        hb.addWidget(self.rs_phi1)
+        r2.addWidget(self.rs_phi_box)
+        self.rs_phi_box.setVisible(False)
+        for w_ in (self.rs_phi0, self.rs_phi1):
+            w_.editingFinished.connect(self._refresh_analysis)
+        self.rs_polar.toggled.connect(self._rs_view_changed)
         r2.addWidget(QtWidgets.QLabel("on-axis field; exact scalar diffraction (no Fresnel or "
                                       "Debye approximation)"), 1)
         self.rs_row.setVisible(False)
@@ -717,6 +805,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.setContextMenuPolicy(Qt.ActionsContextMenu)
+        rm = QtGui.QAction("Remove from the list…", self.table)
+        rm.setShortcut(QtGui.QKeySequence.Delete)
+        rm.setShortcutContext(Qt.WidgetShortcut)
+        rm.triggered.connect(lambda: self.remove_designs())
+        self.table.addAction(rm)
         return self.table
 
     def _build_status(self):
@@ -903,6 +997,61 @@ class MainWindow(QtWidgets.QMainWindow):
         if select:
             self.table.selectRow(r)
 
+    def remove_designs(self, designs=None, confirm=True):
+        """Remove designs (default: the selected ones) from the list.  Refused while a run
+        or an action is in progress (it may still use or add designs).  Returns the
+        number removed."""
+        designs = [d for d in (self.selected() if designs is None else designs)
+                   if d in self.designs]
+        if not designs:
+            return 0
+        if self.running:
+            self.status.setText("Wait for the run to finish (or stop it) before removing "
+                                "designs.")
+            return 0
+        if confirm:
+            names = ", ".join(d.name for d in designs[:5]) + (" …" if len(designs) > 5 else "")
+            ans = QtWidgets.QMessageBox.question(
+                self, "Remove designs",
+                f"Remove {len(designs)} design(s) from the list?\n{names}\n\nUnsaved designs "
+                "are lost (File › Save designs keeps them).")
+            if ans != QtWidgets.QMessageBox.Yes:
+                return 0
+        old = {self._design_path_name(d): d for d in self.designs}
+        for name in old:
+            self.paths.pop(name, None)
+            self.path_spec.pop(name, None)
+        self.table.blockSignals(True)
+        for d in designs:
+            r = self.designs.index(d)
+            self.designs.pop(r)
+            self.table.removeRow(r)
+        self.table.blockSignals(False)
+        for d in self.designs:  # the layout paths are numbered by position
+            name = self._design_path_name(d)
+            if isinstance(d, R.EngineDesign):
+                self.paths[name] = list(d.snaps) + [_EngineSnap(d)]
+            else:
+                self.paths[name] = d.snaps or [_FinalSnap(d)]
+            self.path_spec[name] = d.spec
+        self._analysis_shown = self._perf_shown = None
+        self._sync_sources()
+        if self.designs:
+            self.table.selectRow(min(self.table.currentRow(), len(self.designs) - 1)
+                                 if self.table.currentRow() >= 0 else 0)
+            self._selection_changed()
+        else:
+            for ed in (self.lensdata, self.objecteditor, self.meriteditor):
+                ed.show_design(None)
+            for panel, text in ((self.perf_plot, "Image quality of the selected designs "
+                                                 "appears here."),
+                                (self.analysis_plot, "No design."),
+                                (self.layout_plot, "No design.")):
+                panel.message(text)
+            self._source_changed(self.source.currentText())
+        self.status.setText(f"removed {len(designs)} design(s)")
+        return len(designs)
+
     def _design_path_name(self, d):
         k = self.designs.index(d) + 1
         return f"design {k}: {d.name}"
@@ -967,11 +1116,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.analysis_config.setEnabled(not split)
         self._refresh_analysis()
 
+    def _rs_view(self):
+        """"cartesian", or ("polar", first, last azimuth [deg])."""
+        if self.rs_polar.isChecked():
+            lo, hi = sorted((self.rs_phi0.value(), self.rs_phi1.value()))
+            if hi - lo < 1e-6 or hi - lo > 360.0:
+                hi = lo + 360.0
+            return ("polar", lo, hi)
+        return "cartesian"
+
+    def _rs_view_changed(self, *_):
+        self.rs_phi_box.setVisible(self.rs_polar.isChecked())
+        self._refresh_analysis()
+
     def _analysis_key(self, d):
         split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
         return (d, self.field_box.currentIndex(), max(self.analysis_config.currentIndex(), 0),
                 self.view_box.currentData(), split, max(self.wl_box.currentIndex(), 0),
-                self.rs_radius.value(), self.rs_width.value(), self.rs_ring.isChecked(),
+                self.rs_radius.value(), self.rs_width.value(), self._rs_view(),
                 (("opd_tilt", self.opd_tilt.isChecked()), ("psf_tilt", self.psf_tilt.isChecked()),
                  ("pixel", self.psf_pixel.value()), ("grid", self.psf_grid.value()),
                  ("sampling", self.sampling.currentData())))
@@ -1021,14 +1183,65 @@ class MainWindow(QtWidgets.QMainWindow):
                     f"{100 * q['max_distortion']:.2f} %", "", d.prescription, "", ""]
         self.rx.setPlainText("\n".join(out))
 
+    def _sync_perf_controls(self, d):
+        """Configuration and wavelength choices of the Performance tab from a surface
+        design (None: an element design, polychromatic and one configuration only)."""
+        confs = [(c.name or f"config {k + 1}", k) for k, c in enumerate(d.problem.configs)] \
+            if d is not None else []
+        items = [("all configurations", None)] + confs
+        wls = [("polychromatic", None)] + [(f"{w * 1e3:.1f} nm", w)
+                                           for w in (R.design_wavelengths(d) if d else [])]
+        for box, its in ((self.perf_config, items), (self.perf_wl, wls)):
+            cur = box.currentData()
+            if [(box.itemText(i), box.itemData(i)) for i in range(box.count())] == its:
+                continue
+            box.blockSignals(True)
+            box.clear()
+            for text, data in its:
+                box.addItem(text, data)
+            k = box.findData(cur) if cur is not None else 0
+            box.setCurrentIndex(max(k, 0))
+            box.blockSignals(False)
+        multi = len(confs) > 1
+        self.perf_config.setVisible(multi)
+        self.perf_config_label.setVisible(multi)
+        self.perf_wl.setEnabled(d is not None)
+
+    def _perf_key(self, sel):
+        eng = [d for d in sel if isinstance(d, R.EngineDesign)]
+        conf = self.perf_config.currentData() if not self.perf_config.isHidden() else None
+        wl = self.perf_wl.currentData() if eng else None
+        return tuple(sel), wl, conf
+
     def _refresh_perf(self, sel):
         eng = [d for d in sel if isinstance(d, R.EngineDesign)]
         if eng:
             k = self.scan_box.findData((eng[0].stats or {}).get("scan", "radial"))
             self.scan_box.setCurrentIndex(max(k, 0))
         self.scan_box.setEnabled(bool(eng))
-        draw_performance(self.perf_plot.figure, sel)
+        self._sync_perf_controls(eng[0] if eng else None)
+        key = self._perf_key(sel)
+        self._perf_shown = key
+        perfs = _cached_performance(key)
+        if perfs is None:  # one wavelength or another configuration's field curves
+            self.perf_plot.message("computing the statistics …")
+            self.perf_worker.request(key)
+            return
+        self._draw_performance(key, perfs)
+
+    def _draw_performance(self, key, perfs):
+        sel, wl, conf = key
+        title = "" if wl is None else f"at {wl * 1e3:.1f} nm"
+        draw_performance(self.perf_plot.figure, list(sel), perfs, conf, title)
         self.perf_plot.canvas.draw_idle()
+
+    def _on_performance(self, key, perfs):
+        if key != self._perf_shown:
+            return  # a newer request is on its way
+        if isinstance(perfs, Exception):
+            self.perf_plot.message(f"statistics failed: {perfs}")
+            return
+        self._draw_performance(key, perfs)
 
     def _scan_changed(self):
         """Re-evaluate the selected surface designs on the chosen field scan."""
@@ -1421,6 +1634,8 @@ class MainWindow(QtWidgets.QMainWindow):
         threading.Thread(target=job, daemon=True).start()
 
     def _refresh_design(self, d):
+        if d not in self.designs:  # removed while it was being re-evaluated
+            return
         r = self.designs.index(d)
         q = d.perf
         vals = [d.name, f"{q['mean_wfe']:.3f}", f"{q['max_wfe']:.3f}", f"{q['mean_spot_um']:.1f}",
@@ -1596,35 +1811,48 @@ class _FinalSnap:
                 "label": d.name}[k]
 
 
-def draw_performance(fig, designs):
-    """RMS WFE, RMS spot, field curves and distortion vs field for several designs."""
+def draw_performance(fig, designs, perfs=None, config=None, title=""):
+    """RMS WFE, RMS spot, field curves and distortion vs field for several designs.
+    perfs: their statistics (default: each design's perf); config: one configuration
+    (index) of the surface designs, None: all of them (the further ones dashed)."""
     fig.clear()
     if not designs:
         return
+    perfs = [d.perf for d in designs] if perfs is None else perfs
     axes = fig.subplots(2, 2)
     for ax in axes.flat:
         P._style(ax)
         ax.grid(color=P.GRID, lw=0.6)
     a, b, c, e = axes.flat
-    for j, d in enumerate(designs):
-        q, col = d.perf, P.SERIES[j % len(P.SERIES)]
-        a.plot(q["field_deg"], q["rms_wfe"], color=col, lw=2, label=d.name)
-        b.plot(q["field_deg"], q["rms_spot_um"], color=col, lw=2)
+    for j, (d, q) in enumerate(zip(designs, perfs)):
+        col = P.SERIES[j % len(P.SERIES)]
+        confs = q.get("configs") or []
+        name = f"{d.name}: {confs[0]['name']}" if len(confs) > 1 else d.name
+        main, rest = q, confs[1:]
+        if config is not None and confs:
+            k = min(int(config), len(confs) - 1)
+            main, rest = confs[k], []
+            if len(confs) > 1:
+                name = f"{d.name}: {confs[k]['name']}"
+        a.plot(main["field_deg"], main["rms_wfe"], color=col, lw=2, label=name)
+        b.plot(main["field_deg"], main["rms_spot_um"], color=col, lw=2)
         if np.all(np.isfinite(q["tangential"])):
             c.plot(q["tangential"], q["curve_deg"], color=col, lw=2)
             c.plot(q["sagittal"], q["curve_deg"], color=col, lw=2, ls="--")
-        nz = q.get("radial_deg", q["field_deg"]) > 1e-9  # distortion is 0/0 on axis
-        e.plot(100 * q["distortion"][nz], q["field_deg"][nz], color=col, lw=2)
-        for m, cq in enumerate(q.get("configs", [])[1:], start=1):  # further configurations
+        nz = main.get("radial_deg", main["field_deg"]) > 1e-9  # distortion is 0/0 on axis
+        e.plot(100 * main["distortion"][nz], main["field_deg"][nz], color=col, lw=2)
+        for m, cq in enumerate(rest, start=1):  # further configurations
             ls = [":", "-.", (0, (5, 2)), (0, (1, 1))][(m - 1) % 4]
             a.plot(cq["field_deg"], cq["rms_wfe"], color=col, lw=1.5, ls=ls,
                    label=f"{d.name}: {cq['name']}")
             b.plot(cq["field_deg"], cq["rms_spot_um"], color=col, lw=1.5, ls=ls)
             nz = cq.get("radial_deg", cq["field_deg"]) > 1e-9
             e.plot(100 * cq["distortion"][nz], cq["field_deg"][nz], color=col, lw=1.5, ls=ls)
+    if title:
+        fig.suptitle(title, fontsize=9, color=P.INK, x=0.01, ha="left")
     a.axhline(0.07, color=P.MUTED, lw=1, ls=":")
     a.text(0.2, 0.072, "Maréchal 0.07", fontsize=7.5, color=P.MUTED, va="bottom")
-    lab = designs[0].perf.get("field_label", "field angle [deg]")
+    lab = perfs[0].get("field_label", "field angle [deg]")
     a.set(xlabel=lab, ylabel="RMS wavefront error [waves]")
     b.set(xlabel=lab, ylabel="RMS spot radius [µm]")
     c.axvline(0, color=P.MUTED, lw=0.8)

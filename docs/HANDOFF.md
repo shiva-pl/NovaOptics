@@ -149,6 +149,10 @@ screen, mirror, stop, break, dummy and image.
   what the tests exercise.
 - Regions: a disc around the axis or an annulus. `rs.applicable` checks that the
   on-axis bundle is coaxial with the image plane.
+- Views (`analysis.rs_psf(view=...)`): "cartesian" (the disc, or the whole annulus) or
+  "polar" (`RSResult.polar`: r across the computed radii against φ over `phi_range`,
+  FFT over the full circle). The GUI request carries `"cartesian"` or
+  `("polar", φ0, φ1)` in degrees.
 
 **Polar ↔ cartesian resampling:** `novaoptics/polar.py`.
 
@@ -185,6 +189,13 @@ screen, mirror, stop, break, dummy and image.
   (`quadrature.field_points`: y / x / grid, linear / equal-area, radial /
   rectangular normalization, which sets `Spec.field_norm`) and wavelengths
   (`quadrature.spectral` or `equal_spacing`).
+- **Performance tab:** configuration (all / one) and wavelength (polychromatic / one)
+  choices. One wavelength or another configuration's field curves are computed by
+  `runner.engine_performance` on a `Renderer` thread and cached per design in
+  `app._PERF` (keyed by the design's `perf` object, so an edit invalidates them).
+- **Removing designs:** `MainWindow.remove_designs` (File menu, Delete, context menu).
+  Refused while `self.running`; the layout paths ("design k: name") are renumbered,
+  editors get `show_design(None)`, and `_refresh_design` ignores removed designs.
 - **Back end:** `gui/runner.py` is Qt-free. It holds the run jobs, `evaluate_engine`
   (design statistics, including split image planes and ignore lateral color), and JSON
   save/load (`engine_to_json` / `engine_from_json`, `to_json` / `from_json`).
@@ -193,7 +204,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |
+| (this branch) | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
+| `edd07c6` | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |
 | `e6fa293` | layout rays colored by field or wavelength |
 | `f9c3a92` | layout ray choice (field, wavelength); field / wavelength sampling dialogs |
 | `fce6150` | operands charge failed rays (`Context`, `ctx.vmap`); New empty design; Add element |

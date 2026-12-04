@@ -175,3 +175,38 @@ def test_ring_focus_merit_optimizes_an_axicon():
     rr = rs.psf(P2["s"], system, spec, 0.55, region=("annulus", 0.5, 0.04))
     r_, I = rr.profile(400)
     assert r_[np.nanargmax(I)] == pytest.approx(0.5, abs=3e-3)
+
+
+def test_polar_view_of_the_field():
+    """The polar image (radius against azimuth) equals the field synthesized point by
+    point, over the whole circle (FFT) and over a part of it (direct sum)."""
+    rng = np.random.default_rng(3)
+    nmax = 5
+    ro = rs.chebyshev_nodes(0.9, 1.1, 24)
+    Un = rng.normal(size=(24, 2 * nmax + 1)) + 1j * rng.normal(size=(24, 2 * nmax + 1))
+    res = rs.RSResult(ro, Un, nmax, 2.0, 0.55, 50.0, 5.0, 64, ("annulus", 1.0, 0.2), "numpy")
+    for rng_phi in ((0.0, 2 * np.pi), (0.3, 1.7)):
+        r, phi, I = res.polar(n_r=31, phi_range=rng_phi)
+        assert r[0] == pytest.approx(0.9) and r[-1] == pytest.approx(1.1)
+        assert phi[0] == pytest.approx(rng_phi[0]) and phi[-1] <= rng_phi[1] + 1e-12
+        R, PH = np.meshgrid(r, phi, indexing="ij")
+        assert np.allclose(I, res.intensity(R, PH), rtol=1e-9, atol=1e-12)
+
+
+def test_polar_view_of_a_ring_focus():
+    from novaoptics.engine.trace import aim_chief, launch, trace_ray
+
+    system, P, spec = _singlet(8.0, 82.5, rear=dict(shape="odd", r_norm=1.0, coef=[-0.01]))
+    f0 = jnp.zeros(2)
+    o, d = launch(aim_chief(P, system, f0, 0.55), f0, 0.0, 0.6, spec.epd, system)
+    R = abs(float(trace_ray(P, system, 0.55, o, d)["local"][-1, 1]))
+    out = A.compute(P, system, spec, (0.0, 0.0), ("rs",), 0.55, ("annulus", R, 0.03),
+                    ("polar", 0.0, 360.0))["rs"]
+    r, phi, I = out["polar"]
+    assert r[0] == pytest.approx(R - 0.015) and r[-1] == pytest.approx(R + 0.015)
+    assert phi[0] == 0.0 and phi[-1] < 2 * np.pi and I.shape == (len(r), len(phi))
+    # axially symmetric: the same radial profile at every azimuth, peaked on the ring
+    assert np.allclose(I, I[:, :1], rtol=1e-9)
+    assert r[np.argmax(I[:, 0])] == pytest.approx(R, abs=0.004)
+    assert "ring" in A.compute(P, system, spec, (0.0, 0.0), ("rs",), 0.55,
+                               ("annulus", R, 0.03), "cartesian")["rs"]

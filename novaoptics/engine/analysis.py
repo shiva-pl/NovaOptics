@@ -346,13 +346,14 @@ VIEWS = ("spot", "opd", "psf", "mtf", "rs")
 
 
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
-            wl=None, rs_region=None, rs_ring=False, n=64, pad=4, opd_remove_tilt=False,
+            wl=None, rs_region=None, rs_view="cartesian", n=64, pad=4, opd_remove_tilt=False,
             psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64):
     """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
     OPD map then uses the reference wavelength).  The PSF is computed on a pixel grid
     (psf_pixel_um, psf_size pixels; tilt removed by default, see psf_grid); the MTF from an FFT
     PSF with a pupil grid of mtf_sampling.  "rs": the Rayleigh-Sommerfeld PSF of the
-    on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`."""
+    on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`, drawn as
+    `rs_view` (see rs_psf)."""
     out = {}
     if "spot" in views:
         out["spot"] = spot_diagram(params, system, spec, field, wl=wl)
@@ -365,15 +366,24 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
         p = psf(params, system, spec, field, wl, int(mtf_sampling), pad)
         out["mtf"] = mtf(params, system, spec, field, p=p)
     if "rs" in views:
-        out["rs"] = rs_psf(params, system, spec, wl, rs_region, rs_ring)
+        kind, phi = rs_view, (0.0, 2 * np.pi)
+        if isinstance(rs_view, (tuple, list)):  # ("polar", first, last azimuth [deg])
+            kind, phi = rs_view[0], tuple(np.deg2rad(rs_view[1:3]))
+        out["rs"] = rs_psf(params, system, spec, wl, rs_region, kind, phi_range=phi)
     return out
 
 
-def rs_psf(params, system: System, spec: Spec, wl=None, region=None, ring=False, n=161):
+def rs_psf(params, system: System, spec: Spec, wl=None, region=None, view="cartesian",
+           n=161, phi_range=(0.0, 2 * np.pi)):
     """Rayleigh-Sommerfeld PSF (rs.py) on the axis or on an annulus, monochromatic or
     polychromatic (intensities of the wavelengths summed with their weights on a common
-    grid; Strehl units of each wavelength).  Returns the cartesian image, the profile
-    and the per-wavelength results."""
+    grid; Strehl units of each wavelength).
+
+    view: "cartesian" (an x-y image: the disc, or the whole annulus) or "polar" (radius
+    across the annulus' width, or 0 .. the disc's radius, against the azimuth over
+    phi_range [rad]).  Returns the image ("cartesian": x_um, y_um, I, plus "ring" for an
+    annulus; "polar": "polar" = (r [mm], phi [rad], I [r, phi])), the profile and the
+    per-wavelength results."""
     from . import rs
 
     wls, wts = _wl_list(spec, wl)
@@ -391,7 +401,15 @@ def rs_psf(params, system: System, spec: Spec, wl=None, region=None, ring=False,
         prof = prof + w * r_.profile()[1]
     out.update(x_um=x * 1e3, y_um=y * 1e3, I=img, r_um=rr * 1e3, profile=prof,
                peak=float(np.nanmax(img)))
-    if ring and res[0].region[0] == "annulus":
+    if view == "polar":
+        n_phi = max(r_.polar_samples(phi_range) for r_ in res)
+        rp, php, ip = res[0].polar(phi_range=phi_range, n_phi=n_phi)
+        ip = wts[0] * ip
+        for r_, w in zip(res[1:], wts[1:]):
+            ip = ip + w * r_.polar(phi_range=phi_range, n_phi=n_phi)[2]
+        out["polar"] = (rp, php, ip)
+        out["polar_range"] = tuple(float(v) for v in phi_range)
+    elif res[0].region[0] == "annulus":
         xr, yr, ir = res[0].ring(401)
         ir = wts[0] * ir
         for r_, w in zip(res[1:], wts[1:]):

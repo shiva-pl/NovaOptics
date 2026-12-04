@@ -360,7 +360,25 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
     with the design's statistics options (d.stats): "scan" (radial | x | y field scan),
     "split" (configurations at their own wavelengths, else all wavelengths on each
     configuration's image plane), "ignore_lateral_color" (each wavelength about its own
-    chief ray / centroid: for dispersing designs)."""
+    chief ray / centroid: for dispersing designs).  Sets d.perf."""
+    d.perf = engine_performance(d, n_field)
+    return d
+
+
+def design_wavelengths(d: EngineDesign):
+    """Every wavelength of the design [um], ascending: the specification's and the
+    configurations' own."""
+    wls = set(float(w) for w in d.spec.wavelengths)
+    for c in d.problem.configs:
+        wls.update(float(w) for w in (c.wavelengths or ()))
+    return sorted(wls)
+
+
+def engine_performance(d: EngineDesign, n_field=21, wavelength=None, curve_config=0):
+    """The statistics of evaluate_engine as a dict (d is not changed).  wavelength: one
+    wavelength [um] for every configuration (None: polychromatic, each configuration at
+    its wavelengths); curve_config: the configuration of the field curves (focus
+    shifts)."""
     import dataclasses as dc
 
     from ..engine import design as ED
@@ -368,6 +386,12 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
     from ..engine.trace import focal_length
 
     prob, P, spec = d.problem, d.params, d.spec
+    if wavelength is not None:
+        wl = float(wavelength)
+        spec = dc.replace(spec, wavelengths=(wl,), wl_weights=(1.0,), ref=0)
+        prob = dc.replace(prob, configs=tuple(dc.replace(c, wavelengths=None, wl_weights=None)
+                                              for c in prob.configs))
+    curve_config = min(max(int(curve_config), 0), len(prob.configs) - 1)
     st = d.stats or {}
     scan, split = st.get("scan", "radial"), st.get("split", True)
     ilc = bool(st.get("ignore_lateral_color", False))
@@ -419,22 +443,24 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
                     "efl": efl, "radial_deg": r_field})
     nanc = np.full(1, np.nan)
     p0 = per[0]
+    clear_sd = None
     try:  # clear semi-diameters of every surface (the object sheet)
         from ..engine.objects import clear_semi_diameters
 
-        clear_sd = clear_semi_diameters(prob, P, spec)
+        if wavelength is None:
+            clear_sd = clear_semi_diameters(prob, P, spec)
     except Exception:  # noqa: BLE001 - e.g. rays that do not reach a surface
-        clear_sd = None
-    try:  # AD field curves of the first configuration, on the same scan
+        pass
+    try:  # AD field curves of one configuration, on the same scan
         from ..engine.analysis import focus_shifts
 
-        sp0 = EM.config_spec(spec, prob.configs[0])
-        cf, cc, _ = ED.field_scan(sp0, scan, 11)
-        st_, ss = focus_shifts(EM.config_surfaces(P, prob, 0), prob.system, sp0, cf)
+        sp0 = EM.config_spec(spec, prob.configs[curve_config])
+        cf, cc, _ = ED.field_scan(sp0, scan, 11, finite=prob.system.finite)
+        st_, ss = focus_shifts(EM.config_surfaces(P, prob, curve_config), prob.system, sp0, cf)
         curve = (cc, st_, ss)
     except Exception:  # noqa: BLE001 - e.g. afocal or off-axis without a meaningful focus
         curve = (nanc, nanc, nanc)
-    d.perf = {"field_deg": p0["field_deg"], "field_label": label, "rms_wfe": p0["rms_wfe"],
+    return {"field_deg": p0["field_deg"], "field_label": label, "rms_wfe": p0["rms_wfe"],
               "clear_sd": clear_sd,
               "radial_deg": p0["radial_deg"],
               "rms_spot_um": p0["rms_spot_um"], "distortion": p0["distortion"],
@@ -443,8 +469,7 @@ def evaluate_engine(d: EngineDesign, n_field=21) -> EngineDesign:
               "mean_spot_um": float(np.mean([q["rms_spot_um"].mean() for q in per])),
               "efl": p0["efl"],
               "max_distortion": float(max(np.max(np.abs(q["distortion"])) for q in per)),
-              "configs": per}
-    return d
+              "configs": per, "wavelength": wavelength, "curve_config": curve_config}
 
 
 def engine_to_json(d: EngineDesign) -> dict:

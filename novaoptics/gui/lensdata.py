@@ -175,6 +175,12 @@ class LensDataEditor(QtWidgets.QWidget):
     # ------------------------------------------------------------------ load
     def show_design(self, d):
         self.design = d
+        if d is None:  # no design (all removed)
+            self.info.setText("Select a design.")
+            self.convert_btn.hide()
+            self._set_enabled(False)
+            self.ctable.setRowCount(0)
+            return
         if not isinstance(d, R.EngineDesign):
             self.info.setText(f"{d.name}: a phase-first element design.  Edit a copy as "
                               "objects to change it, cement elements or add configurations.")

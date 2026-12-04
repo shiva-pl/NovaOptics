@@ -114,6 +114,13 @@ class ObjectEditor(QtWidgets.QWidget):
     # ------------------------------------------------------------------ load
     def show_design(self, d, keep=None):
         self.design = d
+        if d is None:  # no design (all removed)
+            self.info.setText("No design.")
+            self.convert_btn.hide()
+            self.table.setRowCount(0)
+            self.props.setRowCount(0)
+            self.setEnabled(False)
+            return
         if not isinstance(d, R.EngineDesign):
             self.info.setText(f"{d.name}: a phase-first element design; edit a copy as "
                               "objects to change it.")
