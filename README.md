@@ -872,16 +872,43 @@ res = analysis.analyze(params, system, spec, (0, 0.5))   # spot, OPD, PSF, MTF
 scene as seen from the lens) imaged by the selected design onto a detector:
 
 * **Input:** a test image (Mandelbrot set, a three-bar target down to 1-pixel bars, a
-  Siemens star, a distortion grid) or a file (PNG, JPEG, TIFF, BMP: luminance of a color
-  image; `.npy`; a `.csv` table). Its width on the object is a field angle [deg] for an
+  Siemens star, a distortion grid) or a file (PNG, JPEG, TIFF, BMP; `.npy`; a `.csv`
+  table). A color picture is used in color with a color sensor, else as its luminance.
+  *Options…* sets a test image's parameters (`imagesim.TEST_PARAMS`):
+  * Mandelbrot: center, zoom, iterations, and a colormap. A colormap makes it a color
+    picture with a black interior.
+  * Bars: the group ratio, the finest bar, inverted.
+  * Siemens star: the spokes, binary or sinusoidal, the background.
+  * Grid: the cells, the line width, inverted. Its width on the object is a field angle [deg] for an
   object at infinity, where the picture lies in the plane of the field tangents (a
   rectilinear view), or [mm] on a finite object. By default it just covers the
   detector. Test images are generated fine enough for the optics (up to 4096 px).
 * **Detector:** columns × rows, pixel size, oversampling (simulation samples per pixel
   side; automatic: Nyquist of the incoherent cutoff at the shortest wavelength, at most
-  3072 samples per side), and an optional spectral responsivity table: two columns,
-  wavelength (µm, or nm if above 50) and responsivity; comma / semicolon / blank
-  separated, decimal commas with semicolons, header and `#` lines ignored.
+  3072 samples per side), and an optional **sensor file** (`imagesim.load_sensor`;
+  examples in `examples/sensors/`, illustrative curves). Loading it fills columns,
+  rows and pixel size. Every entry is optional; nm are used if the values are above 50.
+  * Text: `key = value` (or `key: value`) lines, then a table.
+    * Keys: `name`, `columns`, `rows`, `pixel_um` (or `pixel_x` = `pixel_y`), `cfa`
+      (`RGGB`, `BGGR`, `GRBG`, `GBRG`).
+    * Table: wavelength (µm) and one column (mono) or three (R, G, B, reordered by a
+      header line such as `wavelength B G R`).
+    * Separators: comma, semicolon or blank; decimal commas with semicolons; `#`
+      comments.
+    * A bare two-column table is a mono responsivity.
+  * JSON: the same keys and `"responsivity": {"wavelength": [...], "mono": [...]}` (or
+    `"R"`, `"G"`, `"B"`), or flat `"wavelength"` and `"responsivity"` lists.
+  * **Color image** (a sensor with R, G, B): each channel is its own image, the
+    wavelengths weighted by that channel's responsivity.
+    * The channels are white-balanced: a white scene gives 1 in each.
+    * A color picture is read as reflectances in the sensor's own R, G, B: its spectrum
+      at each pixel is the channels' responsivities weighted by the picture's R, G, B.
+      A gray picture therefore stays gray.
+    * *Color filters:* R, G and B at every pixel, or a Bayer mosaic (each pixel sees
+      its own filter's channel) demosaiced bilinearly.
+    * Turning color on selects polychromatic: at one wavelength every channel sees the
+      same image, which white-balances to gray.
+    * Without color, a color sensor counts as one channel, the sum of R, G and B.
 * **Optics:**
   * **Configuration:** its surfaces and image plane, always with every wavelength of
     the design, even when the configuration evaluates only its own (spectrum from
@@ -917,7 +944,8 @@ scene as seen from the lens) imaged by the selected design onto a detector:
     inversion.
 * **Shown:** the picture with the detector's outline, the PSFs as they land on the
   detector, the geometric image (no blur), and the simulated image (both on one gray
-  scale). *Save image* writes 16-bit PNG, float TIFF, `.npy` or `.csv`.
+  scale, color for a color sensor). *Save image* writes 16-bit PNG, float TIFF, `.npy`
+  or `.csv`; a color image 8-bit RGB PNG or `.npy`, and the Bayer raw frame as well.
 * **Warning when the optics resolve the picture's pixels:** the MTF (the pupil
   function's autocorrelation) stays above 2 % beyond the Nyquist frequency of the
   picture's pixels as imaged. The simulated image then shows the picture's
@@ -932,6 +960,11 @@ scene as seen from the lens) imaged by the selected design onto a detector:
 from novaoptics.engine import imagesim
 r = imagesim.simulate(params, system, spec, "siemens", fpa=(480, 640), pixel_um=10.0,
                       fields=3)            # r["image"]: the detector's pixels
+sen = imagesim.load_sensor("examples/sensors/example_rgb_cmos.txt")
+r = imagesim.simulate(params, system, spec, "mandelbrot", fpa=(480, 640), pixel_um=10.0,
+                      channels=sen["channels"], cfa=sen["cfa"],
+                      picture_params={"palette": "twilight", "zoom": 2.0})
+# r["image"]: [rows, cols, 3] demosaiced, r["raw"]: the Bayer frame
 ```
 
 ## GUI

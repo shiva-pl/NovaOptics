@@ -35,7 +35,8 @@ class ImageSimPanel(QtWidgets.QWidget):
         self.running = False
         self._token = 0
         self._cancel = False
-        self.responsivity = None  # (wavelengths [um], values)
+        self.sensor = None  # imagesim.load_sensor's result
+        self.picture_params = {}  # test image -> its parameters (imagesim.TEST_PARAMS)
         self.finished.connect(self._on_finished)
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -51,7 +52,13 @@ class ImageSimPanel(QtWidgets.QWidget):
             self.source.addItem(text, key)
         self.source.addItem("from file…", "file")
         self.source.currentIndexChanged.connect(self._source_changed)
-        f.addRow("picture", self.source)
+        self.options_button = QtWidgets.QPushButton("Options…")
+        self.options_button.setToolTip("the test image's parameters")
+        self.options_button.clicked.connect(self.edit_test_image)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(self.source, 1)
+        h.addWidget(self.options_button)
+        f.addRow("picture", h)
         self.file_row = QtWidgets.QWidget()
         h = QtWidgets.QHBoxLayout(self.file_row)
         h.setContentsMargins(0, 0, 0, 0)
@@ -109,17 +116,32 @@ class ImageSimPanel(QtWidgets.QWidget):
                                    "sampling of the PSFs, within the memory limit)")
         f.addRow("oversampling", self.oversample)
         h = QtWidgets.QHBoxLayout()
-        self.resp_label = QtWidgets.QLabel("flat (none)")
-        self.resp_label.setWordWrap(True)
+        self.sensor_label = QtWidgets.QLabel("none (flat responsivity)")
+        self.sensor_label.setWordWrap(True)
         b = QtWidgets.QPushButton("Load…")
-        b.setToolTip("two columns: wavelength [µm, or nm if above 50] and responsivity")
-        b.clicked.connect(self._browse_responsivity)
-        self.resp_clear = QtWidgets.QPushButton("Clear")
-        self.resp_clear.clicked.connect(lambda: self.set_responsivity(None))
-        h.addWidget(self.resp_label, 1)
+        b.setToolTip("a sensor file (.json or text): columns, rows, pixel size, spectral "
+                     "responsivity (mono, or R, G, B), Bayer pattern; or a bare two-column "
+                     "responsivity table (wavelength [µm, or nm if above 50], responsivity)")
+        b.clicked.connect(self._browse_sensor)
+        self.sensor_clear = QtWidgets.QPushButton("Clear")
+        self.sensor_clear.clicked.connect(lambda: self.load_sensor(None))
         h.addWidget(b)
-        h.addWidget(self.resp_clear)
-        f.addRow("spectral responsivity", h)
+        h.addWidget(self.sensor_clear)
+        h.addStretch(1)
+        f.addRow("sensor", h)
+        f.addRow(self.sensor_label)
+        self.color = QtWidgets.QCheckBox("color image (the sensor's R, G, B channels)")
+        self.color.setToolTip("each channel white-balanced (a white scene: 1 in every "
+                              "channel); off: one channel, the sum of R, G and B (or the "
+                              "sensor's mono responsivity)")
+        self.color.toggled.connect(self._color_toggled)
+        f.addRow(self.color)
+        self.cfa = QtWidgets.QComboBox()
+        self.cfa.addItem("R, G and B at every pixel", None)
+        for pat in IS.CFA_PATTERNS:
+            self.cfa.addItem(f"Bayer {pat} (demosaiced)", pat)
+        self.cfa_label = QtWidgets.QLabel("color filters")
+        f.addRow(self.cfa_label, self.cfa)
         form_lay.addWidget(box)
 
         # optics
@@ -192,6 +214,7 @@ class ImageSimPanel(QtWidgets.QWidget):
         v.addWidget(self.canvas, 1)
         lay.addWidget(right, 1)
         self._source_changed()
+        self._sync_sensor_controls()
         self.show_design(None)
 
     # ---------------------------------------------------------------- design
@@ -233,7 +256,8 @@ class ImageSimPanel(QtWidgets.QWidget):
 
     def _sync_wavelengths(self):
         """Every wavelength of the design; the configuration's own is marked and chosen
-        whenever the design or the configuration changes."""
+        whenever the design or the configuration changes (polychromatic for a color
+        image)."""
         if self.design is None:
             labels, finite, k0 = ["polychromatic"], False, 0
         else:
@@ -252,12 +276,13 @@ class ImageSimPanel(QtWidgets.QWidget):
             self._wl_key = key
             self.wavelength.clear()
             self.wavelength.addItems(labels)
-            self.wavelength.setCurrentIndex(k0)
+            self.wavelength.setCurrentIndex(0 if self.color_on() else k0)
         self.width.setSuffix(" mm" if finite else "°")
         self.width_label.setText("object width [mm]" if finite else "field width [deg]")
 
     def _source_changed(self, *_):
         is_file = self.source.currentData() == "file"
+        self.options_button.setEnabled(not is_file)
         self.file_row.setVisible(is_file)
         self.file_label.setVisible(is_file)
         self.picture_px.setVisible(not is_file)
@@ -269,27 +294,87 @@ class ImageSimPanel(QtWidgets.QWidget):
         if path:
             self.file_path.setText(path)
 
-    def _browse_responsivity(self):
+    def _browse_sensor(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Detector spectral responsivity", "", "Tables (*.csv *.txt *.dat);;All (*)")
+            self, "Sensor data", "", "Sensor data (*.json *.txt *.csv *.dat *.sensor);;All (*)")
         if path:
             try:
-                self.set_responsivity(path)
+                self.load_sensor(path)
             except (OSError, ValueError) as e:
-                QtWidgets.QMessageBox.warning(self, "Spectral responsivity", str(e))
+                QtWidgets.QMessageBox.warning(self, "Sensor data", str(e))
 
-    def set_responsivity(self, path):
-        """Load a responsivity table (None: flat)."""
+    def load_sensor(self, path):
+        """Load a sensor file (imagesim.load_sensor; None: no sensor, flat responsivity):
+        its columns, rows and pixel size fill the detector fields, its responsivity
+        (mono, or R, G, B) and Bayer pattern are used by the simulation."""
         if path is None:
-            self.responsivity = None
-            self.resp_label.setText("flat (none)")
-            self.resp_label.setToolTip("")
+            self.sensor = None
+            self.sensor_label.setText("none (flat responsivity)")
+            self.sensor_label.setToolTip("")
+            self._sync_sensor_controls()
             return
-        wl, r = IS.load_responsivity(path)
-        self.responsivity = (wl, r)
-        self.resp_label.setText(f"{os.path.basename(path)}: {wl[0]:.3g}–{wl[-1]:.3g} µm, "
-                                f"{len(wl)} points")
-        self.resp_label.setToolTip(path)
+        sen = IS.load_sensor(path)
+        self.sensor = sen
+        for key, box in (("columns", self.cols), ("rows", self.rows), ("pixel_um", self.pixel)):
+            if sen[key] is not None:
+                box.setValue(sen[key])
+        parts = [sen["name"]]
+        if sen["columns"] and sen["rows"]:
+            parts.append(f"{sen['columns']} × {sen['rows']}")
+        if sen["pixel_um"]:
+            parts.append(f"{sen['pixel_um']:g} µm")
+        ch = sen["channels"]
+        if ch:
+            wl = next(iter(ch.values()))[0]
+            kind = "R, G, B" if "R" in ch else "mono"
+            parts.append(f"{kind} {wl[0]:.3g}–{wl[-1]:.3g} µm")
+        if sen["cfa"]:
+            parts.append(f"Bayer {sen['cfa']}")
+        self.sensor_label.setText(", ".join(parts))
+        self.sensor_label.setToolTip(path)
+        rgb = "R" in ch
+        if self.color.isChecked() == rgb:
+            self._color_toggled(rgb)
+        self.color.setChecked(rgb)
+        self.cfa.setCurrentIndex(max(self.cfa.findData(sen["cfa"]), 0) if sen["cfa"] else 0)
+        self._sync_sensor_controls()
+
+    def color_on(self):
+        return bool(self.sensor and "R" in self.sensor["channels"] and self.color.isChecked())
+
+    def _color_toggled(self, on):
+        if on and self.wavelength.count():  # one wavelength would come out gray
+            self.wavelength.setCurrentIndex(0)
+        self._sync_sensor_controls()
+
+    def _sync_sensor_controls(self):
+        rgb = bool(self.sensor and "R" in self.sensor["channels"])
+        self.color.setVisible(rgb)
+        on = rgb and self.color.isChecked()
+        self.cfa.setVisible(on)
+        self.cfa_label.setVisible(on)
+
+    def spectral(self):
+        """(responsivity, channels, cfa) for simulate() from the sensor and the color
+        choice."""
+        ch = (self.sensor or {}).get("channels") or {}
+        if "R" in ch and self.color.isChecked():
+            return None, {c: ch[c] for c in "RGB"}, self.cfa.currentData()
+        if "mono" in ch:
+            return ch["mono"], None, None
+        if "R" in ch:  # a color sensor read as one channel: the sum of R, G and B
+            wl = ch["R"][0]
+            return (wl, sum(np.interp(wl, *ch[c]) for c in "RGB")), None, None
+        return None, None, None
+
+    def edit_test_image(self):
+        """The test image's parameters in a dialog."""
+        kind = self.source.currentData()
+        if kind == "file" or not IS.TEST_PARAMS.get(kind):
+            return
+        dlg = TestImageDialog(kind, self.picture_params.get(kind), self)
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            self.picture_params[kind] = dlg.values()
 
     def picture(self):
         """The picture: a test image's name or the loaded file's array."""
@@ -298,17 +383,19 @@ class ImageSimPanel(QtWidgets.QWidget):
         path = self.file_path.text().strip()
         if not path:
             raise ValueError("choose an image file")
-        return IS.load_image(path)
+        return IS.load_image(path, color=True)
 
     def options(self):
         """The simulate() keyword arguments of the controls."""
         wl_idx = self.wavelength.currentIndex()
         _, _, spec = self.model()
+        resp, channels, cfa = self.spectral()
         return dict(fpa=(self.rows.value(), self.cols.value()), pixel_um=self.pixel.value(),
                     oversample=self.oversample.value() or None,
                     fields=self.fields.currentData(),
                     wavelength=None if wl_idx <= 0 else spec.wavelengths[wl_idx - 1],
-                    responsivity=self.responsivity,
+                    responsivity=resp, channels=channels, cfa=cfa,
+                    picture_params=self.picture_params.get(self.source.currentData()),
                     object_width=self.width.value() or None,
                     sampling=self.sampling.currentData(), upright=self.upright.isChecked(),
                     picture_px=self.picture_px.value() or None,
@@ -386,6 +473,9 @@ class ImageSimPanel(QtWidgets.QWidget):
                 f"{r['oversample']}² samples per pixel ({r['sample_um']:.3g} µm), PSF kernels up "
                 f"to {r['kernel']} samples, working F/{r['fno']:.2f}; relative illumination "
                 f"{ri.min():.3f}–{ri.max():.3f}.")
+        if r["color"]:
+            text += (" Color: R, G, B channels, white-balanced"
+                     + (f", Bayer {r['cfa']} demosaiced." if r["cfa"] else "."))
         if r["notes"]:
             text += " Note: " + "; ".join(r["notes"]) + "."
         self.status.setText(text)
@@ -409,12 +499,85 @@ class ImageSimPanel(QtWidgets.QWidget):
     def _save_clicked(self):
         if self.result is None:
             return
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save the simulated image", "simulated.png",
-            "PNG, 16-bit gray (*.png);;NumPy array (*.npy);;Table (*.csv);;TIFF (*.tif)")
+        r = self.result
+        if r["color"]:
+            filters = ["PNG, 8-bit color (*.png)", "NumPy array, R G B (*.npy)"]
+            if r["raw"] is not None:
+                filters += ["Raw Bayer mosaic, 16-bit PNG (*.png)",
+                            "Raw Bayer mosaic, NumPy (*.npy)"]
+        else:
+            filters = ["PNG, 16-bit gray (*.png)", "NumPy array (*.npy)", "Table (*.csv)",
+                       "TIFF, 32-bit float (*.tif)"]
+        path, chosen = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save the simulated image", "simulated.png", ";;".join(filters))
         if path:
             try:
-                IS.save_image(self.result["image"], path)
+                IS.save_image(r["raw"] if chosen.startswith("Raw") else r["image"], path)
                 self.status.setText(f"saved {path}")
             except (OSError, ValueError) as e:
                 QtWidgets.QMessageBox.warning(self, "Save image", str(e))
+
+
+class TestImageDialog(QtWidgets.QDialog):
+    """The parameters of a generated test image (imagesim.TEST_PARAMS)."""
+
+    def __init__(self, kind, values=None, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setWindowTitle(f"{dict(IS.TEST_IMAGES).get(kind, kind)}: options")
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        self.widgets = {}
+        vals = IS.test_params(kind, values)
+        for name, label, default, rng in IS.TEST_PARAMS[kind]:
+            v = vals[name]
+            if isinstance(default, bool):
+                w = QtWidgets.QCheckBox()
+                w.setChecked(v)
+            elif isinstance(default, str):
+                w = QtWidgets.QComboBox()
+                w.addItems(list(rng))
+                w.setCurrentText(v)
+            elif isinstance(default, int):
+                w = QtWidgets.QSpinBox()
+                w.setRange(int(rng[0]), int(rng[1]))
+                w.setValue(v)
+            else:
+                w = QtWidgets.QDoubleSpinBox()
+                w.setDecimals(8 if rng[1] - rng[0] < 100 else 3)
+                w.setRange(rng[0], rng[1])
+                w.setValue(v)
+                if name == "zoom":
+                    w.setDecimals(3)
+                    w.setStepType(QtWidgets.QAbstractSpinBox.AdaptiveDecimalStepType)
+            self.widgets[name] = w
+            form.addRow(label, w)
+        lay.addLayout(form)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok
+                                        | QtWidgets.QDialogButtonBox.Cancel
+                                        | QtWidgets.QDialogButtonBox.RestoreDefaults)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        bb.button(QtWidgets.QDialogButtonBox.RestoreDefaults).clicked.connect(self.defaults)
+        lay.addWidget(bb)
+
+    def defaults(self):
+        for name, _, default, _ in IS.TEST_PARAMS[self.kind]:
+            w = self.widgets[name]
+            if isinstance(w, QtWidgets.QCheckBox):
+                w.setChecked(default)
+            elif isinstance(w, QtWidgets.QComboBox):
+                w.setCurrentText(default)
+            else:
+                w.setValue(default)
+
+    def values(self):
+        out = {}
+        for name, w in self.widgets.items():
+            if isinstance(w, QtWidgets.QCheckBox):
+                out[name] = w.isChecked()
+            elif isinstance(w, QtWidgets.QComboBox):
+                out[name] = w.currentText()
+            else:
+                out[name] = w.value()
+        return IS.test_params(self.kind, out)

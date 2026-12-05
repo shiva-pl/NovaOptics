@@ -95,6 +95,166 @@ def test_files(tmp_path):
     assert float(IS.planck(10.0, 300.0)) == pytest.approx(9.92, rel=5e-3)
 
 
+def test_test_image_parameters():
+    a = IS.test_image("mandelbrot", 120, 90)
+    b = IS.test_image("mandelbrot", 120, 90, zoom=4.0, x_center=-0.75, y_center=0.1)
+    assert a.shape == b.shape == (90, 120) and not np.allclose(a, b)
+    c = IS.test_image("mandelbrot", 120, 90, palette="viridis")
+    assert c.shape == (90, 120, 3) and c.min() >= 0 and c.max() <= 1
+    assert np.all(c[45, 60] == 0)  # the interior stays black
+    s1 = IS.test_image("siemens", 101, 101, profile="sinusoidal", background=0.0)
+    assert len(np.unique(s1)) > 10 and s1[0, 0] == 0.0
+    inv = IS.test_image("bars", 200, 150, invert=True)
+    assert np.allclose(inv, 1 - IS.test_image("bars", 200, 150))
+    p = IS.test_params("mandelbrot", {"max_iter": 50.0, "zoom": "2"})
+    assert p["max_iter"] == 50 and isinstance(p["max_iter"], int) and p["zoom"] == 2.0
+    for bad in ({"nope": 1}, {"zoom": 0.0}, {"palette": "plaid"}):
+        with pytest.raises(ValueError):
+            IS.test_params("mandelbrot", bad)
+    assert IS.test_params("grid") == {k: d for k, _, d, _ in IS.TEST_PARAMS["grid"]}
+
+
+def test_sensor_files(tmp_path):
+    (tmp_path / "rgb.txt").write_text(
+        "# a color sensor\nname: cam\ncolumns = 32\nrows = 24\npixel_um = 4.5\n"
+        "cfa = rggb\nwavelength B G R\n400 1 0 0\n550 0 1 0\n700 0 0 1\n")
+    s = IS.load_sensor(str(tmp_path / "rgb.txt"))
+    assert (s["name"], s["columns"], s["rows"], s["pixel_um"], s["cfa"]) == (
+        "cam", 32, 24, 4.5, "RGGB")
+    assert set(s["channels"]) == {"R", "G", "B"}
+    wl, r = s["channels"]["R"]
+    assert wl.tolist() == pytest.approx([0.4, 0.55, 0.7]) and r.tolist() == [0, 0, 1]
+    assert s["channels"]["B"][1].tolist() == [1, 0, 0]  # the header reorders columns
+    (tmp_path / "m.json").write_text(
+        '{"name": "ir", "pixels_h": 640, "pixels_v": 512, "pitch": 15,'
+        ' "wavelength": [0.9, 1.7], "responsivity": [0.5, 1.0]}')
+    s = IS.load_sensor(str(tmp_path / "m.json"))
+    assert (s["columns"], s["rows"], s["pixel_um"], s["cfa"]) == (640, 512, 15.0, None)
+    assert list(s["channels"]) == ["mono"]
+    (tmp_path / "bare.txt").write_text("0.4 1\n0.7 0.5\n")
+    s = IS.load_sensor(str(tmp_path / "bare.txt"))
+    assert s["columns"] is None and list(s["channels"]) == ["mono"]
+    for i, text in enumerate(("pixel_x = 5\npixel_y = 6\n0.4 1\n0.7 1\n",
+                              "cfa = RGGB\n0.4 1\n0.7 1\n")):
+        (tmp_path / f"bad{i}.txt").write_text(text)
+        with pytest.raises(ValueError):
+            IS.load_sensor(str(tmp_path / f"bad{i}.txt"))
+    for f in ("example_rgb_cmos.txt", "example_ingaas.json"):
+        assert IS.load_sensor(os.path.join("examples", "sensors", f))["channels"]
+
+
+def test_cfa():
+    masks = np.array(IS.cfa_masks((4, 4), "RGGB"))
+    assert masks.shape == (3, 4, 4) and np.all(masks.sum(0) == 1)
+    assert masks[0, 0, 0] and masks[1, 0, 1] and masks[1, 1, 0] and masks[2, 1, 1]
+    g = np.array(IS.cfa_masks((2, 2), "GBRG"))
+    assert g[1, 0, 0] and g[2, 0, 1] and g[0, 1, 0] and g[1, 1, 1]
+    rng = np.random.default_rng(0)
+    flat = np.ones((16, 20, 3)) * np.array([0.2, 0.5, 0.9])
+    for pat in IS.CFA_PATTERNS:
+        raw = (flat.transpose(2, 0, 1) * np.array(IS.cfa_masks(flat.shape[:2], pat))).sum(0)
+        assert np.allclose(IS.demosaic(raw, pat), flat)  # a flat color is exact
+    raw = rng.random((10, 12))
+    out = IS.demosaic(raw, "BGGR")
+    m = np.array(IS.cfa_masks(raw.shape, "BGGR"))
+    for c in range(3):  # known samples are kept
+        assert np.allclose(out[..., c][m[c]], raw[m[c]])
+
+
+def test_color_simulation(tmp_path):
+    system, P, spec = _singlet()
+    ch = {"R": ([0.4, 0.6, 0.7], [0, 0, 1]), "G": ([0.4, 0.55, 0.7], [0, 1, 0]),
+          "B": ([0.4, 0.5, 0.7], [1, 0, 0])}
+    r = IS.simulate(P, system, spec, np.ones((40, 50)), fpa=(40, 50), pixel_um=20.0,
+                    fields=1, channels=ch, object_width=8.0)
+    assert r["image"].shape == (40, 50, 3) and r["color"] and r["raw"] is None
+    assert r["image"][20, 25] == pytest.approx([1, 1, 1], abs=1e-3)  # white-balanced
+    pic = np.zeros((40, 50, 3))
+    pic[10:30, 5:20, 0] = 1  # red patch left, blue patch right
+    pic[10:30, 30:45, 2] = 1
+    r = IS.simulate(P, system, spec, pic, fpa=(40, 50), pixel_um=20.0, fields=1,
+                    channels=ch, cfa="RGGB")
+    assert r["raw"].shape == (40, 50) and r["image"].shape == (40, 50, 3)
+    red, blue = r["ideal"][20, 12], r["ideal"][20, 37]
+    assert red.argmax() == 0 and blue.argmax() == 2
+    assert r["cfa"] == "RGGB" and r["color_picture"]
+    # mono: an RGB picture becomes luminance
+    r = IS.simulate(P, system, spec, pic, fpa=(40, 50), pixel_um=20.0, fields=1)
+    assert r["image"].ndim == 2 and not r["color"]
+    r = IS.simulate(P, system, spec, pic, fpa=(40, 50), pixel_um=20.0, fields=1,
+                    channels=ch, wavelength=0.55)
+    assert any("gray" in n for n in r["notes"])
+    with pytest.raises(ValueError):
+        IS.simulate(P, system, spec, pic, fpa=(40, 50), fields=1, cfa="RGGB")  # no RGB
+    img = np.random.default_rng(2).random((6, 7, 3))
+    IS.save_image(img, str(tmp_path / "c.png"))
+    assert IS.load_image(str(tmp_path / "c.png"), color=True).shape == (6, 7, 3)
+    IS.save_image(img, str(tmp_path / "c.npy"))
+    assert np.allclose(np.load(tmp_path / "c.npy"), img)
+    for ext in ("csv", "tif"):
+        with pytest.raises(ValueError):
+            IS.save_image(img, str(tmp_path / f"c.{ext}"))
+
+
+def test_image_simulation_tab_color_and_options():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.gui import runner as R
+    from novaoptics.gui.app import _engine_model
+    from novaoptics.gui.imagesim import ImageSimPanel, TestImageDialog
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    system, P, spec = _singlet()
+    prob = EM.Problem(system)
+    d = R.EngineDesign("singlet", prob, EM.make_params(P, prob), spec)
+    R.evaluate_engine(d)
+    panel = ImageSimPanel(_engine_model)
+    panel.show_design(d)
+    dlg = TestImageDialog("mandelbrot", {"zoom": 3.0})
+    assert dlg.widgets["zoom"].value() == 3.0
+    dlg.widgets["palette"].setCurrentText("magma")
+    dlg.widgets["max_iter"].setValue(80)
+    v = dlg.values()
+    assert v["palette"] == "magma" and v["max_iter"] == 80 and v["zoom"] == 3.0
+    dlg.defaults()
+    assert dlg.values() == IS.test_params("mandelbrot")
+    panel.picture_params["mandelbrot"] = v
+    panel.source.setCurrentIndex(panel.source.findData("mandelbrot"))
+    assert panel.options_button.isEnabled()
+    assert panel.options()["picture_params"] == v
+    panel.load_sensor(os.path.join("examples", "sensors", "example_rgb_cmos.txt"))
+    assert "R, G, B" in panel.sensor_label.text() and "Bayer RGGB" in panel.sensor_label.text()
+    assert (panel.cols.value(), panel.rows.value()) == (1280, 960)
+    assert not panel.color.isHidden() and panel.color.isChecked() and not panel.cfa.isHidden()
+    assert panel.wavelength.currentText() == "polychromatic"  # color: every wavelength
+    assert not panel.sensor_label.isHidden()
+    _, ch, cfa = panel.spectral()
+    assert set(ch) == {"R", "G", "B"} and cfa == "RGGB"
+    panel.color.setChecked(False)
+    assert panel.cfa.isHidden()
+    resp, ch, cfa = panel.spectral()
+    assert ch is None and cfa is None and resp[1].max() > 0  # R + G + B
+    panel.color.setChecked(True)
+    panel.cols.setValue(64)
+    panel.rows.setValue(48)
+    panel.pixel.setValue(20.0)
+    panel.sampling.setCurrentIndex(0)
+    assert panel.simulate()
+    t0 = time.time()
+    while panel.running and time.time() - t0 < 300:
+        app.processEvents()
+        time.sleep(0.02)
+    assert panel.result is not None, panel.status.text()
+    assert panel.result["image"].shape == (48, 64, 3)
+    assert "Color" in panel.status.text() and "Bayer RGGB" in panel.status.text()
+    panel.load_sensor(None)
+    assert panel.color.isHidden() and panel.spectral() == (None, None, None)
+    panel.close()
+    app.processEvents()
+
+
 def _write(path, a):
     np.save(path, a)
     return str(path)
@@ -245,9 +405,12 @@ def test_image_simulation_tab(tmp_path):
     assert "choose an image file" in panel.status.text()
     np.save(tmp_path / "pic.npy", np.kron(np.eye(4), np.ones((10, 10))))
     panel.file_path.setText(str(tmp_path / "pic.npy"))
-    (tmp_path / "resp.txt").write_text("0.4 1\n0.7 1\n")
-    panel.set_responsivity(str(tmp_path / "resp.txt"))
-    assert "0.4–0.7 µm" in panel.resp_label.text()
+    (tmp_path / "sensor.txt").write_text("name = test\ncolumns = 64\npixel = 12\n0.4 1\n0.7 1\n")
+    panel.load_sensor(str(tmp_path / "sensor.txt"))
+    assert "mono 0.4–0.7 µm" in panel.sensor_label.text()
+    assert panel.cols.value() == 64 and panel.pixel.value() == 12.0
+    assert panel.color.isHidden() and panel.cfa.isHidden()
+    assert panel.spectral()[1] is None and panel.spectral()[0][0].tolist() == [0.4, 0.7]
     panel.rows.setValue(30)
     panel.cols.setValue(40)
     panel.pixel.setValue(20.0)

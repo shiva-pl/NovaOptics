@@ -65,12 +65,15 @@ MAX_KERNEL = 1025
 GEOMETRIC_STEP = 0.35  # waves between pupil samples beyond which the FFT PSF aliases
 N_GEOMETRIC = 129  # pupil grid of the geometric PSFs
 MAX_PICTURE = 4096  # generated test images: pixels across
+LUMA = np.array([0.2126, 0.7152, 0.0722])  # Rec. 709 luminance of R, G, B
+CFA_PATTERNS = ("RGGB", "BGGR", "GRBG", "GBRG")  # Bayer patterns (top-left 2 x 2)
 
 
 # ------------------------------------------------------------------------ test images
 def mandelbrot(width, height, x_center=-0.75, y_center=0.0, zoom=1.0, max_iter=200,
-               escape_radius=2.0):
-    """The Mandelbrot set, float32 in [0, 1] (interior dark); zoom 1: ~3 units across."""
+               escape_radius=2.0, palette="gray"):
+    """The Mandelbrot set, float32 in [0, 1] (interior dark); zoom 1: ~3 units across.
+    palette: "gray", or a matplotlib colormap name for a color (RGB) picture."""
     half_w = 1.5 / zoom
     half_h = half_w * height / width
     xs = np.linspace(x_center - half_w, x_center + half_w, width)
@@ -104,20 +107,28 @@ def mandelbrot(width, height, x_center=-0.75, y_center=0.0, zoom=1.0, max_iter=2
     smooth = it + 1 - np.log(np.log(mag)) / np.log(2.0)
     smooth[inside] = max_iter  # the interior
     smooth = (smooth - smooth.min()) / (smooth.max() - smooth.min() + 1e-9)
-    return (1.0 - smooth).astype(np.float32)
+    img = (1.0 - smooth).astype(np.float32)
+    if palette and palette != "gray":
+        import matplotlib
+
+        rgb = matplotlib.colormaps[palette](1.0 - img)[..., :3]
+        rgb[inside] = 0.0  # the interior stays dark
+        return rgb.astype(np.float32)
+    return img
 
 
-def bar_target(width, height):
+def bar_target(width, height, ratio=np.sqrt(2.0), min_bar=1, invert=False):
     """Three-bar groups (vertical and horizontal bars side by side), the period shrinking
-    by sqrt(2) from group to group down to 2 pixels (1-pixel bars), laid out in rows from
-    the top left; bright bars on dark."""
+    by `ratio` from group to group down to bars of `min_bar` pixels, laid out in centered
+    rows; bright bars on dark (invert: dark on bright)."""
     img = np.zeros((height, width), np.float32)
+    ratio = max(float(ratio), 1.01)
 
     def periods(p0):
         out = []
-        while p0 >= 2.0:
+        while p0 >= 2.0 * min_bar and len(out) < 200:
             out.append(p0)
-            p0 /= np.sqrt(2.0)
+            p0 /= ratio
         return out
 
     def layout(p0):  # rows of groups (a group: 8.5 p by 5 p, gaps of 1.5 p), centered
@@ -140,7 +151,7 @@ def bar_target(width, height):
 
     p0 = np.sqrt(0.3 * width * height / 130.0)
     pos, h = layout(p0)
-    while (h > height or 11.5 * p0 > width) and p0 > 2.0:
+    while (h > height or 11.5 * p0 > width) and p0 > 2.0 * min_bar:
         p0 *= 0.95
         pos, h = layout(p0)
 
@@ -152,44 +163,95 @@ def bar_target(width, height):
             fill(y0, y0 + 5 * p, x0 + b * p, x0 + b * p + p / 2)  # vertical bars
             yh = y0 + 1.25 * p + b * p
             fill(yh, yh + p / 2, x0 + 3.5 * p, x0 + 8.5 * p)  # horizontal bars
-    return img
+    return 1.0 - img if invert else img
 
 
-def siemens_star(width, height, spokes=36):
-    """A binary Siemens star of `spokes` sectors (half bright) on a mid-gray background."""
+def siemens_star(width, height, spokes=36, profile="binary", background=0.5):
+    """A Siemens star of `spokes` sectors (half bright; profile "binary" or "sinusoidal")
+    on a background level."""
     y, x = np.mgrid[0:height, 0:width].astype(float)
     x -= (width - 1) / 2
     y -= (height - 1) / 2
     r = np.hypot(x, y)
     th = np.arctan2(y, x)
-    star = (np.sin(spokes / 2 * th) > 0).astype(np.float32)
-    return np.where(r <= 0.48 * min(width, height), star, 0.5).astype(np.float32)
+    wave = np.sin(int(spokes) / 2 * th)
+    star = 0.5 * (1 + wave) if profile == "sinusoidal" else (wave > 0).astype(float)
+    return np.where(r <= 0.48 * min(width, height), star, background).astype(np.float32)
 
 
-def grid_target(width, height, cells=12):
-    """Bright lines on dark, `cells` squares across the shorter side (shows distortion)."""
-    step = min(width, height) / cells
-    lw = max(1, int(round(step / 16)))
+def grid_target(width, height, cells=12, line=0, invert=False):
+    """Bright lines on dark (invert: dark on bright), `cells` squares across the shorter
+    side (shows distortion); line width [px] (0: a sixteenth of a cell)."""
+    step = min(width, height) / max(int(cells), 1)
+    lw = int(line) if line else max(1, int(round(step / 16)))
     y, x = np.mgrid[0:height, 0:width]
     cx, cy = (width - 1) / 2, (height - 1) / 2
     on = (np.abs(((x - cx) + lw / 2) % step) < lw) | (np.abs(((y - cy) + lw / 2) % step) < lw)
-    return on.astype(np.float32)
+    return (~on if invert else on).astype(np.float32)
 
 
-def test_image(kind, width, height):
-    """A generated picture: "mandelbrot", "bars", "siemens" or "grid"."""
+PALETTES = ("gray", "twilight", "viridis", "magma", "turbo", "hsv", "cubehelix")
+# the parameters of each test image: (name, label, default, range or choices); the type
+# follows the default (int, float, bool, str)
+TEST_PARAMS = {
+    "mandelbrot": (("x_center", "center, real part", -0.75, (-3.0, 3.0)),
+                   ("y_center", "center, imaginary part", 0.0, (-3.0, 3.0)),
+                   ("zoom", "zoom (1: 3 units across)", 1.0, (1e-3, 1e13)),
+                   ("max_iter", "iterations", 200, (10, 20000)),
+                   ("palette", "colors (a colormap: a color picture)", "gray", PALETTES)),
+    "bars": (("ratio", "period ratio between groups", round(float(np.sqrt(2.0)), 4),
+              (1.05, 4.0)),
+             ("min_bar", "finest bar width [px]", 1, (1, 1000)),
+             ("invert", "dark bars on bright", False, None)),
+    "siemens": (("spokes", "sectors", 36, (4, 3600)),
+                ("profile", "profile", "binary", ("binary", "sinusoidal")),
+                ("background", "background level", 0.5, (0.0, 1.0))),
+    "grid": (("cells", "squares across the shorter side", 12, (1, 1000)),
+             ("line", "line width [px] (0: automatic)", 0, (0, 1000)),
+             ("invert", "dark lines on bright", False, None)),
+}
+
+
+def test_params(kind, values=None):
+    """The parameters of a test image: defaults updated by `values` (checked)."""
+    known = {p[0] for p in TEST_PARAMS.get(kind, ())}
+    extra = set(values or {}) - known
+    if extra:
+        raise ValueError(f"unknown {kind} parameter(s): {', '.join(sorted(extra))}")
+    out = {}
+    for name, label, default, rng in TEST_PARAMS.get(kind, ()):
+        v = (values or {}).get(name, default)
+        if isinstance(default, bool):
+            v = bool(v)
+        elif isinstance(default, int):
+            v = int(v)
+        elif isinstance(default, float):
+            v = float(v)
+        if isinstance(rng, tuple) and isinstance(default, str):
+            if v not in rng:
+                raise ValueError(f"{label}: one of {', '.join(rng)}")
+        elif rng is not None and not (rng[0] <= v <= rng[1]):
+            raise ValueError(f"{label}: between {rng[0]:g} and {rng[1]:g}")
+        out[name] = v
+    return out
+
+
+def test_image(kind, width, height, **params):
+    """A generated picture: "mandelbrot", "bars", "siemens" or "grid", with the
+    parameters of TEST_PARAMS (2-D, or RGB [h, w, 3] for a colored Mandelbrot set)."""
     fn = {"mandelbrot": mandelbrot, "bars": bar_target, "siemens": siemens_star,
           "grid": grid_target}.get(kind)
     if fn is None:
         raise ValueError(f"unknown test image {kind!r}")
-    return fn(int(width), int(height))
+    return fn(int(width), int(height), **test_params(kind, params))
 
 
 # ---------------------------------------------------------------------------- files
-def load_image(path):
+def load_image(path, color=False):
     """A picture file as a 2-D float array (row 0 at the top), values as stored (8- or
     16-bit counts, floats): PNG, JPEG, TIFF, BMP (color: luminance, alpha dropped), .npy,
-    or a numeric table (.csv, .txt: commas, semicolons or blanks)."""
+    or a numeric table (.csv, .txt: commas, semicolons or blanks).  color=True keeps a
+    color image's R, G, B ([h, w, 3])."""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".npy":
         a = np.load(path)
@@ -206,10 +268,10 @@ def load_image(path):
             a = np.asarray(im)
     a = np.asarray(a, float)
     if a.ndim == 3 and a.shape[2] in (3, 4):
-        a = a[..., :3] @ np.array([0.2126, 0.7152, 0.0722])
+        a = a[..., :3] if color else a[..., :3] @ LUMA
     elif a.ndim == 3 and a.shape[2] == 1:
         a = a[..., 0]
-    if a.ndim != 2 or min(a.shape) < 2:
+    if a.ndim not in (2, 3) or min(a.shape[:2]) < 2:
         raise ValueError(f"{os.path.basename(path)}: not a 2-D image (shape {a.shape})")
     if not np.all(np.isfinite(a)):
         raise ValueError(f"{os.path.basename(path)}: the image has non-finite values")
@@ -249,6 +311,166 @@ def load_responsivity(path):
         raise ValueError(f"{os.path.basename(path)}: responsivity must be finite and >= 0")
     wl = a[:, 0] / 1000.0 if a[:, 0].max() > 50.0 else a[:, 0]
     return wl, a[:, 1]
+
+
+_SENSOR_KEYS = {
+    "name": "name", "sensor": "name", "model": "name",
+    "columns": "columns", "cols": "columns", "pixels_h": "columns", "horizontal": "columns",
+    "width": "columns", "h_pixels": "columns",
+    "rows": "rows", "pixels_v": "rows", "vertical": "rows", "height": "rows",
+    "v_pixels": "rows",
+    "pixel": "pixel_um", "pixel_um": "pixel_um", "pitch": "pixel_um", "pixel_size": "pixel_um",
+    "pixel_x": "pixel_x", "pixel_x_um": "pixel_x", "pitch_x": "pixel_x",
+    "pixel_y": "pixel_y", "pixel_y_um": "pixel_y", "pitch_y": "pixel_y",
+    "cfa": "cfa", "bayer": "cfa", "pattern": "cfa", "type": "type",
+}
+
+
+def load_sensor(path):
+    """Sensor data: its size, pixel and spectral responsivity, mono or R, G, B.
+
+    JSON: {"name", "columns", "rows", "pixel_um" (or "pixel_x" / "pixel_y"), "cfa"
+    (a Bayer pattern, e.g. "RGGB"), "responsivity": {"wavelength": [...], and "mono":
+    [...] or "R", "G", "B": [...]}}, or flat: "wavelength": [...], "responsivity": [...]
+    (mono).  Text (.txt, .csv, ...): `key = value` (or
+    `key: value`) lines for the same keys, then the table: wavelength and one column
+    (mono) or three (R, G, B); '#' comments, a header line naming the columns allowed.  A
+    bare two-column table is a mono responsivity.  Wavelengths in um, or nm if above 50.
+    Every key is optional.
+
+    Returns {"name", "columns", "rows", "pixel_um", "cfa", "channels"}: channels maps
+    "mono" or "R", "G", "B" to (wavelengths [um], responsivity); missing values None."""
+    import json
+
+    base = os.path.basename(path)
+    info, chans = {}, {}
+    if path.lower().endswith(".json"):
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        for k, v in raw.items():
+            key = _SENSOR_KEYS.get(k.strip().lower())
+            if key:
+                info[key] = v
+        resp = raw.get("responsivity") or {}
+        if not isinstance(resp, dict):  # flat: "wavelength": [...], "responsivity": [...]
+            resp = {"wavelength": raw.get("wavelength", raw.get("wavelength_um", [])),
+                    "mono": resp}
+        if resp:
+            wl = np.asarray(resp.get("wavelength", resp.get("wavelength_um", [])), float)
+            for k, v in resp.items():
+                name = {"mono": "mono", "r": "R", "red": "R", "g": "G", "green": "G",
+                        "b": "B", "blue": "B"}.get(k.strip().lower())
+                if name:
+                    chans[name] = np.asarray(v, float)
+            if not chans:
+                raise ValueError(f"{base}: the responsivity needs 'mono' or 'R', 'G', 'B'")
+    else:
+        rows, header = [], None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.split("#")[0].strip()
+                if not line:
+                    continue
+                m = None
+                for sep in ("=", ":"):
+                    if sep in line:
+                        k, v = line.split(sep, 1)
+                        if _SENSOR_KEYS.get(k.strip().lower()):
+                            m = (_SENSOR_KEYS[k.strip().lower()], v.strip())
+                            break
+                if m:
+                    info[m[0]] = m[1]
+                    continue
+                if ";" in line:
+                    parts = [q.strip().replace(",", ".") for q in line.split(";")]
+                else:
+                    parts = line.replace(",", " ").split()
+                try:
+                    rows.append([float(q) for q in parts if q])
+                except ValueError:
+                    header = [q.strip().lower() for q in parts]
+        if rows:
+            n = min(len(r) for r in rows)
+            if n < 2:
+                raise ValueError(f"{base}: the table needs a wavelength and a responsivity")
+            a = np.array([r[:n] for r in rows], float)
+            wl = a[:, 0]
+            if n >= 4:
+                names = ["R", "G", "B"]
+                if header and len(header) >= 4:
+                    lab = {"r": "R", "red": "R", "g": "G", "green": "G", "b": "B", "blue": "B"}
+                    got = [lab.get(h) for h in header[1:4]]
+                    if sorted(g for g in got if g) == ["B", "G", "R"]:
+                        names = got
+                for j, nm in enumerate(names):
+                    chans[nm] = a[:, j + 1]
+            else:
+                chans["mono"] = a[:, 1]
+    out = {"name": str(info.get("name") or os.path.splitext(base)[0]), "columns": None,
+           "rows": None, "pixel_um": None, "cfa": None, "channels": {}}
+    for key in ("columns", "rows"):
+        if info.get(key) not in (None, ""):
+            v = int(float(info[key]))
+            if v < 1:
+                raise ValueError(f"{base}: {key} must be positive")
+            out[key] = v
+    px = info.get("pixel_um")
+    if px in (None, "") and info.get("pixel_x") not in (None, ""):
+        pxx, pxy = float(info["pixel_x"]), float(info.get("pixel_y") or info["pixel_x"])
+        if abs(pxx - pxy) > 1e-9 * max(pxx, pxy):
+            raise ValueError(f"{base}: rectangular pixels ({pxx:g} x {pxy:g} um) are not "
+                             "supported yet")
+        px = pxx
+    if px not in (None, ""):
+        out["pixel_um"] = float(px)
+        if not out["pixel_um"] > 0:
+            raise ValueError(f"{base}: the pixel size must be positive")
+    cfa = info.get("cfa")
+    if cfa not in (None, "", "none"):
+        cfa = str(cfa).strip().upper()
+        if cfa not in CFA_PATTERNS:
+            raise ValueError(f"{base}: the color filter pattern must be one of "
+                             + ", ".join(CFA_PATTERNS))
+        out["cfa"] = cfa
+    if chans:
+        if set(chans) not in ({"mono"}, {"R", "G", "B"}, {"mono", "R", "G", "B"}):
+            raise ValueError(f"{base}: the responsivity needs 'mono' or all of R, G, B")
+        order = np.argsort(wl)
+        wl_um = wl[order] / 1000.0 if wl.max() > 50.0 else wl[order]
+        for nm, r in chans.items():
+            r = np.asarray(r, float)[order]
+            if r.shape != wl.shape or np.any(r < 0) or not np.all(np.isfinite(r)):
+                raise ValueError(f"{base}: responsivity {nm} must have one finite value >= 0 "
+                                 "per wavelength")
+            out["channels"][nm] = (wl_um, r)
+    if out["cfa"] and set(out["channels"]) == {"mono"}:
+        raise ValueError(f"{base}: a color filter pattern needs R, G and B responsivities")
+    return out
+
+
+def demosaic(raw, cfa):
+    """Bilinear demosaicing of a Bayer mosaic [rows, cols] -> [rows, cols, 3] (each
+    channel: its own samples kept, the others the normalized 3 x 3 average)."""
+    raw = np.asarray(raw, float)
+    masks = cfa_masks(raw.shape, cfa)
+    K = np.array([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]])
+    out = np.empty(raw.shape + (3,))
+    for c in range(3):
+        m = masks[c].astype(float)
+        num = ndimage.convolve(raw * m, K, mode="mirror")
+        den = ndimage.convolve(m, K, mode="mirror")
+        out[..., c] = np.where(masks[c], raw, num / np.maximum(den, 1e-12))
+    return out
+
+
+def cfa_masks(shape, cfa):
+    """Boolean masks [3][rows, cols] of the R, G, B sites of a Bayer pattern."""
+    pat = str(cfa).upper()
+    if pat not in CFA_PATTERNS:
+        raise ValueError(f"unknown color filter pattern {cfa!r}")
+    r, c = np.indices(shape[:2])
+    site = (r % 2) * 2 + (c % 2)  # 0 1 / 2 3 of the top-left 2 x 2 cell
+    return [np.isin(site, [i for i, ch in enumerate(pat) if ch == name]) for name in "RGB"]
 
 
 def spectral_weights(wavelengths, weights, responsivity=None):
@@ -535,7 +757,8 @@ def _cutoff(t, g, weight=1.0):
 def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512, 640),
              pixel_um=10.0, oversample=None, fields=3, wavelength=None, responsivity=None,
              object_width=None, sampling=64, upright=True, radiance=None, picture_px=None,
-             ref_wavelength=None, max_side=MAX_SIDE, cancelled=None):
+             ref_wavelength=None, channels=None, cfa=None, picture_params=None,
+             max_side=MAX_SIDE, cancelled=None):
     """Simulate the detector image of a picture (see the module docstring).
 
     picture: a 2-D array, or the name of a test image (TEST_IMAGES; generated to cover
@@ -553,6 +776,13 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     relative to it (lateral color).  Each wavelength is convolved with its own PSFs and
     the images summed with the spectral weights; a PSF whose wavefront the pupil grid
     cannot sample (a large defocus, e.g. axial color) is the geometric one.
+    channels: {"R", "G", "B": (wavelengths [um], responsivity)} for a color sensor (the
+    image then has three channels, each white-balanced: a white scene gives 1 in every
+    channel); cfa: a Bayer pattern (CFA_PATTERNS) or None (every pixel sees R, G and B).
+    A color picture ([h, w, 3]) is a scene whose spectral radiance is sum_c p_c B_c(lambda),
+    B_c the sensor's channel responsivity (normalized): an approximate spectral upsampling
+    that a sensor with these channels reproduces; with a mono sensor the picture's
+    luminance is used.  picture_params: a test image's parameters (TEST_PARAMS).
     cancelled(): return True to stop (raises progress.Cancelled).
 
     Returns a dict: "image" (the detector's pixels), "ideal" (no blur: the geometric
@@ -575,19 +805,40 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     sigma = 1.0 if finite else -1.0  # picture (right, up) = sigma * object coordinates
     p = pixel_um * 1e-3
     warnings, notes = [], []
-    # spectrum
+    # spectrum: the wavelengths, their weights, the channels' responsivities
+    color = bool(channels)
+    names = ["R", "G", "B"] if color else ["mono"]
+    if color and not {"R", "G", "B"} <= set(channels):
+        raise ValueError("a color sensor needs R, G and B responsivities")
+    if cfa:
+        if not color:
+            raise ValueError("a Bayer pattern needs the R, G and B channels")
+        if str(cfa).upper() not in CFA_PATTERNS:
+            raise ValueError(f"unknown color filter pattern {cfa!r}")
+        cfa = str(cfa).upper()
     if wavelength is None:
-        wls = list(spec.wavelengths)
-        wts = spectral_weights(wls, spec.wl_weights, responsivity)
+        wls = np.array(spec.wavelengths, float)
+        w_sys = np.array(spec.wl_weights, float)
         ref_wl = spec.ref_wavelength
     else:
-        wls, wts, ref_wl = [float(wavelength)], np.ones(1), float(wavelength)
-        spectral_weights(wls, [1.0], responsivity)  # refuses a zero responsivity
+        wls, w_sys, ref_wl = np.array([float(wavelength)]), np.ones(1), float(wavelength)
     if ref_wavelength is not None:
         ref_wl = float(ref_wavelength)
-    keep = wts > 0
-    wls = [w for w, k in zip(wls, keep) if k]
-    wts = wts[keep]
+    resp = [channels[c] for c in names] if color else [responsivity]
+    Rsp = np.stack([np.ones_like(wls) if r is None else
+                    np.interp(wls, r[0], r[1], left=0.0, right=0.0) for r in resp], 1)
+    Aw = w_sys[:, None] * Rsp  # [wavelength, channel]
+    if not Aw.sum() > 0:
+        raise ValueError("the detector's responsivity is zero at every wavelength simulated")
+    dead = [c for j, c in enumerate(names) if not Aw[:, j].sum() > 0]
+    if dead:
+        warnings.append(f"channel {', '.join(dead)} sees none of the wavelengths simulated")
+    if color and len(wls) == 1:
+        notes.append("one wavelength: the R, G and B channels see the same image, "
+                     "white-balanced to gray")
+    keep = Aw.sum(1) > 0
+    wls, w_sys, Rsp, Aw = list(wls[keep]), w_sys[keep], Rsp[keep], Aw[keep]
+    wts = Aw.sum(1) / Aw.sum()  # all channels together: kernels shown, illumination
     # sampling: Nyquist of the incoherent cutoff 2 NA / lambda at the shortest wavelength
     F = A.working_fnumber(params, system, spec, (0.0, 0.0))
     nyq = min(wls) * 1e-3 * F / 2.0
@@ -697,28 +948,38 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
                                   else _width_s(object_width, finite) / span[0])))
             w_px = min(max(w_px, 16), MAX_PICTURE)
         h_px = max(16, int(round(w_px * span[1] / span[0])))
-        pic = test_image(picture, w_px, h_px)
+        pic = test_image(picture, w_px, h_px, **(picture_params or {}))
         name = dict(TEST_IMAGES).get(picture, picture)
     else:
         pic = np.asarray(picture, float)
         name = "picture"
-        if pic.ndim != 2:
-            raise ValueError("the picture must be a 2-D array")
-    Nr, Nc = pic.shape
+    if pic.ndim == 3 and pic.shape[2] == 3:
+        if not color or radiance is not None:  # a mono sensor sees the luminance
+            pic = pic @ LUMA
+    elif pic.ndim != 2:
+        raise ValueError("the picture must be 2-D, or [h, w, 3] in color")
+    color_pic = pic.ndim == 3
+    Nr, Nc = pic.shape[:2]
     ws = (_width_s(object_width, finite) if object_width is not None
           else max(span[0], span[1] * Nc / Nr))  # just covers the detector
     ps = ws / Nc
     ps_img = ps * scale  # a picture pixel on the image plane [mm]
     width_out = ws if finite else 2 * np.degrees(np.arctan(ws / 2))
-    src = pic
-    if ps_img < d:  # many picture pixels per sample: average them first
-        src = ndimage.uniform_filter(pic, size=max(1, int(round(d / ps_img))), mode="nearest")
-    # a dark border pixel: the picture's pixels have their full width at its edges
-    src = np.pad(src, 1)
     col = (sigma * Sx - q_c[0]) / ps + (Nc - 1) / 2 + 1
     row = (Nr - 1) / 2 - (sigma * Sy - q_c[1]) / ps + 1
-    obj = ndimage.map_coordinates(src, [row, col], order=0 if ps_img >= d else 1,
-                                  mode="nearest").astype(np.float32)
+
+    def sample(plane):
+        src = plane
+        if ps_img < d:  # many picture pixels per sample: average them first
+            src = ndimage.uniform_filter(plane, size=max(1, int(round(d / ps_img))),
+                                         mode="nearest")
+        # a dark border pixel: the picture's pixels have their full width at its edges
+        return ndimage.map_coordinates(np.pad(src, 1), [row, col],
+                                       order=0 if ps_img >= d else 1,
+                                       mode="nearest").astype(np.float32)
+
+    objs = [sample(pic[..., c]) for c in range(3)] if color_pic else [sample(pic)]
+    obj = objs[0]
     del col, row
     check()
     # field-variant convolution: bilinear weights of the PSF grid on the object
@@ -761,20 +1022,51 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
         return ndimage.map_coordinates(np.asarray(vals, float).reshape(n_f, n_f), [V, U],
                                        order=1, mode="nearest").astype(np.float32)
 
-    # each wavelength convolved with its own PSFs (their own sizes), then summed
-    sim = np.zeros_like(obj)
-    ideal = np.zeros_like(obj)
+    # the scene's spectral radiance per wavelength: gray (the picture's values), the
+    # radiance hook, or a color picture on the sensor's channels as spectral basis
+    if color_pic:
+        den = (w_sys[:, None] * Rsp).sum(0)
+        basis = np.where(den > 0, Rsp / np.where(den > 0, den, 1.0), 0.0)  # [wl, picture c]
+        white = basis.sum(1)
+    else:
+        white = np.ones(len(wls))
+    den = (Aw * white[:, None]).sum(0)
+    coef = np.where(den > 0, Aw / np.where(den > 0, den, 1.0), 0.0)  # white -> 1 per channel
+    # each wavelength convolved with its own PSFs (their own sizes), into every channel
+    sims = [np.zeros_like(obj) for _ in names]
+    ideals = [np.zeros_like(obj) for _ in names]
     for i, wl in enumerate(wls):
-        o_l = obj if radiance is None else np.asarray(radiance(obj, wl), np.float32)
-        sim += wts[i] * convolve(o_l, [ri_wl[j, i] * kern_wl[j][i] for j in range(len(s_nodes))])
-        ideal += wts[i] * o_l * illum(ri_wl[:, i])
+        if color_pic:
+            o_l = sum(float(basis[i, c]) * objs[c] for c in range(3) if basis[i, c])
+            if np.isscalar(o_l):
+                continue
+        elif radiance is not None:
+            o_l = np.asarray(radiance(obj, wl), np.float32)
+        else:
+            o_l = obj
+        s_i = convolve(o_l, [ri_wl[j, i] * kern_wl[j][i] for j in range(len(s_nodes))])
+        id_i = o_l * illum(ri_wl[:, i])
+        for c in range(len(names)):
+            if coef[i, c]:
+                sims[c] += float(coef[i, c]) * s_i
+                ideals[c] += float(coef[i, c]) * id_i
+    del objs, obj
 
     # the pixels integrate their samples
     def readout(a):
         a = a[m:m + rows * k, m:m + cols * k]
         return a.reshape(rows, k, cols, k).mean(axis=(1, 3))
 
-    image, ideal_px = readout(sim), readout(ideal)
+    image = np.stack([readout(a) for a in sims], -1)
+    ideal_px = np.stack([readout(a) for a in ideals], -1)
+    del sims, ideals
+    raw = None
+    if not color:
+        image, ideal_px = image[..., 0], ideal_px[..., 0]
+    elif cfa:  # a Bayer sensor: each pixel its filter's channel, then demosaiced
+        masks = cfa_masks((rows, cols), cfa)
+        raw = sum(image[..., c] * masks[c] for c in range(3))
+        image = demosaic(raw, cfa)
     Jq = J * sigma  # image per picture unit
     flip_lr = bool(upright and Jq[0, 0] < 0)
     flip_ud = bool(upright and Jq[1, 1] < 0)
@@ -816,7 +1108,9 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
             "object_width": width_out, "finite": finite, "fpa": (rows, cols),
             "pixel_um": pixel_um, "center": c0, "jacobian": J, "fit_um": fit_mm * 1e3,
             "captured": captured, "flip": (flip_lr, flip_ud), "fno": F,
-            "geometric": sorted(geometric),
+            "geometric": sorted(geometric), "color": color, "channels": names,
+            "cfa": cfa if color else None, "raw": raw, "color_picture": color_pic,
+            "channel_weights": coef,
             "warnings": warnings, "notes": notes}
 
 
@@ -833,20 +1127,27 @@ def _width_s(width, finite):
 
 
 def save_image(image, path):
-    """Save a simulated image: .npy (the values), .csv (a table), .png (16-bit gray,
-    scaled to the maximum) or .tif / .tiff (32-bit float, the values)."""
+    """Save a simulated image: .npy (the values), .csv (a table), .png (16-bit gray, or
+    8-bit R, G, B for a color image; scaled to the maximum) or .tif / .tiff (32-bit float,
+    gray only)."""
     a = np.asarray(image, float)
     ext = os.path.splitext(path)[1].lower()
+    color = a.ndim == 3
     if ext == ".npy":
         np.save(path, a)
+    elif ext in (".csv", ".txt", ".tif", ".tiff") and color:
+        raise ValueError("a color image goes to .png (8-bit) or .npy (the values)")
     elif ext in (".csv", ".txt"):
         np.savetxt(path, a, delimiter=",", fmt="%.7g")
     elif ext == ".png":
         from PIL import Image
 
         top = a.max()
-        u = np.round(np.clip(a / top, 0.0, 1.0) * 65535) if top > 0 else np.zeros_like(a)
-        Image.fromarray(u.astype(np.uint16)).save(path)
+        u = np.clip(a / top, 0.0, 1.0) if top > 0 else np.zeros_like(a)
+        if color:
+            Image.fromarray(np.round(u * 255).astype(np.uint8), "RGB").save(path)
+        else:
+            Image.fromarray(np.round(u * 65535).astype(np.uint16)).save(path)
     elif ext in (".tif", ".tiff"):
         from PIL import Image
 

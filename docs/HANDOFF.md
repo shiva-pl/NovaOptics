@@ -200,6 +200,18 @@ screen, mirror, stop, break, dummy and image.
     pupil samples exceeds `GEOMETRIC_STEP` (0.35 waves) or the window holds < 90 % of
     the energy (checked only at Nyquist sampling). Kernels are trimmed one by one
     (`_trim`), capped at `MAX_KERNEL` (1025) samples.
+  - Color (`simulate(channels={"R", "G", "B"}, cfa=...)`):
+    - `Aw[wavelength, channel]` = the design's weights × the responsivities.
+    - The coefficients `Aw / Σ(Aw · white)` white-balance each channel.
+    - A color picture's spectrum is `basis = Rsp / Σ(w · Rsp)` weighted by its R, G, B.
+      So it is reflectance in the sensor's own channels, and gray stays gray.
+    - A Bayer CFA is sampled in detector orientation (before the upright flips), then
+      `demosaic` runs: normalized convolution, known sites kept.
+    - The panel's `spectral()` turns the loaded sensor and the color choice into
+      `responsivity` / `channels` / `cfa`.
+  - Test images take parameters through `TEST_PARAMS` / `test_params` (validated,
+    unknown names rejected). The panel keeps them per kind in `picture_params`, edited
+    in `TestImageDialog`.
 - **Starting a design:** phase-first / conventional run (Start design tab), *File ›
   New empty design* (`runner.engine_empty`: object at infinity, stop, image; the System
   tab sets a finite object distance and object-space NA; spec from
@@ -235,7 +247,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
+| (this branch) | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
+| `44ffa8b` | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
 | `c9bb8c9` | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
 | `bf1bfee` | apodization scripts (`zone_rings`); one aperture value field |
 | `4ad0ed4` | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
@@ -265,7 +278,9 @@ priority:
    - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
      Still needed: a temperature-map input in the GUI, dense spectral sampling across
      the responsivity band instead of only the system's wavelengths, and emissivity.
-   - Detector noise and pixel MTF / crosstalk.
+   - Detector noise and pixel MTF / crosstalk; better demosaicing than bilinear.
+   - Color pictures as true spectra (e.g. reflectance spectra) rather than reflectance
+     in the sensor's own channels.
    - A detector center other than the image of field (0, 0).
 3. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);

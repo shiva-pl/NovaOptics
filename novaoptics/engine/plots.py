@@ -232,7 +232,10 @@ def draw_imagesim(fig, r, log=True, title=""):
     a = fig.subplots(2, 2)
     pic = r["picture"]
     ax = a[0, 0]
-    ax.imshow(pic, cmap="gray", interpolation="nearest")
+    if pic.ndim == 3:  # a color picture
+        ax.imshow(np.clip(pic / max(float(pic.max()), 1e-30), 0, 1), interpolation="nearest")
+    else:
+        ax.imshow(pic, cmap="gray", interpolation="nearest")
     fp = np.vstack([r["footprint"], r["footprint"][:1]])
     ax.plot(fp[:, 0], fp[:, 1], color=HIGHLIGHT, lw=1.2)
     ax.set_xlim(min(-0.5, fp[:, 0].min()), max(pic.shape[1] - 0.5, fp[:, 0].max()))
@@ -262,8 +265,14 @@ def draw_imagesim(fig, r, log=True, title=""):
     vmax = max(float(np.max(r["ideal"])), 1e-30)
     upright = any(r["flip"])
     for ax, key, what in ((a[1, 0], "ideal", "geometric image\n(no blur, relative illumination)"),
-                          (a[1, 1], "image", "simulated detector image\n")):
-        ax.imshow(r[key], cmap="gray", extent=ext, vmin=0, vmax=vmax, interpolation="nearest")
+                          (a[1, 1], "image", "simulated detector image" + (
+                              f", Bayer {r['cfa']} demosaiced\n" if r.get("cfa") else
+                              ", R G B\n" if r.get("color") else "\n"))):
+        if r[key].ndim == 3:  # R, G, B on the same scale (white-balanced channels)
+            ax.imshow(np.clip(r[key] / vmax, 0, 1), extent=ext, interpolation="nearest")
+        else:
+            ax.imshow(r[key], cmap="gray", extent=ext, vmin=0, vmax=vmax,
+                      interpolation="nearest")
         ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
         ax.set_xlabel("detector [mm]" + (" (upright)" if upright else ""), fontsize=8,
                       color=INK)
