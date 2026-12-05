@@ -191,7 +191,15 @@ screen, mirror, stop, break, dummy and image.
   - Kernels are built like `analysis.psf_grid` with the tilt kept. They are trimmed to
     all but 1e-5 of their energy.
   - The resolution check uses the pupil autocorrelation, not the sampled kernels, so
-    it doesn't depend on the simulation's sampling.
+    it doesn't depend on the simulation's sampling (geometric PSFs: their kernel's FFT).
+  - The panel's model is `_engine_model(d, c, common=True)`: configuration c's surfaces
+    with all the design's wavelengths. `primary_wavelength()` (the configuration's own
+    reference) is the default wavelength and `ref_wavelength` of `simulate`.
+  - Every wavelength is convolved with its own kernels (`kern_wl`), never a summed
+    kernel. FFT kernels give way to `_geometric_kernel` when the wavefront step between
+    pupil samples exceeds `GEOMETRIC_STEP` (0.35 waves) or the window holds < 90 % of
+    the energy (checked only at Nyquist sampling). Kernels are trimmed one by one
+    (`_trim`), capped at `MAX_KERNEL` (1025) samples.
 - **Starting a design:** phase-first / conventional run (Start design tab), *File ›
   New empty design* (`runner.engine_empty`: object at infinity, stop, image; the System
   tab sets a finite object distance and object-space NA; spec from
@@ -227,7 +235,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
+| (this branch) | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
+| `c9bb8c9` | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
 | `bf1bfee` | apodization scripts (`zone_rings`); one aperture value field |
 | `4ad0ed4` | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
 | `edd07c6` | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |

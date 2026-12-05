@@ -271,3 +271,143 @@ def test_image_simulation_tab(tmp_path):
     assert panel.design is None and not panel.run_button.isEnabled()
     w.close()
     app.processEvents()
+
+
+def _spectrum_from_defocus():
+    """An N-SF11 singlet, one configuration per wavelength (1.0, 1.3, 1.6 um), each
+    focused on its own wavelength: ~0.9 mm of axial color."""
+    import dataclasses
+
+    from novaoptics.engine import analysis as A
+    from novaoptics.engine import design as ED
+    from novaoptics.engine import merit as EM
+    from novaoptics.gui import runner as R
+
+    b = Builder()
+    b.stop(t=0.0)
+    b.add(c=1 / 40.0, t=4.0, material="N-SF11")
+    b.add(c=0.0, t=48.0)
+    b.image()
+    system, prm = b.build()
+    spec = Spec(epd=10.0, fields=((0.0, 0.0), (0.0, 2.0)), wavelengths=(1.0, 1.3, 1.6),
+                wl_weights=(1.0, 1.0, 1.0), ref=1)
+    prob = EM.Problem(system, (EM.Config(),))
+    prob, P = ED.per_wavelength_focus(prob, EM.make_params(prm, prob), spec)
+    key = EM.key_name(len(system.surfaces) - 2, "t")
+    for c, wl in enumerate(spec.wavelengths):
+        st, _ = A.focus_shifts(EM.config_surfaces(P, prob, c), system, spec, [(0.0, 0.0)], wl)
+        P["mc"][c][key] = P["mc"][c][key] + float(st[0])
+    d = R.EngineDesign("sfd", prob, P, spec)
+
+    def model(c):  # configuration c's image plane, every wavelength
+        sp = dataclasses.replace(EM.config_spec(spec, prob.configs[c]),
+                                 wavelengths=spec.wavelengths, wl_weights=spec.wl_weights,
+                                 ref=spec.ref)
+        return system, EM.config_surfaces(P, prob, c), sp
+
+    return d, model
+
+
+def test_spectrum_from_defocus_polychromatic():
+    """Polychromatic = each wavelength convolved with its own (defocused) PSFs, summed
+    with the weights: on the 1.3 um configuration's image plane the other wavelengths
+    blur the image."""
+    _, model = _spectrum_from_defocus()
+    system, P, spec = model(1)
+    pic = np.zeros((60, 80))
+    pic[29:32, 39:42] = 1.0
+    kw = dict(fpa=(60, 80), pixel_um=15.0, fields=3, ref_wavelength=1.3, oversample=3)
+    poly = IS.simulate(P, system, spec, pic, **kw)
+    mono = {wl: IS.simulate(P, system, spec, pic, wavelength=wl, **kw)["image"]
+            for wl in spec.wavelengths}
+    assert np.allclose(poly["image"], sum(mono.values()) / 3, atol=1e-5)
+    sharp = mono[1.3].max()
+    assert sharp > 0.8  # a 45 um square, 3 x 3 pixels
+    assert mono[1.0].max() < 0.4 * sharp and mono[1.6].max() < sharp
+    assert poly["image"].max() < 0.8 * sharp
+    # the 1.0 um configuration: there 1.0 um is sharp and 1.3 um blurred
+    system0, P0, spec0 = model(0)
+    m0 = IS.simulate(P0, system0, spec0, pic, wavelength=1.0, **{**kw, "ref_wavelength": 1.0})
+    m3 = IS.simulate(P0, system0, spec0, pic, wavelength=1.3, **{**kw, "ref_wavelength": 1.0})
+    assert m0["image"].max() > 0.8 and m3["image"].max() < 0.75 * m0["image"].max()
+
+
+def test_geometric_psf_for_a_large_defocus(monkeypatch):
+    """A wavefront too steep for the pupil grid (~30 waves, mostly defocus) gets the
+    geometric PSF, which matches the FFT PSF of a fine pupil grid (forced: 0.48 waves per
+    sample at 256, just under the aliasing limit)."""
+    from novaoptics.engine import analysis as A
+
+    b = Builder()
+    b.stop(t=0.0)
+    b.add(c=1 / 40.0, t=4.0, material="N-SF11")
+    b.add(c=0.0, t=48.0)
+    b.image()
+    system, P = b.build()
+    spec = Spec(epd=20.0, fields=((0.0, 0.0),), wavelengths=(1.0,), wl_weights=(1.0,))
+    st, _ = A.focus_shifts(P, system, spec, [(0.0, 0.0)], 1.3)
+    P[-2] = dict(P[-2])
+    P[-2]["t"] = P[-2]["t"] + float(st[0])  # focused at 1.3 um, imaged at 1.0 um
+    pic = np.zeros((60, 80))
+    pic[29:32, 39:42] = 1.0
+    kw = dict(fpa=(60, 80), pixel_um=10.0, fields=1, oversample=3)
+    geo = IS.simulate(P, system, spec, pic, sampling=64, **kw)
+    assert geo["geometric"] == [1.0] and any("geometric" in n for n in geo["notes"])
+    monkeypatch.setattr(IS, "GEOMETRIC_STEP", 0.5)
+    fft = IS.simulate(P, system, spec, pic, sampling=256, **kw)
+    assert fft["geometric"] == []
+    assert np.abs(geo["image"] - fft["image"]).max() < 0.05 * fft["image"].max()
+    assert geo["image"].sum() == pytest.approx(fft["image"].sum(), rel=0.02)
+
+
+def test_image_simulation_tab_configurations():
+    """Every wavelength listed whatever the configuration evaluates; its own is the
+    default; polychromatic on a configuration's image plane blurs."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.gui import runner as R
+    from novaoptics.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    d, _ = _spectrum_from_defocus()
+    R.evaluate_engine(d)
+    w.add_design(d)
+    panel = w.imagesim
+    assert not panel.config.isHidden() and panel.config.count() == 3
+    items = [panel.wavelength.itemText(i) for i in range(panel.wavelength.count())]
+    assert items == ["polychromatic", "1000.0 nm (configuration's)", "1300.0 nm", "1600.0 nm"]
+    assert panel.wavelength.currentIndex() == 1
+    panel.config.setCurrentIndex(1)
+    assert panel.wavelength.currentIndex() == 2
+    assert panel.wavelength.currentText() == "1300.0 nm (configuration's)"
+    assert panel.options()["ref_wavelength"] == 1.3
+    panel.source.setCurrentIndex(panel.source.findData("file"))
+    pic = np.zeros((60, 80))
+    pic[29:32, 39:42] = 1.0
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        np.save(os.path.join(tmp, "p.npy"), pic)
+        panel.file_path.setText(os.path.join(tmp, "p.npy"))
+        panel.rows.setValue(60)
+        panel.cols.setValue(80)
+        panel.pixel.setValue(15.0)
+        panel.oversample.setValue(3)
+        peaks = {}
+        for idx in (2, 0):  # 1300 nm alone, then polychromatic
+            panel.wavelength.setCurrentIndex(idx)
+            assert panel.simulate()
+            t0 = time.time()
+            while panel.running and time.time() - t0 < 300:
+                app.processEvents()
+                time.sleep(0.02)
+            assert panel.result is not None, panel.status.text()
+            peaks[idx] = panel.result["image"].max()
+        assert len(panel.result["wavelengths"]) == 3
+        assert peaks[0] < 0.8 * peaks[2]
+        assert "placed by the 1300 nm chief rays" in panel.status.text()
+    w.close()
+    app.processEvents()

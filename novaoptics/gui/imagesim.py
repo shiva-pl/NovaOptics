@@ -7,6 +7,8 @@ import os
 import threading
 import traceback
 
+import numpy as np
+
 from PySide6 import QtWidgets
 from PySide6.QtCore import Signal
 
@@ -128,8 +130,11 @@ class ImageSimPanel(QtWidgets.QWidget):
         self.config_label = QtWidgets.QLabel("configuration")
         f.addRow(self.config_label, self.config)
         self.wavelength = QtWidgets.QComboBox()
-        self.wavelength.setToolTip("polychromatic: the configuration's wavelengths, their "
-                                   "weights times the detector's responsivity")
+        self.wavelength.setToolTip("polychromatic: every wavelength of the design on this "
+                                   "configuration's image plane, each convolved with its own "
+                                   "PSFs, weighted by its weight times the detector's "
+                                   "responsivity; one wavelength (default: the "
+                                   "configuration's own)")
         f.addRow("wavelength", self.wavelength)
         self.fields = QtWidgets.QComboBox()
         for n, text in IS.FIELD_GRIDS:
@@ -216,21 +221,38 @@ class ImageSimPanel(QtWidgets.QWidget):
             self._message("Choose the picture and the detector, then Simulate.")
 
     def model(self):
-        """(system, surface params, spec) of the chosen configuration."""
-        return self.model_fn(self.design, max(self.config.currentIndex(), 0))
+        """(system, surface params, spec): the chosen configuration's surfaces (its image
+        plane) with all the design's wavelengths, even where the configuration evaluates
+        only its own (spectrum from defocus)."""
+        return self.model_fn(self.design, max(self.config.currentIndex(), 0), common=True)
+
+    def primary_wavelength(self):
+        """The configuration's own reference wavelength (the one in focus when each
+        configuration focuses one wavelength)."""
+        return self.model_fn(self.design, max(self.config.currentIndex(), 0))[2].ref_wavelength
 
     def _sync_wavelengths(self):
+        """Every wavelength of the design; the configuration's own is marked and chosen
+        whenever the design or the configuration changes."""
         if self.design is None:
-            labels, finite = ["polychromatic"], False
+            labels, finite, k0 = ["polychromatic"], False, 0
         else:
             system, _, spec = self.model()
-            labels = ["polychromatic"] + [f"{w * 1e3:.1f} nm" for w in spec.wavelengths]
+            wp = self.primary_wavelength()
+            k0 = int(np.argmin([abs(w - wp) for w in spec.wavelengths]))
+            multi = len(getattr(getattr(self.design, "problem", None), "configs", ())) > 1
+            labels = ["polychromatic"] + [f"{w * 1e3:.1f} nm" + (" (configuration's)"
+                                                                 if multi and i == k0 else "")
+                                          for i, w in enumerate(spec.wavelengths)]
+            k0 += 1
             finite = system.finite
-        if [self.wavelength.itemText(i) for i in range(self.wavelength.count())] != labels:
-            k = self.wavelength.currentIndex()
+        key = (id(self.design), self.config.currentIndex())
+        if ([self.wavelength.itemText(i) for i in range(self.wavelength.count())] != labels
+                or key != getattr(self, "_wl_key", None)):
+            self._wl_key = key
             self.wavelength.clear()
             self.wavelength.addItems(labels)
-            self.wavelength.setCurrentIndex(k if 0 <= k < len(labels) else 0)
+            self.wavelength.setCurrentIndex(k0)
         self.width.setSuffix(" mm" if finite else "°")
         self.width_label.setText("object width [mm]" if finite else "field width [deg]")
 
@@ -289,7 +311,8 @@ class ImageSimPanel(QtWidgets.QWidget):
                     responsivity=self.responsivity,
                     object_width=self.width.value() or None,
                     sampling=self.sampling.currentData(), upright=self.upright.isChecked(),
-                    picture_px=self.picture_px.value() or None)
+                    picture_px=self.picture_px.value() or None,
+                    ref_wavelength=self.primary_wavelength())
 
     # ---------------------------------------------------------------- run
     def _run_clicked(self):
@@ -357,10 +380,11 @@ class ImageSimPanel(QtWidgets.QWidget):
               if len(r["wavelengths"]) > 1 else f"{r['wavelengths'][0] * 1e3:.1f} nm")
         unit = "mm" if r["finite"] else "°"
         ri = r["relative_illumination"]
-        text = (f"{r['design']}: {wl}. Picture {r['object_width']:.4g} {unit} wide, "
+        text = (f"{r['design']}: {wl}, placed by the {r['ref_wavelength'] * 1e3:.0f} nm chief "
+                f"rays. Picture {r['object_width']:.4g} {unit} wide, "
                 f"{r['picture_pixel_um']:.3g} µm per picture pixel on the detector. "
-                f"{r['oversample']}² samples per pixel ({r['sample_um']:.3g} µm), PSF kernels "
-                f"{r['kernel']} samples, working F/{r['fno']:.2f}; relative illumination "
+                f"{r['oversample']}² samples per pixel ({r['sample_um']:.3g} µm), PSF kernels up "
+                f"to {r['kernel']} samples, working F/{r['fno']:.2f}; relative illumination "
                 f"{ri.min():.3f}–{ri.max():.3f}.")
         if r["notes"]:
             text += " Note: " + "; ".join(r["notes"]) + "."

@@ -61,7 +61,9 @@ TEST_IMAGES = (("mandelbrot", "Mandelbrot set"), ("bars", "bar target"),
 IMAGE_FILES = "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.npy *.csv *.txt)"
 MTF_FLOOR = 0.02  # the optics "pass" a spatial frequency while the MTF exceeds this
 MAX_SIDE = 3072  # simulation samples per side (memory)
-MAX_KERNEL = 513
+MAX_KERNEL = 1025
+GEOMETRIC_STEP = 0.35  # waves between pupil samples beyond which the FFT PSF aliases
+N_GEOMETRIC = 129  # pupil grid of the geometric PSFs
 MAX_PICTURE = 4096  # generated test images: pixels across
 
 
@@ -398,7 +400,15 @@ def _pupil_traces(params, system, spec, s_nodes, wls, n):
             W = W - (cf[0] + cf[1] * X + cf[2] * Y)
             P = np.where(mask, amp * np.exp(2j * np.pi * W), 0.0)
             cL, cM = A._dircos_fit(dirs, R_img, X, Y, mask)
+            # the largest wavefront step between neighbouring pupil samples [waves]
+            step = 0.0
+            for ax in (0, 1):
+                both = mask & np.roll(mask, 1, axis=ax)
+                both[0 if ax == 0 else slice(None), 0 if ax == 1 else slice(None)] = False
+                dW = np.abs(W - np.roll(W, 1, axis=ax))[both]
+                step = max(step, float(dW.max()) if dW.size else 0.0)
             row.append(dict(P=P, cL=cL, cM=cM, cf=cf, own=np.asarray(own, float), lam=lam,
+                            step=step, fd=fd, wl=wl,
                             omega=float(np.sum(np.where(mask, amp**2, 0.0)))
                             * abs(cL[1] * cM[2] - cL[2] * cM[1]) * (g[1] - g[0]) ** 2))
         out.append(row)
@@ -427,6 +437,79 @@ def _kernel(t, ref_img, x, g):
     return (I / tot if tot > 0 else I), captured
 
 
+def _trim(K, frac=1e-5):
+    """A centered odd kernel cut to the square holding all but `frac` of its energy."""
+    tot = K.sum()
+    m = K.shape[0] // 2
+    if not tot > 0:
+        return K[m:m + 1, m:m + 1] * 0.0
+    for h in range(m + 1):
+        if K[m - h:m + h + 1, m - h:m + h + 1].sum() >= tot * (1 - frac):
+            break
+    return K[m - h:m + h + 1, m - h:m + h + 1]
+
+
+@lru_cache(maxsize=8)
+def _geo_pupil(n):
+    g = np.linspace(-1.0, 1.0, n)
+    X, Y = np.meshgrid(g, g)
+    disc = X**2 + Y**2 <= 1.0
+    return X[disc], Y[disc]
+
+
+def _geometric_kernel(params, system, spec, t, ref_img, d, h_max):
+    """Geometric PSF (ray density on the image surface, n x n pupil rays splatted
+    bilinearly, smoothed by the diffraction core and the ray spacing) relative to the
+    reference chief image point, unit sum: for PSFs whose wavefront the FFT pupil grid
+    cannot sample (large defocus, e.g. axial color).  Returns the kernel and whether it
+    was cut at h_max samples from the center."""
+    from scipy.ndimage import gaussian_filter
+
+    px, py = _geo_pupil(N_GEOMETRIC)
+    f = A._points_fn(system, spec, px.size)
+    wl = jnp.asarray(t["wl"], float)
+    img, ok, _ = f(params, t["fd"], wl, jnp.asarray(px), jnp.asarray(py), wl)
+    ok = np.asarray(ok, bool)
+    spot = np.asarray(img, float)[ok] - ref_img
+    amp = A._pupil_amplitude(params, system, spec, px, py)
+    w = (np.ones(px.size) if np.ndim(amp) == 0 else np.asarray(amp, float) ** 2)[ok]
+    na = 0.5 * (abs(t["cL"][1]) + abs(t["cM"][2]))
+    c = np.average(spot, axis=0, weights=w) if w.sum() > 0 else np.zeros(2)
+    size = 2 * np.sqrt(np.max(np.sum((spot - c) ** 2, axis=1))) if spot.size else 0.0
+    sig = np.hypot(0.21 * t["lam"] / max(na, 1e-9), 0.5 * size / N_GEOMETRIC)
+    reach = np.max(np.abs(spot)) + 4 * sig if spot.size else 4 * sig
+    h = int(np.ceil(reach / d))
+    cut = h > h_max
+    h = min(h, h_max)
+    K = np.zeros((2 * h + 1, 2 * h + 1))
+    u = spot[:, 0] / d + h
+    v = -spot[:, 1] / d + h
+    i0, j0 = np.floor(v).astype(int), np.floor(u).astype(int)
+    fv, fu = v - i0, u - j0
+    for di, wi in ((0, 1 - fv), (1, fv)):
+        for dj, wj in ((0, 1 - fu), (1, fu)):
+            ii, jj = i0 + di, j0 + dj
+            inside = (ii >= 0) & (ii <= 2 * h) & (jj >= 0) & (jj <= 2 * h)
+            np.add.at(K, (ii[inside], jj[inside]), (w * wi * wj)[inside])
+    K = gaussian_filter(K, sig / d, mode="constant")
+    tot = K.sum()
+    return (K / tot if tot > 0 else K), cut
+
+
+def _kernel_cutoff(K, d_mm, weight=1.0):
+    """Highest spatial frequency [cycles/mm] where weight x MTF exceeds MTF_FLOOR, from a
+    sampled (geometric) kernel."""
+    s = K.sum()
+    if not s > 0:
+        return 0.0
+    O = weight * np.abs(np.fft.fft2(K / s))
+    fy = np.fft.fftfreq(K.shape[0], d_mm)
+    fx = np.fft.fftfreq(K.shape[1], d_mm)
+    passed = O > MTF_FLOOR
+    passed[0, 0] = False
+    return float(np.hypot(fy[:, None], fx[None, :])[passed].max()) if passed.any() else 0.0
+
+
 def _cutoff(t, g, weight=1.0):
     """Highest spatial frequency [cycles/mm] where weight x MTF exceeds MTF_FLOOR: the
     OTF is the pupil function's autocorrelation, a pupil shift of dg being dg dL / lambda
@@ -452,7 +535,7 @@ def _cutoff(t, g, weight=1.0):
 def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512, 640),
              pixel_um=10.0, oversample=None, fields=3, wavelength=None, responsivity=None,
              object_width=None, sampling=64, upright=True, radiance=None, picture_px=None,
-             max_side=MAX_SIDE, cancelled=None):
+             ref_wavelength=None, max_side=MAX_SIDE, cancelled=None):
     """Simulate the detector image of a picture (see the module docstring).
 
     picture: a 2-D array, or the name of a test image (TEST_IMAGES; generated to cover
@@ -465,6 +548,11 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     just covers the detector).  sampling: pupil grid of the PSFs.  upright: flip the
     readout so the scene appears as seen from the lens (a real image is inverted).
     radiance(values, wl_um): spectral radiance of the picture's values (None: gray).
+    ref_wavelength: the wavelength whose chief rays place the picture (default: the
+    spec's reference, or `wavelength`); the other wavelengths' PSFs sit where they land
+    relative to it (lateral color).  Each wavelength is convolved with its own PSFs and
+    the images summed with the spectral weights; a PSF whose wavefront the pupil grid
+    cannot sample (a large defocus, e.g. axial color) is the geometric one.
     cancelled(): return True to stop (raises progress.Cancelled).
 
     Returns a dict: "image" (the detector's pixels), "ideal" (no blur: the geometric
@@ -495,6 +583,8 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     else:
         wls, wts, ref_wl = [float(wavelength)], np.ones(1), float(wavelength)
         spectral_weights(wls, [1.0], responsivity)  # refuses a zero responsivity
+    if ref_wavelength is not None:
+        ref_wl = float(ref_wavelength)
     keep = wts > 0
     wls = [w for w, k in zip(wls, keep) if k]
     wts = wts[keep]
@@ -531,57 +621,57 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     node_img, node_ok = _chief(params, system, s_nodes, ref_wl)
     traces, g = _pupil_traces(params, system, spec, s_nodes, wls, int(sampling))
     check()
-    # kernel size: one transform period around the farthest-shifted PSF
-    half_k = 0.0
-    for t_row, ri in zip(traces, node_img):
-        for t in t_row:
-            if t is None:
-                continue
-            dg = g[1] - g[0]
-            T = max(t["lam"] / (abs(t["cL"][1]) * dg), t["lam"] / (abs(t["cM"][2]) * dg))
-            off = np.abs(t["own"] - ri) + np.abs([t["cf"][1] * t["lam"] / t["cL"][1],
-                                                  t["cf"][2] * t["lam"] / t["cM"][2]])
-            half_k = max(half_k, T / 2 + off.max())
-    m = int(min(np.ceil(half_k / d), (MAX_KERNEL - 1) // 2))
-    m = max(m, 1)
-    xk = (np.arange(2 * m + 1) - m) * d
     i_c = (n_f * n_f) // 2
     omega_c = [t["omega"] if t is not None else 0.0 for t in traces[i_c]]
     if not all(o > 0 for o in omega_c):
         raise ValueError("rays of the center field fail")
+    h_max = (MAX_KERNEL - 1) // 2
+    dg = g[1] - g[0]
     kern_wl, ri_wl, captured = [], np.zeros((len(s_nodes), len(wls))), 1.0
+    geometric, cut, geo_ij = set(), set(), set()
     for j, (t_row, ri) in enumerate(zip(traces, node_img)):
         row = []
         for i, t in enumerate(t_row):
             if t is None or not node_ok[j]:
-                row.append(np.zeros((2 * m + 1, 2 * m + 1)))
+                row.append(np.zeros((1, 1)))
                 continue
-            K, cap = _kernel(t, ri, xk, g)
-            captured = min(captured, cap)
-            row.append(K)
             ri_wl[j, i] = t["omega"] / omega_c[i]
+            K = None
+            if t["step"] <= GEOMETRIC_STEP:  # diffraction: one transform period around it
+                T = max(t["lam"] / (abs(t["cL"][1]) * dg), t["lam"] / (abs(t["cM"][2]) * dg))
+                off = np.abs(t["own"] - ri) + np.abs([t["cf"][1] * t["lam"] / t["cL"][1],
+                                                      t["cf"][2] * t["lam"] / t["cM"][2]])
+                h = int(np.ceil((T / 2 + off.max()) / d))
+                if h <= h_max:
+                    K, cap = _kernel(t, ri, (np.arange(2 * h + 1) - h) * d, g)
+                    if cap < 0.9 and d <= nyq * 1.01:  # it spills over its window (the
+                        K = None  # estimate needs Nyquist sampling): take the rays' PSF
+                    else:
+                        captured = min(captured, cap)
+            if K is None:
+                K, was_cut = _geometric_kernel(params, system, spec, t, ri, d, h_max)
+                geometric.add(wls[i])
+                geo_ij.add((j, i))
+                if was_cut:
+                    cut.add(wls[i])
+            row.append(_trim(K))
         kern_wl.append(row)
         check()
-    # trim the kernels to where they hold their energy (all but 1e-5 of it)
-    h = 0
-    for row in kern_wl:
-        for K in row:
-            tot = K.sum()
-            if not tot > 0:
-                continue
-            for hh_ in range(h, m + 1):
-                if K[m - hh_:m + hh_ + 1, m - hh_:m + hh_ + 1].sum() >= tot * (1 - 1e-5):
-                    break
-            h = max(h, hh_)
-    if h < m:
-        sl = slice(m - h, m + h + 1)
-        kern_wl = [[K[sl, sl] for K in row] for row in kern_wl]
-        m = h
-    if d <= nyq * 1.01 and captured < 0.9:
-        warnings.append(f"a PSF reaches beyond its window ({captured:.0%} of its energy "
-                        "kept): raise the pupil sampling")
+    if geometric:
+        notes.append("geometric PSFs (the wavefront is too steep for the FFT pupil grid) at "
+                     + ", ".join(f"{w * 1e3:.0f} nm" for w in sorted(geometric)))
+    if cut:
+        warnings.append("PSFs wider than the kernel limit (" + ", ".join(
+            f"{w * 1e3:.0f} nm" for w in sorted(cut)) + f"; {MAX_KERNEL} samples of "
+            f"{d * 1e3:.3g} µm) are cut: use less oversampling")
+    m = max(K.shape[0] // 2 for row in kern_wl for K in row)
     ri = ri_wl @ wts  # relative illumination per node (spectrally weighted)
-    kern = [sum(wts[i] * ri_wl[j, i] * kern_wl[j][i] for i in range(len(wls)))
+
+    def pad(K, h):  # a centered kernel on (2h + 1)^2
+        e = h - K.shape[0] // 2
+        return np.pad(K, e) if e > 0 else K
+
+    kern = [sum(wts[i] * ri_wl[j, i] * pad(kern_wl[j][i], m) for i in range(len(wls)))
             for j in range(len(s_nodes))]
     # simulation grid (the detector plus the kernel's reach), image offsets from c0
     nr, nc = rows * k + 2 * m, cols * k + 2 * m
@@ -655,8 +745,9 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
             rr, cc = np.flatnonzero(sup.any(1)), np.flatnonzero(sup.any(0))
             if rr.size == 0 or not K.any():
                 continue
-            r0, r1 = max(rr[0] - m, 0), min(rr[-1] + m + 1, nr)
-            c0_, c1 = max(cc[0] - m, 0), min(cc[-1] + m + 1, nc)
+            h = K.shape[0] // 2
+            r0, r1 = max(rr[0] - h, 0), min(rr[-1] + h + 1, nr)
+            c0_, c1 = max(cc[0] - h, 0), min(cc[-1] + h + 1, nc)
             w = (np.clip(1 - np.abs(U[r0:r1, c0_:c1] - ix), 0, None)
                  * np.clip(1 - np.abs(V[r0:r1, c0_:c1] - iy), 0, None))
             out[r0:r1, c0_:c1] += fftconvolve(o[r0:r1, c0_:c1] * w, K.astype(np.float32),
@@ -670,17 +761,14 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
         return ndimage.map_coordinates(np.asarray(vals, float).reshape(n_f, n_f), [V, U],
                                        order=1, mode="nearest").astype(np.float32)
 
-    if radiance is None:
-        sim = convolve(obj, kern)
-        ideal = obj * illum(ri)
-    else:  # spectral radiance per wavelength: each convolved with its own PSFs
-        sim = np.zeros_like(obj)
-        ideal = np.zeros_like(obj)
-        for i, wl in enumerate(wls):
-            o_l = np.asarray(radiance(obj, wl), np.float32)
-            sim += wts[i] * convolve(o_l, [ri_wl[j, i] * kern_wl[j][i]
-                                           for j in range(len(s_nodes))])
-            ideal += wts[i] * o_l * illum(ri_wl[:, i])
+    # each wavelength convolved with its own PSFs (their own sizes), then summed
+    sim = np.zeros_like(obj)
+    ideal = np.zeros_like(obj)
+    for i, wl in enumerate(wls):
+        o_l = obj if radiance is None else np.asarray(radiance(obj, wl), np.float32)
+        sim += wts[i] * convolve(o_l, [ri_wl[j, i] * kern_wl[j][i] for j in range(len(s_nodes))])
+        ideal += wts[i] * o_l * illum(ri_wl[:, i])
+
     # the pixels integrate their samples
     def readout(a):
         a = a[m:m + rows * k, m:m + cols * k]
@@ -702,8 +790,10 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
         if flip:
             image, ideal_px, mosaic = (np.flip(a, ax) for a in (image, ideal_px, mosaic))
     # does the system resolve the picture's pixels?
-    nu = max(_cutoff(t, g, wts[i] * len(wls) * ri_wl[j, i])
-             for j, t_row in enumerate(traces) for i, t in enumerate(t_row) if t is not None)
+    nu = max([_kernel_cutoff(kern_wl[j][i], d, wts[i] * len(wls) * ri_wl[j, i])
+               if (j, i) in geo_ij else _cutoff(t, g, wts[i] * len(wls) * ri_wl[j, i])
+               for j, t_row in enumerate(traces) for i, t in enumerate(t_row)
+               if t is not None] or [0.0])
     resolves = nu > 1.0 / (2.0 * ps_img)
     what = (f"the optics resolve the input image's pixels: one picture pixel is "
             f"{ps_img * 1e3:.3g} µm on the detector, the MTF stays above {MTF_FLOOR:.0%} up "
@@ -726,6 +816,7 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
             "object_width": width_out, "finite": finite, "fpa": (rows, cols),
             "pixel_um": pixel_um, "center": c0, "jacobian": J, "fit_um": fit_mm * 1e3,
             "captured": captured, "flip": (flip_lr, flip_ud), "fno": F,
+            "geometric": sorted(geometric),
             "warnings": warnings, "notes": notes}
 
 

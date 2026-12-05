@@ -882,9 +882,17 @@ scene as seen from the lens) imaged by the selected design onto a detector:
   3072 samples per side), and an optional spectral responsivity table: two columns,
   wavelength (µm, or nm if above 50) and responsivity; comma / semicolon / blank
   separated, decimal commas with semicolons, header and `#` lines ignored.
-* **Optics:** the configuration, polychromatic (the configuration's wavelengths, their
-  weights times the responsivity) or one wavelength, the PSF field grid (1; 3 × 3:
-  center, edge midpoints, corners; 5 × 5 to 9 × 9) and the pupil sampling.
+* **Optics:**
+  * **Configuration:** its surfaces and image plane, always with every wavelength of
+    the design, even when the configuration evaluates only its own (spectrum from
+    defocus). The configuration's own (reference) wavelength places the picture and is
+    the default choice.
+  * **Wavelength:** one, or polychromatic: every wavelength convolved with its own PSFs
+    and the images summed with the design's weights times the responsivity. On one
+    configuration's image plane of a spectrum-from-defocus lens, the other wavelengths
+    come out defocused.
+  * **PSF field grid** (1; 3 × 3: center, edge midpoints, corners; 5 × 5 to 9 × 9) and
+    the pupil sampling.
 * **How:**
   * **Geometry.** The real chief rays at the reference wavelength map the detector
     back onto the object (a Legendre fit over a grid of fields covering it), so
@@ -892,12 +900,19 @@ scene as seen from the lens) imaged by the selected design onto a detector:
     (0, 0).
   * **PSFs.** One at each grid field and wavelength (the Image analysis PSF: a matrix
     Fourier transform of the pupil, real image-space direction cosines), placed
-    relative to the reference chief ray, so lateral color shows. Each is scaled by its
+    relative to the reference chief ray, so lateral color shows. Where the wavefront is
+    too steep for the pupil grid (more than 0.35 waves between samples, e.g. a
+    wavelength defocused by axial color), or the PSF spills out of the transform's
+    window, the PSF is geometric instead: 129 × 129 pupil rays splatted onto the
+    simulation grid, smoothed by the diffraction core and the ray spacing. At 30 waves
+    of defocus it matches a 256-sample FFT PSF to 3 % of the peak. Each is scaled by its
     relative illumination: the projected solid angle of the image-space cone, relative
     to the center. That covers vignetting, the image-space cone's size and tilt
     (cos⁴-like fall-off) and apodization.
-  * **Convolution.** The geometric image is split by bilinear weights on the field
-    grid and each part convolved with its PSF (Σ (wₖ o) ∗ PSFₖ, which conserves flux).
+  * **Convolution.** For each wavelength, the geometric image is split by bilinear
+    weights on the field grid and each part convolved with its PSF (Σ (wₖ o) ∗ PSFₖ,
+    which conserves flux). Each kernel keeps its own size, so a sharp wavelength stays
+    cheap next to a defocused one.
   * **Readout.** The pixels average their samples. *Upright readout* undoes the image
     inversion.
 * **Shown:** the picture with the detector's outline, the PSFs as they land on the
