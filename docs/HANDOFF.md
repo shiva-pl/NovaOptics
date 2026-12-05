@@ -177,8 +177,21 @@ screen, mirror, stop, break, dummy and image.
 ### GUI (`novaoptics/gui/`, PySide6)
 
 - **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
-  `gui/objects.py`), Merit, Performance, Image analysis, Prescription, System
-  (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+  `gui/objects.py`), Merit, Performance, Image analysis, Image simulation
+  (`gui/imagesim.py`), Prescription, System (`gui/lensdata.py`), Merit function
+  (`gui/meriteditor.py`), Log.
+- **Image simulation** (`engine/imagesim.py`, the panel `gui/imagesim.py`; README
+  *Image simulation tab*):
+  - The panel runs `imagesim.simulate` on its own thread. *Stop* sets a flag that
+    `cancelled()` checks, and stale results are dropped by a token.
+  - `model_fn` is `app._engine_model`, passed in so the panel does not import `app`.
+  - The picture's coordinates are (right, up) as seen from the lens: σ·s, where s is
+    the field tangent (σ = −1, light comes from the opposite direction) or the object
+    height (σ = +1).
+  - Kernels are built like `analysis.psf_grid` with the tilt kept. They are trimmed to
+    all but 1e-5 of their energy.
+  - The resolution check uses the pupil autocorrelation, not the sampled kernels, so
+    it doesn't depend on the simulation's sampling.
 - **Starting a design:** phase-first / conventional run (Start design tab), *File ›
   New empty design* (`runner.engine_empty`: object at infinity, stop, image; the System
   tab sets a finite object distance and object-space NA; spec from
@@ -214,7 +227,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | apodization scripts (`zone_rings`); one aperture value field |
+| (this branch) | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
+| `bf1bfee` | apodization scripts (`zone_rings`); one aperture value field |
 | `4ad0ed4` | RS cartesian / polar views; Performance configuration and wavelength; removing designs |
 | `edd07c6` | finite object distance (object heights, NA aperture, .zmx DISZ / FTYP 1 / OBNA) |
 | `e6fa293` | layout rays colored by field or wavelength |
@@ -238,6 +252,12 @@ priority:
 1. **Stale docstrings** (§3).
 2. **Finite objects, next steps:** angle fields with a finite object, the object
    distance as a variable / configuration operand (it is static now), virtual objects.
+3. **Image simulation, next steps:**
+   - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
+     Still needed: a temperature-map input in the GUI, dense spectral sampling across
+     the responsivity band instead of only the system's wavelengths, and emissivity.
+   - Detector noise and pixel MTF / crosstalk.
+   - A detector center other than the image of field (0, 0).
 3. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.

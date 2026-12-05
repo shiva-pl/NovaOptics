@@ -868,6 +868,57 @@ spec = Spec(epd=20, fields=((0, 0), (0, 0.5)), wavelengths=(0.5876,))
 res = analysis.analyze(params, system, spec, (0, 0.5))   # spot, OPD, PSF, MTF
 ```
 
+**Image simulation tab** (`engine/imagesim.py`, `gui/imagesim.py`). A picture (the
+scene as seen from the lens) imaged by the selected design onto a detector:
+
+* **Input:** a test image (Mandelbrot set, a three-bar target down to 1-pixel bars, a
+  Siemens star, a distortion grid) or a file (PNG, JPEG, TIFF, BMP: luminance of a color
+  image; `.npy`; a `.csv` table). Its width on the object is a field angle [deg] for an
+  object at infinity, where the picture lies in the plane of the field tangents (a
+  rectilinear view), or [mm] on a finite object. By default it just covers the
+  detector. Test images are generated fine enough for the optics (up to 4096 px).
+* **Detector:** columns × rows, pixel size, oversampling (simulation samples per pixel
+  side; automatic: Nyquist of the incoherent cutoff at the shortest wavelength, at most
+  3072 samples per side), and an optional spectral responsivity table: two columns,
+  wavelength (µm, or nm if above 50) and responsivity; comma / semicolon / blank
+  separated, decimal commas with semicolons, header and `#` lines ignored.
+* **Optics:** the configuration, polychromatic (the configuration's wavelengths, their
+  weights times the responsivity) or one wavelength, the PSF field grid (1; 3 × 3:
+  center, edge midpoints, corners; 5 × 5 to 9 × 9) and the pupil sampling.
+* **How:**
+  * **Geometry.** The real chief rays at the reference wavelength map the detector
+    back onto the object (a Legendre fit over a grid of fields covering it), so
+    distortion comes from the rays. The detector is centered on the image of field
+    (0, 0).
+  * **PSFs.** One at each grid field and wavelength (the Image analysis PSF: a matrix
+    Fourier transform of the pupil, real image-space direction cosines), placed
+    relative to the reference chief ray, so lateral color shows. Each is scaled by its
+    relative illumination: the projected solid angle of the image-space cone, relative
+    to the center. That covers vignetting, the image-space cone's size and tilt
+    (cos⁴-like fall-off) and apodization.
+  * **Convolution.** The geometric image is split by bilinear weights on the field
+    grid and each part convolved with its PSF (Σ (wₖ o) ∗ PSFₖ, which conserves flux).
+  * **Readout.** The pixels average their samples. *Upright readout* undoes the image
+    inversion.
+* **Shown:** the picture with the detector's outline, the PSFs as they land on the
+  detector, the geometric image (no blur), and the simulated image (both on one gray
+  scale). *Save image* writes 16-bit PNG, float TIFF, `.npy` or `.csv`.
+* **Warning when the optics resolve the picture's pixels:** the MTF (the pupil
+  function's autocorrelation) stays above 2 % beyond the Nyquist frequency of the
+  picture's pixels as imaged. The simulated image then shows the picture's
+  pixelation, unless the detector's pixels are more than twice as large (then it is
+  only a note).
+* **Thermal scenes** are prepared but not wired into the GUI yet.
+  `simulate(radiance=...)` turns the picture's values into a spectral radiance per
+  wavelength, and each wavelength is then convolved with its own PSFs. For example,
+  `lambda T, wl: imagesim.planck(wl, T)` for a temperature map in kelvin.
+
+```python
+from novaoptics.engine import imagesim
+r = imagesim.simulate(params, system, spec, "siemens", fpa=(480, 640), pixel_um=10.0,
+                      fields=3)            # r["image"]: the detector's pixels
+```
+
 ## GUI
 
 ```bash
@@ -1019,7 +1070,9 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
 * **Engine scope.** Objects at infinity (angle fields) or at a fixed finite distance in
   air (object heights; no virtual objects, no angle fields with a finite object, no
   object distance as a variable or per configuration). There is no vignetting analysis
-  beyond flagging failed rays, and no ghost or tolerance analysis. .zmx export writes a
+  beyond flagging failed rays and the image simulation's relative illumination, and no
+  ghost or tolerance analysis. Image simulation has no detector noise, pixel crosstalk
+  or thermal input in the GUI yet. .zmx export writes a
   single configuration.
 * **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);
   refractiveindex.info data is not wired in yet.

@@ -36,6 +36,7 @@ from .. import plot as P  # noqa: E402
 from .. import progress  # noqa: E402
 from ..continuation import PATTERNS  # noqa: E402
 from . import runner as R  # noqa: E402
+from .imagesim import ImageSimPanel  # noqa: E402
 from .lensdata import LensDataEditor  # noqa: E402
 from .objects import ObjectEditor  # noqa: E402
 from .meriteditor import MeritEditor  # noqa: E402
@@ -778,6 +779,8 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.analysis_plot, 1)
         self.analysis_tab = w
         self.tabs.addTab(w, "Image analysis")
+        self.imagesim = ImageSimPanel(_engine_model)
+        self.tabs.addTab(self.imagesim, "Image simulation")
         mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
         self.rx = QtWidgets.QPlainTextEdit(readOnly=True)
         self.rx.setFont(mono)
@@ -1051,7 +1054,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                  if self.table.currentRow() >= 0 else 0)
             self._selection_changed()
         else:
-            for ed in (self.lensdata, self.objecteditor, self.meriteditor):
+            for ed in (self.lensdata, self.objecteditor, self.meriteditor, self.imagesim):
                 ed.show_design(None)
             for panel, text in ((self.perf_plot, "Image quality of the selected designs "
                                                  "appears here."),
@@ -1087,6 +1090,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lensdata.show_design(d)
         self.objecteditor.show_design(d)
         self.meriteditor.show_design(d)
+        self.imagesim.show_design(d)
 
     # ------------------------------------------------------------------ image analysis
     def _sync_fields(self, d):

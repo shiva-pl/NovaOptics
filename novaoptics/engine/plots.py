@@ -224,6 +224,55 @@ def analysis_figure(fig, sp, o, p, m, title="", log=True):
         fig.suptitle(title, fontsize=9, color=INK, x=0.01, ha="left")
 
 
+def draw_imagesim(fig, r, log=True, title=""):
+    """Image simulation (imagesim.simulate): the picture with the detector's outline,
+    the PSF grid as it lands on the detector, the geometric image (no blur, relative
+    illumination) and the simulated detector image, both on the same gray scale."""
+    fig.clear()
+    a = fig.subplots(2, 2)
+    pic = r["picture"]
+    ax = a[0, 0]
+    ax.imshow(pic, cmap="gray", interpolation="nearest")
+    fp = np.vstack([r["footprint"], r["footprint"][:1]])
+    ax.plot(fp[:, 0], fp[:, 1], color=HIGHLIGHT, lw=1.2)
+    ax.set_xlim(min(-0.5, fp[:, 0].min()), max(pic.shape[1] - 0.5, fp[:, 0].max()))
+    ax.set_ylim(max(pic.shape[0] - 0.5, fp[:, 1].max()), min(-0.5, fp[:, 1].min()))
+    unit = "mm" if r["finite"] else "°"
+    ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
+    _label(ax, f"input: {r['picture_name']}, {pic.shape[1]} × {pic.shape[0]} px\n"
+               f"{r['object_width']:.4g} {unit} wide; outline: the detector")
+    ax = a[0, 1]
+    mos = r["mosaic"]
+    img = np.log10(np.maximum(mos, 1e-4)) if log else mos
+    n = r["fields"].shape[0]
+    t = r["tile_um"]
+    ext = (0, n * t, 0, n * t)
+    ax.imshow(img, cmap="magma", extent=ext, vmin=-4 if log else 0, vmax=0 if log else 1,
+              interpolation="nearest")
+    for k in range(1, n):
+        ax.axhline(k * t, color=GRID, lw=0.6)
+        ax.axvline(k * t, color=GRID, lw=0.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    _label(ax, f"PSFs at {n} × {n} fields as on the detector\n"
+               f"{t:.0f} µm tiles, {'log10' if log else 'linear'}, each to its peak")
+    rows, cols = r["fpa"]
+    w, h = cols * r["pixel_um"] * 1e-3, rows * r["pixel_um"] * 1e-3
+    ext = (-w / 2, w / 2, -h / 2, h / 2)
+    vmax = max(float(np.max(r["ideal"])), 1e-30)
+    upright = any(r["flip"])
+    for ax, key, what in ((a[1, 0], "ideal", "geometric image\n(no blur, relative illumination)"),
+                          (a[1, 1], "image", "simulated detector image\n")):
+        ax.imshow(r[key], cmap="gray", extent=ext, vmin=0, vmax=vmax, interpolation="nearest")
+        ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
+        ax.set_xlabel("detector [mm]" + (" (upright)" if upright else ""), fontsize=8,
+                      color=INK)
+        _label(ax, f"{what}{'' if what.endswith(chr(10)) else ', '}{cols} × {rows} px of "
+                   f"{r['pixel_um']:g} µm")
+    if title:
+        fig.suptitle(title, fontsize=9, color=INK, x=0.01, ha="left")
+
+
 _GEOM: dict = {}
 
 
