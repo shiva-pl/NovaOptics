@@ -1,10 +1,14 @@
 """Native object editor (under the layout): lenses, mirrors, surfaces, the stop, the image.
 
 The design is edited as objects, never as surfaces (surfaces are only the exchange
-format of .zmx files).  The left table lists the objects; the right one holds the
-selected object's parameters, each with its vary flag and solve (a pickup: value =
-scale x another parameter + offset), its shape and glass, and its placement: along the
-beam axis (decenter / tilt about its vertex) or global (position and rotation).
+format of .zmx files).  The left table lists the objects; the right one is a grid of
+the selected object's parameters with a column per surface: the glass and thickness
+rows span the two surfaces they lie between, surface type, radius, conic and
+semi-diameter have a cell per surface (norm. radius, aspheric terms, grating and the
+clear semi-diameter behind a *more* button), and the object's own rows (gap after,
+placement: along the beam axis or global, coordinate breaks, mirror blank) span every
+column.  A value cell carries its vary check box; right-click it for a solve (an
+equation of other parameters).
 Elements (a lens, a mirror or a single surface) are added before or after the selected
 object with *Add element*, also to an empty design (stop and image only).  The object
 is at infinity or at a finite distance (the System tab sets it).
@@ -49,6 +53,16 @@ def _terms(s, p):
     return " ".join(f"{c:.10g}" for c in coef)
 
 
+@dataclasses.dataclass
+class _Cell:
+    """A value cell of the property grid: what an edit changes."""
+    kind: str  # c, k, t, num, bc, glass, coef, r_norm, grating, pose, info
+    payload: object
+    vary: tuple = None  # (surface, key) of its vary flag and solve, if it has them
+    text: str = ""  # the value shown
+    checked: bool = None  # the vary flag shown
+
+
 class ObjectEditor(QtWidgets.QWidget):
     changed = Signal(object)  # the design, after an edit (re-evaluate, redraw)
     selected = Signal(object)  # (first, last) surfaces of the selected object, or None
@@ -58,14 +72,22 @@ class ObjectEditor(QtWidgets.QWidget):
         super().__init__(parent)
         self.design = None
         self.obs = []
-        self.rows = []  # property rows: (kind, payload)
+        self.cells = {}  # (row, column) -> _Cell of the property grid
+        self.row_labels, self.adv_rows = [], []
+        self._advanced = False  # the "more surface properties" rows shown
+        self._shown = None  # the object whose properties are shown
+        self.more_button = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(500)
         self._timer.timeout.connect(lambda: self.design and self.changed.emit(self.design))
         h = QtWidgets.QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
-        left = QtWidgets.QVBoxLayout()
+        self.split = QtWidgets.QSplitter(Qt.Horizontal)
+        h.addWidget(self.split)
+        lw = QtWidgets.QWidget()
+        left = QtWidgets.QVBoxLayout(lw)
+        left.setContentsMargins(0, 0, 0, 0)
         top = QtWidgets.QHBoxLayout()
         self.info = QtWidgets.QLabel("Objects")
         top.addWidget(self.info, 1)
@@ -96,19 +118,27 @@ class ObjectEditor(QtWidgets.QWidget):
             row.addWidget(b)
         row.addStretch(1)
         left.addLayout(row)
-        h.addLayout(left, 3)
-        right = QtWidgets.QVBoxLayout()
+        self.split.addWidget(lw)
+        rw = QtWidgets.QWidget()
+        right = QtWidgets.QVBoxLayout(rw)
+        right.setContentsMargins(0, 0, 0, 0)
         self.props_label = QtWidgets.QLabel("")
         right.addWidget(self.props_label)
-        self.props = QtWidgets.QTableWidget(0, 4)
-        self.props.setHorizontalHeaderLabels(["parameter", "value", "vary", "solve"])
-        self.props.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
-        self.props.verticalHeader().setVisible(False)
-        self.props.verticalHeader().setDefaultSectionSize(22)
+        self.props = QtWidgets.QTableWidget(0, 0)
+        self.props.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.props.horizontalHeader().setMinimumSectionSize(70)
+        vh = self.props.verticalHeader()
+        vh.setDefaultSectionSize(22)
+        vh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        vh.setSectionResizeMode(QtWidgets.QHeaderView.Fixed)
         self.props.itemChanged.connect(self._prop_edited)
-        self.props.cellDoubleClicked.connect(self._solve_dialog)
+        self.props.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.props.customContextMenuRequested.connect(self._props_menu)
         right.addWidget(self.props, 1)
-        h.addLayout(right, 2)
+        self.split.addWidget(rw)
+        self.split.setStretchFactor(0, 2)
+        self.split.setStretchFactor(1, 3)
+        self.split.setSizes([400, 600])
         self.setEnabled(False)
 
     # ------------------------------------------------------------------ load
@@ -118,7 +148,8 @@ class ObjectEditor(QtWidgets.QWidget):
             self.info.setText("No design.")
             self.convert_btn.hide()
             self.table.setRowCount(0)
-            self.props.setRowCount(0)
+            self._shown = None
+            self._show_props(-1)
             self.setEnabled(False)
             return
         if not isinstance(d, R.EngineDesign):
@@ -126,7 +157,8 @@ class ObjectEditor(QtWidgets.QWidget):
                               "objects to change it.")
             self.convert_btn.show()
             self.table.setRowCount(0)
-            self.props.setRowCount(0)
+            self._shown = None
+            self._show_props(-1)
             self.setEnabled(True)
             for w in (self.table, self.props):
                 w.setEnabled(False)
@@ -184,11 +216,21 @@ class ObjectEditor(QtWidgets.QWidget):
         return self.obs[r].first, self.obs[r].last
 
     def _show_props(self, r):
+        """The selected object's parameters as a grid: one column per surface.  Glass and
+        thickness rows span the two surfaces they lie between; surface type, radius,
+        conic and semi-diameter have a cell per surface (more under the *more* button);
+        the object's own rows (gap, placement, breaks, ...) span every column."""
         self.selected.emit(self.selected_range())
+        same = r == self._shown
+        cur = (self.props.currentRow(), self.props.currentColumn()) if same else None
+        self._shown = r
         self.props.blockSignals(True)
+        self.props.clear()
         self.props.setRowCount(0)
-        self.rows = []
+        self.cells, self.row_labels, self.adv_rows = {}, [], []
         if not (0 <= r < len(self.obs)):
+            self.props.setColumnCount(0)
+            self.props_label.setText("")
             self.props.blockSignals(False)
             return
         d = self.design
@@ -205,107 +247,200 @@ class ObjectEditor(QtWidgets.QWidget):
                 picked[(i_, k_)] = f"= {a_:g} × {OB.param_label(d.problem.system, P, j_, kj_)}" + (
                     f" + {b_:g}" if b_ else "")
         csd = self._clear_sd()
-        nums = ", ".join(str(i + 1) for i in o.surfaces)
-        self.props_label.setText(f"{o.kind} {o.label} (surface{'s' if o.last > o.first else ''} "
-                                 f"{nums} in solves): double-click a solve cell for an equation")
+        cols = list(o.surfaces) if o.kind != "screen" else [o.last]
+        n = len(cols)
+        self.props.setColumnCount(n)
+        self.props.setHorizontalHeaderLabels([f"{j + 1} (S{i + 1})" if n > 1 else f"S{i + 1}"
+                                              for j, i in enumerate(cols)])
+        for j, i in enumerate(cols):
+            self.props.horizontalHeaderItem(j).setToolTip(
+                f"surface {i + 1} (the number used in solves and operands)")
+        self.props_label.setText(f"{o.kind} {o.label}: ☑ vary · right-click a value for a "
+                                 "solve (tinted: solved)")
+        off = Qt.ItemFlags()
+        shade = self.palette().color(self.palette().ColorRole.Window)
 
-        def add(label, kind, payload, value, vary_key=None, editable=True):
+        def row_(label, tip=""):
             t = self.props.rowCount()
             self.props.insertRow(t)
-            it = QtWidgets.QTableWidgetItem(label)
-            it.setFlags(Qt.ItemIsEnabled)
-            self.props.setItem(t, 0, it)
-            it = QtWidgets.QTableWidgetItem(value)
-            if not editable:
-                it.setFlags(Qt.ItemIsEnabled)
-            self.props.setItem(t, 1, it)
-            vit = QtWidgets.QTableWidgetItem()
-            if vary_key is not None:
-                i, k = vary_key
-                vit.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                vit.setCheckState(Qt.Checked if free[i].get(k) else Qt.Unchecked)
-            else:
-                vit.setFlags(Qt.ItemIsEnabled)
-            self.props.setItem(t, 2, vit)
-            sol = picked.get(vary_key, "") if vary_key is not None else ""
-            sit = QtWidgets.QTableWidgetItem(sol)
-            sit.setFlags(Qt.ItemIsEnabled)
-            self.props.setItem(t, 3, sit)
-            self.rows.append((kind, payload))
+            h = QtWidgets.QTableWidgetItem(label)
+            h.setToolTip(tip)
+            self.props.setVerticalHeaderItem(t, h)
+            for c in range(n):  # not applicable unless a value is put there: shaded
+                it = QtWidgets.QTableWidgetItem("")
+                it.setFlags(off)
+                it.setBackground(shade)
+                self.props.setItem(t, c, it)
+            self.row_labels.append(label)
             return t
 
-        def sd_rows(i, tag):
-            if csd is not None:
-                add(f"clear semi-diameter{tag} [mm]", "info", None, f"{csd[i]:.6g}",
-                    editable=False)
-            add(f"mech. semi-diameter{tag} [mm]", "num", (i, "sd"),
-                f"{float(P[i]['sd']):.10g}")
+        def put(t, c, kind, payload, value, vary=None, editable=True, span=1, tip=""):
+            if span > 1:
+                self.props.setSpan(t, c, 1, span)
+            it = QtWidgets.QTableWidgetItem(value)
+            flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+            if editable:
+                flags |= Qt.ItemIsEditable
+            checked = None
+            if vary is not None:
+                flags |= Qt.ItemIsUserCheckable
+                checked = bool(free[vary[0]].get(vary[1]))
+                it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            it.setFlags(flags)
+            tips = [tip] if tip else []
+            sol = picked.get(vary) if vary is not None else None
+            if sol:
+                tips.append(f"solve: {sol}")
+                it.setBackground(self.palette().color(self.palette().ColorRole.Highlight)
+                                 .lighter(185))
+                f = it.font()
+                f.setItalic(True)
+                it.setFont(f)
+            it.setToolTip("\n".join(tips))
+            if span > 1:
+                it.setTextAlignment(Qt.AlignCenter)
+            self.props.setItem(t, c, it)
+            self.cells[(t, c)] = _Cell(kind, payload, vary, value, checked)
+            return it
 
-        def surface_rows(i, tag):
-            s, p = S[i], P[i]
-            add(f"R{tag} [mm]", "c", i, _fmt_r(float(p["c"])), (i, "c"))
-            add(f"conic{tag}", "k", i, f"{float(p['k']):.10g}", (i, "k"))
-            t = add(f"shape{tag}", "shape", i, "", None)
+        def note(t, c, tip):  # a cell that does not apply to this surface
+            self.props.item(t, c).setToolTip(tip)
+
+        def combo(t, c, items, current, fn, span=1):
+            if span > 1:
+                self.props.setSpan(t, c, 1, span)
             box = QtWidgets.QComboBox()
-            for text, key in SHAPES:
+            for text, key in items:
                 box.addItem(text, key)
-            box.setCurrentIndex([k for _, k in SHAPES].index(s.shape))
-            box.currentIndexChanged.connect(lambda _, i=i, box=box: self._set_shape(
-                i, box.currentData()))
-            self.props.setCellWidget(t, 1, box)
-            if s.shape != "conic":
-                add(f"norm. radius{tag} [mm]", "r_norm", i, f"{s.r_norm:g}")
-                add(f"aspheric terms{tag}", "coef", i, _terms(s, p), (i, "coef"))
-            if s.phase in ("", "grating"):
-                lp = float(p["freq"]) / 1000.0 if s.phase == "grating" else 0.0
-                add(f"grating{tag} [lines/µm]", "grating", (i, "lines"), f"{lp:.10g}")
-                if s.phase == "grating":
-                    add(f"grating order{tag}", "grating", (i, "order"), f"{s.order}")
-            sd_rows(i, tag)
+            box.setCurrentIndex(max(box.findData(current), 0))
+            box.currentIndexChanged.connect(lambda _, box=box: fn(box.currentData()))
+            self.props.setCellWidget(t, c, box)
+            return box
+
+        def glass_text(i):
+            mat = S[i].material
+            if mat == "model":
+                mat = f"{float(P[i]['nd']):.8g}/{float(P[i]['vd']):.8g}"
+            return mat or "air"
+
+        def sd_rows(cols_):
+            t = row_("semi-diameter [mm]", "mechanical semi-diameter")
+            for c, i in enumerate(cols_):
+                put(t, c, "num", (i, "sd"), f"{float(P[i]['sd']):.10g}",
+                    tip="" if csd is None else f"clear semi-diameter {csd[i]:.6g} mm")
+            return t
+
+        def surface_rows(cols_):
+            t = row_("surface type")
+            for c, i in enumerate(cols_):
+                combo(t, c, [(a, k) for a, k in SHAPES], S[i].shape,
+                      lambda key, i=i: self._set_shape(i, key))
+            t = row_("radius [mm]")
+            for c, i in enumerate(cols_):
+                put(t, c, "c", i, _fmt_r(float(P[i]["c"])), (i, "c"))
+            t = row_("conic")
+            for c, i in enumerate(cols_):
+                put(t, c, "k", i, f"{float(P[i]['k']):.10g}", (i, "k"))
+            sd_rows(cols_)
+            # more properties, behind a button
+            t = row_("")
+            self.props.setSpan(t, 0, 1, n)
+            btn = QtWidgets.QToolButton()
+            btn.setCheckable(True)
+            btn.setChecked(self._advanced)
+            btn.setAutoRaise(True)
+            btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            btn.setArrowType(Qt.DownArrow if self._advanced else Qt.RightArrow)
+            btn.setText("more surface properties (norm. radius, aspheric terms, grating, "
+                        "clear semi-diameter)")
+            btn.toggled.connect(self._toggle_advanced)
+            self.more_button = btn
+            self.props.setCellWidget(t, 0, btn)
+            first_adv = self.props.rowCount()
+            t = row_("norm. radius [mm]", "the aspheric terms' normalization radius")
+            for c, i in enumerate(cols_):
+                if S[i].shape != "conic":
+                    put(t, c, "r_norm", i, f"{S[i].r_norm:g}")
+                else:
+                    note(t, c, "a sphere / conic: choose an asphere surface type")
+            t = row_("aspheric terms", "coefficients separated by blanks (even asphere: "
+                     "from r²)")
+            for c, i in enumerate(cols_):
+                if S[i].shape != "conic":
+                    put(t, c, "coef", i, _terms(S[i], P[i]), (i, "coef"))
+                else:
+                    note(t, c, "a sphere / conic: choose an asphere surface type")
+            if any(S[i].phase in ("", "grating") for i in cols_):
+                t = row_("grating [lines/µm]", "line frequency, 0: no grating")
+                for c, i in enumerate(cols_):
+                    if S[i].phase in ("", "grating"):
+                        lp = float(P[i]["freq"]) / 1000.0 if S[i].phase == "grating" else 0.0
+                        put(t, c, "grating", (i, "lines"), f"{lp:.10g}")
+                    else:
+                        note(t, c, f"a {S[i].phase} phase surface")
+            if any(S[i].phase == "grating" for i in cols_):
+                t = row_("grating order")
+                for c, i in enumerate(cols_):
+                    if S[i].phase == "grating":
+                        put(t, c, "grating", (i, "order"), f"{S[i].order}")
+            if csd is not None:
+                t = row_("clear semi-diameter [mm]", "from the last evaluation's rays")
+                for c, i in enumerate(cols_):
+                    put(t, c, "info", None, f"{csd[i]:.6g}", editable=False)
+            self.adv_rows = list(range(first_adv, self.props.rowCount()))
+
+        def common(label, kind, payload, value, vary=None, editable=True, tip=""):
+            t = row_(label, tip)
+            put(t, 0, kind, payload, value, vary, editable, span=n)
+            return t
 
         if o.kind == "lens":
-            for j, i in enumerate(o.surfaces, start=1):
-                surface_rows(i, f" {j}")
-                if i < o.last:
-                    add(f"thickness {j} [mm]", "t", i, f"{float(P[i]['t']):.10g}", (i, "t"))
-                    mat = S[i].material
-                    if mat == "model":
-                        mat = f"{float(P[i]['nd']):.8g}/{float(P[i]['vd']):.8g}"
-                    add(f"glass {j}", "glass", i, mat,
-                        (i, "nd") if S[i].material == "model" else None)
+            for j, i in enumerate(cols[:-1]):
+                t = row_(f"glass {j + 1}", "catalog glass, or n_d/V_d for a model glass")
+                put(t, j, "glass", i, glass_text(i),
+                    (i, "nd") if S[i].material == "model" else None, span=2)
+                t = row_(f"thickness {j + 1} [mm]")
+                put(t, j, "t", i, f"{float(P[i]['t']):.10g}", (i, "t"), span=2)
+            surface_rows(cols)
         elif o.kind == "mirror":
             i = o.first
-            surface_rows(i, "")
-            add("blank thickness [mm] (0: auto)", "num", (i, "bt"), f"{float(P[i]['bt']):.10g}")
-            add("blank back R [mm]", "bc", i, _fmt_r(float(P[i]["bc"])))
-            add("blank back conic", "num", (i, "bk"), f"{float(P[i]['bk']):.10g}")
+            surface_rows(cols)
+            common("blank thickness [mm] (0: auto)", "num", (i, "bt"), f"{float(P[i]['bt']):.10g}")
+            common("blank back radius [mm]", "bc", i, _fmt_r(float(P[i]["bc"])))
+            common("blank back conic", "num", (i, "bk"), f"{float(P[i]['bk']):.10g}")
         elif o.kind == "stop":
-            add("aperture aim x [mm]", "num", (o.first, "sx"), f"{float(P[o.first]['sx']):g}")
-            add("aperture aim y [mm]", "num", (o.first, "sy"), f"{float(P[o.first]['sy']):g}")
-            sd_rows(o.first, "")
+            common("aperture aim x [mm]", "num", (o.first, "sx"), f"{float(P[o.first]['sx']):g}")
+            common("aperture aim y [mm]", "num", (o.first, "sy"), f"{float(P[o.first]['sy']):g}")
+            sd_rows(cols)
+            if csd is not None:
+                common("clear semi-diameter [mm]", "info", None, f"{csd[o.first]:.6g}",
+                       editable=False)
         elif o.kind == "dummy" and S[o.first].interact == "refract":  # a surface in air
-            surface_rows(o.first, "")
-            add("medium after", "glass", o.first, S[o.first].material or "air")
+            common("medium after", "glass", o.first, glass_text(o.first),
+                   tip="catalog glass, n_d/V_d, or air")
+            surface_rows(cols)
         elif o.kind in ("dummy", "image"):
-            sd_rows(o.first, "")
+            sd_rows(cols)
+            if csd is not None:
+                common("clear semi-diameter [mm]", "info", None, f"{csd[o.first]:.6g}",
+                       editable=False)
         elif o.kind == "screen":
-            s = S[o.last]
-            add("phase", "info", None, f"{s.phase} ({s.n_phase} terms)", editable=False)
+            sc = S[o.last]
+            common("phase", "info", None, f"{sc.phase} ({sc.n_phase} terms)", editable=False)
+        # the object as a whole: one cell across all its surfaces
         if o.kind != "image":
             g = o.gap_surface
-            add("gap after [mm]", "t", g, f"{float(P[g]['t']):.10g}", (g, "t"))
+            common("gap after [mm]", "t", g, f"{float(P[g]['t']):.10g}", (g, "t"),
+                   tip="distance to the next object")
         if o.kind in ("lens", "mirror", "stop", "image", "screen", "dummy"):
-            t = add("placement", "placement", r, "", None)
-            box = QtWidgets.QComboBox()
-            box.addItems(["along the axis", "global coordinates"])
-            box.setCurrentIndex(1 if o.placement == "global" else 0)
-            box.currentIndexChanged.connect(lambda k, r=r: self._set_placement(
-                r, "global" if k == 1 else "axis"))
-            self.props.setCellWidget(t, 1, box)
+            t = row_("placement")
+            combo(t, 0, [("along the axis", "axis"), ("global coordinates", "global")],
+                  o.placement if o.placement == "global" else "axis",
+                  lambda mode, r=r: self._set_placement(r, mode), span=n)
             mode, vals = OB.pose_values(d.problem, d.params, r)
             for key, lab in POSE_LABELS[mode].items():
-                add(lab, "pose", (r, key), f"{vals[key]:.10g}",
-                    (o.pose, key) if o.pose is not None else None)
+                common(lab, "pose", (r, key), f"{vals[key]:.10g}",
+                       (o.pose, key) if o.pose is not None else None)
         # explicit coordinate breaks the object owns (kept for the objects after it)
         for where, idx in (("before", o.before), ("after", o.after)):
             for m, i in enumerate(idx):
@@ -313,15 +448,34 @@ class ObjectEditor(QtWidgets.QWidget):
                 for key, unit in (("dx", "decenter x [mm]"), ("dy", "decenter y [mm]"),
                                   ("tx", "tilt x [deg]"), ("ty", "tilt y [deg]"),
                                   ("tz", "tilt z [deg]")):
-                    add(f"{tag}: {unit}", "num", (i, key), f"{float(P[i][key]):.10g}", (i, key))
-                add(f"{tag}: order", "info", None,
-                    "decenter, then tilt" if S[i].cb_order == 0 else "tilt, then decenter",
-                    editable=False)
+                    common(f"{tag}: {unit}", "num", (i, key), f"{float(P[i][key]):.10g}", (i, key))
+                common(f"{tag}: order", "info", None,
+                       "decenter, then tilt" if S[i].cb_order == 0 else "tilt, then decenter",
+                       editable=False)
                 if i != o.gap_surface:
-                    add(f"{tag}: thickness after [mm]", "t", i, f"{float(P[i]['t']):.10g}",
-                        (i, "t"))
-        self.props.resizeColumnToContents(0)
+                    common(f"{tag}: thickness after [mm]", "t", i, f"{float(P[i]['t']):.10g}",
+                           (i, "t"))
+        for t in self.adv_rows:
+            self.props.setRowHidden(t, not self._advanced)
+        if cur is not None and 0 <= cur[0] < self.props.rowCount() and 0 <= cur[1] < n:
+            self.props.setCurrentCell(*cur)
         self.props.blockSignals(False)
+
+    def _toggle_advanced(self, on):
+        self._advanced = bool(on)
+        if self.more_button is not None:
+            self.more_button.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        for t in self.adv_rows:
+            self.props.setRowHidden(t, not on)
+
+    def prop_row(self, label):
+        """The row of a property (its label in the row header)."""
+        return self.row_labels.index(label)
+
+    def prop_item(self, label, col=0):
+        """The value cell of a property: `col` is the object's surface (0-based), or 0 for
+        a glass / thickness (the first of its two surfaces) or a property of the object."""
+        return self.props.item(self.prop_row(label), col)
 
     # ------------------------------------------------------------------ edits
     def _commit(self, problem, params, free=None, keep=None):
@@ -333,24 +487,25 @@ class ObjectEditor(QtWidgets.QWidget):
         self._timer.start()
 
     def _prop_edited(self, item):
-        r, c = item.row(), item.column()
-        kind, payload = self.rows[r]
+        cell = self.cells.get((item.row(), item.column()))
+        if cell is None:
+            return
+        kind, payload = cell.kind, cell.payload
         d = self.design
         P = [dict(p) for p in d.params["s"]]
         prob = d.problem
+        if cell.vary is not None and (item.checkState() == Qt.Checked) != cell.checked:
+            on = item.checkState() == Qt.Checked
+            cell.checked = on
+            i, key = cell.vary
+            d.free = OB.set_vary(d.free, prob, i, key, on)
+            if kind == "glass":  # a model glass: index and dispersion together
+                d.free = OB.set_vary(d.free, prob, i, "vd", on)
+            return
         text = item.text().strip()
+        if text == cell.text:
+            return
         try:
-            if c == 2:  # vary flag
-                if kind == "pose" and self.obs[self.table.currentRow()].pose is None:
-                    return
-                i, key = self._vary_key(kind, payload)
-                on = item.checkState() == Qt.Checked
-                d.free = OB.set_vary(d.free, prob, i, key, on)
-                if kind == "glass":  # a model glass: index and dispersion together
-                    d.free = OB.set_vary(d.free, prob, i, "vd", on)
-                return
-            if c != 1:
-                return
             if kind == "c":
                 P[payload]["c"] = jnp.asarray(_parse_r(text))
             elif kind in ("k", "t"):
@@ -390,16 +545,6 @@ class ObjectEditor(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Objects", str(e))
             return self.show_design(d)
         self._commit(prob, dict(d.params, s=P))
-
-    def _vary_key(self, kind, payload):
-        if kind == "pose":
-            o = self.obs[self.table.currentRow()]
-            return o.pose, payload[1]
-        if kind == "num":
-            return payload
-        if kind == "glass":
-            return payload, "nd"
-        return payload, {"c": "c", "k": "k", "t": "t", "coef": "coef"}[kind]
 
     def _replace(self, i, **changes):
         from ..engine.design import replace_surface
@@ -564,17 +709,58 @@ class ObjectEditor(QtWidgets.QWidget):
         prob, prm, free = OB.remove_breaks(d.problem, d.params, d.free, r)
         self._commit(prob, prm, free, keep=r)
 
-    def _solve_dialog(self, row, col):
-        if col != 3 or not (0 <= row < len(self.rows)):
+    def _solve_target(self, row, col):
+        """(surface, key) of a cell that takes a solve, or None."""
+        cell = self.cells.get((row, col))
+        if cell is None or cell.vary is None or cell.kind not in ("c", "t", "k", "num"):
+            return None
+        return cell.vary
+
+    def _current_solve(self, i, key):
+        target = "R" if key == "c" else key
+        return next((pk[2] for pk in self.design.problem.pickups
+                     if len(pk) == 3 and pk[0] == i and pk[1] in (target, key)), "")
+
+    def _props_menu(self, pos):
+        it = self.props.itemAt(pos)
+        if it is None:
             return
-        kind, payload = self.rows[row]
-        if kind not in ("c", "t", "k", "num"):
+        tgt = self._solve_target(it.row(), it.column())
+        if tgt is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        solve = menu.addAction("Solve…")
+        clear = menu.addAction("Remove solve")
+        clear.setEnabled(any(pk[0] == tgt[0] and pk[1] in (tgt[1], "R" if tgt[1] == "c" else "")
+                             for pk in self.design.problem.pickups))
+        act = menu.exec(self.props.viewport().mapToGlobal(pos))
+        if act is solve:
+            self._solve_dialog(it.row(), it.column())
+        elif act is clear:
+            self.set_solve(*tgt, None)
+
+    def set_solve(self, i, key, expr):
+        """Set (an expression, see objects.set_pickup) or remove (None) the solve on
+        parameter (i, key); a bad expression raises ValueError and changes nothing."""
+        d = self.design
+        from ..engine import merit as EM
+
+        target = "R" if key == "c" else key
+        try:
+            prob = OB.set_pickup(d.problem, i, target, expr or None)
+            prm = dict(d.params, s=EM.apply_pickups([dict(p) for p in d.params["s"]],
+                                                    prob.pickups))
+        except Exception as e:  # noqa: BLE001 - a bad expression
+            raise ValueError(f"cannot use this equation: {e}") from e
+        self._commit(prob, prm)
+
+    def _solve_dialog(self, row, col):
+        tgt = self._solve_target(row, col)
+        if tgt is None:
             return
         d = self.design
-        i, key = self._vary_key(kind, payload)
-        target = "R" if key == "c" else key
-        current = next((pk[2] for pk in d.problem.pickups
-                        if len(pk) == 3 and pk[0] == i and pk[1] in (target, key)), "")
+        i, key = tgt
+        current = self._current_solve(i, key)
         tokens = []
         for o in OB.objects(d.problem.system, d.params["s"]):
             for lab, j, kj in OB.parameters(o, d.problem.system):
@@ -605,12 +791,6 @@ class ObjectEditor(QtWidgets.QWidget):
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         try:
-            prob = OB.set_pickup(d.problem, i, target, edit.text().strip() or None)
-            from ..engine import merit as EM
-
-            prm = dict(d.params, s=EM.apply_pickups([dict(p) for p in d.params["s"]],
-                                                    prob.pickups))
-        except Exception as e:  # noqa: BLE001 - a bad expression
-            QtWidgets.QMessageBox.warning(self, "Solve", f"cannot use this equation: {e}")
-            return
-        self._commit(prob, prm)
+            self.set_solve(i, key, edit.text().strip() or None)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Solve", str(e))

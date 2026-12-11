@@ -220,6 +220,16 @@ screen, mirror, stop, break, dummy and image.
   surface; before / after the selected object, also in front of the stop:
   `objects.add_object(after=-1)`). A surface in air is a `dummy` object; it shows R,
   conic, shape and *medium after*, and becomes refracting with a medium.
+  - The property grid (`ObjectEditor._show_props`) has a column per surface (a
+    screen: its last surface). Glass / thickness j spans columns j, j + 1
+    (`setSpan`). The object's rows span all columns.
+  - `self.cells[(row, col)]` is a `_Cell` (kind, payload, vary key, shown text,
+    shown check state). `_prop_edited` tells a vary toggle from a value edit by
+    comparing with it.
+  - The *more* rows (`adv_rows`) are hidden rows, toggled without a rebuild; the choice
+    persists across objects. A rebuild on the same object keeps the current cell.
+  - Solves come from the context menu (`_props_menu` → `_solve_dialog` → `set_solve`).
+    Tests use `prop_item(label, col)`.
 - **Layout rays:** all fields or one; reference wavelength, all (colored by
   wavelength) or one. `engine.plots.system_geometry(wavelengths=...)` and
   `plot.layout_geometry(wavelengths=...)` trace wavelength-major
@@ -247,7 +257,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
+| (this branch) | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
+| `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
 | `44ffa8b` | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
 | `c9bb8c9` | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
 | `bf1bfee` | apodization scripts (`zone_rings`); one aperture value field |

@@ -1008,11 +1008,28 @@ tilt/decenter), never as rows: removing an object keeps them, *Add break after* 
 one; gratings are a surface property (lines/µm, order); a mirror has a blank (thickness,
 back radius and conic: flat and square by default; Zemax's MIRR substrate is read and
 written); solves are equations, e.g. `R = -2 * R(5) + 3` or `t = 0.5 * t(4) + 2`
-(surfaces numbered as in Zemax, renumbered when objects are added or removed): a table of the lenses,
-mirrors, the stop and the image, and the selected object's parameters (radii, conics,
-shape and aspheric terms, thicknesses, glasses, the gap after it, its placement along
-the axis or in global coordinates), each with a *vary* flag and a *solve* (a pickup,
-scale × another parameter + offset, or an equation as above). *Add element…* inserts
+(surfaces numbered as in Zemax, renumbered when objects are added or removed).
+
+The editor has two parts: a table of the lenses, mirrors, the stop and the image, and a
+grid of the selected object's parameters with **one column per surface** (headed
+`1 (S5)`: the object's first surface, surface 5 in solves). For a cemented triplet (four
+surfaces):
+
+* **Glass and thickness rows** come first: glass 1, thickness 1, glass 2, ...; each
+  is one cell spanning the two surfaces it lies between. A surface in air shows its
+  *medium after* instead.
+* **Surface rows:** surface type (sphere / conic, even or odd asphere, Qbfs, Qcon),
+  radius, conic and the mechanical semi-diameter, one cell per surface.
+* *More surface properties* (a button, remembered) shows the normalization radius and
+  aspheric terms (asphere types only), the grating (lines/µm, order) and the clear
+  semi-diameter.
+* **The object's own rows** span all columns: the gap after it, its placement (along
+  the axis or in global coordinates) with decenters and tilts, its coordinate breaks,
+  and a mirror's blank.
+
+Each value cell has its *vary* check box. Right-click a value for a *solve* (a pickup,
+scale × another parameter + offset, or an equation as above); solved cells are tinted
+and show the equation as a tooltip. Shaded cells do not apply. *Add element…* inserts
 a lens (glass, catalog or n_d/V_d, and thickness), a mirror or a single surface before
 or after the selected object, also in front of the stop (a lens or a surface splits
 the space, a mirror folds the beam; a surface is a dummy until it gets a curvature

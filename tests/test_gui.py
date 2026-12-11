@@ -130,25 +130,117 @@ def test_system_and_object_editors():
     assert [o.kind for o in OB.objects(d.problem.system, d.params["s"])] == \
         ["stop", "lens", "mirror", "image"]
     ed.table.setCurrentCell(2, 0)
-    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
-    r_tilt = rows.index("tilt x [deg]")
-    ed.props.item(r_tilt, 1).setText("10")
+    ed.prop_item("tilt x [deg]").setText("10")
     assert OB.pose_values(d.problem, d.params, 2)[1]["tx"] == pytest.approx(10.0)
-    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
-    r_R = rows.index("R [mm]")
-    ed.props.item(r_R, 1).setText("-200")
+    ed.prop_item("radius [mm]").setText("-200")
     m = OB.objects(d.problem.system, d.params["s"])[2]
     assert float(d.params["s"][m.first]["c"]) == pytest.approx(-1 / 200)
-    assert ed.props.item(r_R, 2).checkState() == Qt.Checked  # variable by default
-    ed.props.item(r_R, 2).setCheckState(Qt.Unchecked)
+    assert ed.prop_item("radius [mm]").checkState() == Qt.Checked  # variable by default
+    ed.prop_item("radius [mm]").setCheckState(Qt.Unchecked)
     assert "c" not in d.free["s"][m.first]
-    ed.props.item(r_R, 2).setCheckState(Qt.Checked)
+    ed.prop_item("radius [mm]").setCheckState(Qt.Checked)
     assert d.free["s"][m.first]["c"]
     ed._remove()
     assert len(OB.objects(d.problem.system, d.params["s"])) == 3
     for x in (w, ed):
         x.close()
         x.deleteLater()
+    app.processEvents()
+
+
+def test_object_editor_grid_of_a_cemented_triplet():
+    """The property grid: a column per surface; glass and thickness rows span the two
+    surfaces they lie between; surface rows have a cell per surface, more of them behind
+    a button; the object's own rows span all columns; solves from the grid."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+    from PySide6.QtCore import Qt
+
+    from novaoptics.engine import Builder
+    from novaoptics.engine import Spec as ESpec
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import objects as OB
+    from novaoptics.gui.objects import ObjectEditor
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    b = Builder()
+    b.stop(t=5.0)
+    b.add(c=1 / 50.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 30.0, t=2.0, material="N-SF5")
+    b.add(c=1 / 80.0, t=3.0, material="N-BK7")
+    b.add(c=-1 / 100.0, t=60.0)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    d = R.EngineDesign("triplet", prob, EM.make_params(prm, prob),
+                       ESpec(epd=8.0, fields=((0.0, 0.0), (0.0, 2.0)), wavelengths=(0.55,),
+                             wl_weights=(1.0,)))
+    ed = ObjectEditor()
+    ed.show_design(d)
+    lens = OB.objects(d.problem.system, d.params["s"])[1]
+    assert lens.kind == "lens" and len(lens.surfaces) == 4
+    ed.table.setCurrentCell(1, 0)
+    p = ed.props
+    assert p.columnCount() == 4
+    assert p.horizontalHeaderItem(0).text() == "1 (S2)"
+    assert ed.row_labels[:10] == [
+        "glass 1", "thickness 1 [mm]", "glass 2", "thickness 2 [mm]", "glass 3",
+        "thickness 3 [mm]", "surface type", "radius [mm]", "conic", "semi-diameter [mm]"]
+    for j in range(3):  # glass / thickness j between surfaces j and j + 1
+        for lab in (f"glass {j + 1}", f"thickness {j + 1} [mm]"):
+            r = ed.prop_row(lab)
+            assert (p.rowSpan(r, j), p.columnSpan(r, j)) == (1, 2)
+    assert ed.prop_item("glass 2", 1).text() == "N-SF5"
+    assert ed.prop_item("thickness 3 [mm]", 2).text() == "3"
+    assert all(p.cellWidget(ed.prop_row("surface type"), c) for c in range(4))
+    assert ed.prop_item("radius [mm]", 1).text() == "-30"
+    # the object's own rows span every column
+    for lab in ("gap after [mm]", "placement", "decenter x [mm]", "tilt z [deg]"):
+        assert p.columnSpan(ed.prop_row(lab), 0) == 4
+    # more surface properties: hidden behind the button
+    adv = ed.prop_row("aspheric terms")
+    assert p.isRowHidden(adv) and not ed.more_button.isChecked()
+    ed.more_button.setChecked(True)
+    assert not p.isRowHidden(adv)
+    assert not (p.item(adv, 0).flags() & Qt.ItemIsEditable)  # a sphere: no terms
+    # edits
+    ed.prop_item("thickness 2 [mm]", 1).setText("2.5")
+    ed.prop_item("glass 3", 2).setText("N-SF11")
+    ed.prop_item("radius [mm]", 2).setText("75")
+    ed.prop_item("conic", 3).setText("-0.5")
+    ed.prop_item("semi-diameter [mm]", 0).setText("6")
+    S, P = d.problem.system.surfaces, d.params["s"]
+    f = lens.first
+    assert float(P[f + 1]["t"]) == pytest.approx(2.5)
+    assert S[f + 2].material == "N-SF11"
+    assert float(P[f + 2]["c"]) == pytest.approx(1 / 75)
+    assert float(P[f + 3]["k"]) == pytest.approx(-0.5)
+    assert float(P[f]["sd"]) == pytest.approx(6.0)
+    assert ed.prop_item("conic", 3).text() == "-0.5"  # rebuilt on the same object
+    assert ed.more_button.isChecked()  # the choice is kept
+    # an asphere type opens its terms
+    p.cellWidget(ed.prop_row("surface type"), 3).setCurrentIndex(1)
+    assert d.problem.system.surfaces[f + 3].shape == "even"
+    assert ed.prop_item("aspheric terms", 3).flags() & Qt.ItemIsEditable
+    # vary in the cell; a solve on the last radius
+    it = ed.prop_item("thickness 1 [mm]")
+    it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
+    assert bool(d.free["s"][f].get("t")) == (it.checkState() == Qt.Checked)
+    ed.set_solve(f + 3, "c", f"-R({f + 1})")
+    assert float(d.params["s"][f + 3]["c"]) == pytest.approx(-1 / 50)
+    assert "solve" in ed.prop_item("radius [mm]", 3).toolTip()
+    assert ed._solve_target(ed.prop_row("radius [mm]"), 3) == (f + 3, "c")
+    assert ed._solve_target(ed.prop_row("glass 1"), 0) is None
+    with pytest.raises(ValueError):
+        ed.set_solve(f + 3, "c", "R(")
+    ed.set_solve(f + 3, "c", None)
+    assert "solve" not in ed.prop_item("radius [mm]", 3).toolTip()
+    # a one-surface object: one column
+    ed.table.setCurrentCell(0, 0)
+    assert p.columnCount() == 1 and p.horizontalHeaderItem(0).text() == "S1"
+    ed.close()
+    ed.deleteLater()
     app.processEvents()
 
 
@@ -190,9 +282,8 @@ def test_new_empty_design_and_add_element():
     # the surface: R and a medium after it make it a refracting surface (a lens object
     # up to the next surface back in air)
     ed.table.setCurrentCell(0, 0)
-    rows = [ed.props.item(r, 0).text() for r in range(ed.props.rowCount())]
-    assert "R [mm]" in rows and "medium after" in rows
-    ed.props.item(rows.index("medium after"), 1).setText("N-BK7")
+    assert "radius [mm]" in ed.row_labels and ed.row_labels[0] == "medium after"
+    ed.prop_item("medium after").setText("N-BK7")
     assert d.problem.system.surfaces[0].material == "N-BK7"
     n = len(kinds())
     with pytest.raises(KeyError):
