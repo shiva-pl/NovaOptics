@@ -189,7 +189,10 @@ def _analysis(req):
     o = dict(req[9]) if len(req) > 9 else {}
     opts = dict(opd_remove_tilt=o.get("opd_tilt", False), psf_remove_tilt=o.get("psf_tilt", True),
                 psf_pixel_um=o.get("pixel") or None, psf_size=int(o.get("grid", 128)),
-                mtf_sampling=int(o.get("sampling", 64)), n=int(o.get("sampling", 64)))
+                mtf_sampling=int(o.get("sampling", 64)), n=int(o.get("sampling", 64)),
+                psf_algorithm=o.get("algorithm", "fft"),
+                rs_options=dict(precision=o.get("rs_precision", "double"),
+                                backend=o.get("rs_backend", "auto")))
     if view == "overview":
         views = ("spot", "psf") if split else ("spot", "opd", "psf", "mtf")
     else:
@@ -266,6 +269,11 @@ def _analysis_summary(panels):
         parts = []
         if "psf" in data:
             parts.append(f"Strehl {data['psf']['strehl']:.3f}")
+        rs_ = (data.get("psf") or data.get("mtf") or {}).get("rs")
+        if rs_:
+            parts.append(f"Rayleigh-Sommerfeld {rs_['grid'][1]} × {rs_['grid'][0]} samples of "
+                         f"{rs_['dx_um']:.3g} µm, {rs_['z_mm']:.4g} mm to the image "
+                         f"({rs_['backend']})")
         if "spot" in data:
             parts.append(f"RMS spot {data['spot']['rms_um']:.2f} µm")
         if "rs" in data:
@@ -752,13 +760,43 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sampling.setCurrentIndex(1)
         self.sampling.setToolTip("pupil sampling of the PSF and MTF (more: a wider PSF window, "
                                  "finer MTF)")
+        from ..engine import analysis as EA
+        from ..engine import rs2d as RS2
+
+        self.psf_algorithm = QtWidgets.QComboBox()
+        for key, text in EA.PSF_ALGORITHMS:
+            self.psf_algorithm.addItem(text, key)
+        rs_ok = RS2.available()
+        it = self.psf_algorithm.model().item(self.psf_algorithm.findData("rs2d"))
+        if not rs_ok:
+            it.setEnabled(False)
+            it.setToolTip("needs the RSDiffraction package: pip install -e \".[rs]\"")
+        self.psf_algorithm.setToolTip(
+            "how the PSF and MTF are computed: FFT, the Fraunhofer transform of the exit "
+            "pupil; Rayleigh-Sommerfeld, the exact scalar diffraction integral from a plane "
+            "behind the last surface (2-D FFT direct integration, RSDiffraction; any field, "
+            f"slower; {RS2.backend_name() if rs_ok else 'not installed'})")
+        self.rs_precision = QtWidgets.QComboBox()
+        self.rs_precision.addItem("double", "double")
+        self.rs_precision.addItem("single (faster)", "single")
+        self.rs_precision.setToolTip("Rayleigh-Sommerfeld FFT precision (single: ~1e-6 of "
+                                     "the peak, about twice as fast)")
+        self.rs_backend = QtWidgets.QComboBox()
+        self.rs_backend.addItem(f"auto ({RS2.backend_name() if rs_ok else 'n/a'})", "auto")
+        self.rs_backend.addItem("NumPy", "numpy")
+        self.rs_backend.setToolTip("Rayleigh-Sommerfeld element-wise stages: the compiled "
+                                   "C++ kernels (AVX-512 where the CPU has it) or NumPy")
         self._opt_widgets = {}
+        self._rs_boxes = []
         for w_, lab, views_ in ((self.opd_tilt, "", ("overview", "opd")),
                                 (self.psf_tilt, "", ("overview", "psf")),
                                 (self.psf_log, "", ("overview", "psf", "rs")),
                                 (self.psf_pixel, "pixel", ("overview", "psf")),
                                 (self.psf_grid, "grid", ("overview", "psf")),
-                                (self.sampling, "pupil sampling", ("overview", "psf", "mtf"))):
+                                (self.sampling, "pupil sampling", ("overview", "psf", "mtf")),
+                                (self.psf_algorithm, "algorithm", ("overview", "psf", "mtf")),
+                                (self.rs_precision, "precision", ("overview", "psf", "mtf")),
+                                (self.rs_backend, "kernels", ("overview", "psf", "mtf"))):
             box = QtWidgets.QWidget()
             hb = QtWidgets.QHBoxLayout(box)
             hb.setContentsMargins(0, 0, 0, 0)
@@ -767,6 +805,8 @@ class MainWindow(QtWidgets.QMainWindow):
             hb.addWidget(w_)
             r3.addWidget(box)
             self._opt_widgets[box] = views_
+            if w_ in (self.rs_precision, self.rs_backend):
+                self._rs_boxes.append(box)
         r3.addStretch(1)
         for w_ in (self.opd_tilt, self.psf_tilt):
             w_.toggled.connect(lambda _: self._refresh_analysis())
@@ -774,7 +814,11 @@ class MainWindow(QtWidgets.QMainWindow):
         for w_ in (self.psf_pixel, self.psf_grid):
             w_.editingFinished.connect(self._refresh_analysis)
         self.sampling.currentIndexChanged.connect(lambda _: self._refresh_analysis())
+        self.psf_algorithm.currentIndexChanged.connect(lambda _: self._analysis_controls())
+        for w_ in (self.rs_precision, self.rs_backend):
+            w_.currentIndexChanged.connect(lambda _: self._refresh_analysis())
         lay.addWidget(self.opt_row)
+        self._analysis_widgets()
         self.analysis_plot = PlotPanel((9, 7))
         lay.addWidget(self.analysis_plot, 1)
         self.analysis_tab = w
@@ -1120,15 +1164,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.split_box.setVisible(multi)
 
     def _analysis_controls(self):
+        self._analysis_widgets()
+        self._refresh_analysis()
+
+    def _analysis_widgets(self):
+        """Show the options of the chosen analysis (and of its PSF algorithm)."""
         view = self.view_box.currentData()
         split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
         self.rs_row.setVisible(view == "rs")
+        rs2d = self.psf_algorithm.currentData() == "rs2d"
         for box, views_ in self._opt_widgets.items():
-            box.setVisible(view in views_)
+            box.setVisible(view in views_ and (rs2d or box not in self._rs_boxes))
         self.field_box.setEnabled(view != "rs")
         self.wl_box.setEnabled(not split)
         self.analysis_config.setEnabled(not split)
-        self._refresh_analysis()
 
     def _rs_view(self):
         """"cartesian", or ("polar", first, last azimuth [deg])."""
@@ -1150,7 +1199,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.rs_radius.value(), self.rs_width.value(), self._rs_view(),
                 (("opd_tilt", self.opd_tilt.isChecked()), ("psf_tilt", self.psf_tilt.isChecked()),
                  ("pixel", self.psf_pixel.value()), ("grid", self.psf_grid.value()),
-                 ("sampling", self.sampling.currentData())))
+                 ("sampling", self.sampling.currentData()),
+                 ("algorithm", self.psf_algorithm.currentData()),
+                 ("rs_precision", self.rs_precision.currentData()),
+                 ("rs_backend", self.rs_backend.currentData())))
 
     def _refresh_analysis(self):
         sel = self.selected()

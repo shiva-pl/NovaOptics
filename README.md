@@ -837,6 +837,37 @@ tracers agree to 1e-14 mm on all four example designs.
   to 1e-12. Checked against the brute-force 2-D integral (1e-9), the FFT PSF of a
   singlet (Strehl 0.9995 / 0.9921 / 0.801 vs 0.9995 / 0.9921 / 0.803 from F/21 to F/7)
   and the geometric ring radius of an odd-asphere axicon.
+* **Rayleigh–Sommerfeld PSF and MTF of any field** (`engine.rs2d`, on the
+  [RSDiffraction](https://github.com/shiva-pl/RSDiffraction) package, optional:
+  `pip install -e ".[rs]"`): the same exact first-kind integral, summed by 2-D FFT
+  direct integration (Shen & Wang 2006; an even-kernel convolution of length 2(N − 1),
+  the kernel spectrum by a DCT-I of one quadrant, C++ kernels with AVX-512 / OpenMP).
+  It needs no symmetry, so it works for off-axis fields and for tilted, decentered or
+  folded systems.
+  * **Pupil field.** Real rays on a square entrance-pupil grid are traced to the plane
+    through the last surface's vertex, perpendicular to the image normal. Smooth fits
+    in plane coordinates give the inverse map (plane → entrance pupil) and the
+    wavefront about the reference sphere. On a regular grid of that plane the field
+    is the exact sphere times the fitted wavefront. Its amplitude comes from the ray
+    density (the inverse map's Jacobian) and the apodization; it is zero outside the
+    pupil circle and where rays fail.
+  * **Sampling.** The step resolves the steepest ray, q λ′ / (2 sin θ_max) with
+    q = 0.8. The grid spans the beam footprint and the image window: about
+    4 NA² z / (q² λ) samples per side for a plane z before the image. That is a
+    3000² grid and 1–3 s for an F/10 singlet; the limit is 8192 per side.
+  * **Image.** The field on the image plane is band-limited, so it is interpolated
+    trigonometrically onto any PSF pixel grid. The PSF view uses the same grid,
+    centering and Strehl units as the FFT PSF: the perfect peak is a direct sum,
+    because the integrand's phase cancels at the sphere's center.
+  * **MTF.** The MTF is taken from a PSF at half the field step, with the
+    wavelengths weighted by flux and placed where they land (lateral color), as the
+    FFT MTF does. The PSF and MTF share one propagation per wavelength.
+  * **Checks.** On axis it matches `engine.rs` (an independent method for the same
+    integral) to 1e-5 of the peak at focus and 4e-4 at strong defocus. Against the FFT
+    PSF it agrees to 0.3 % of the peak with the tilt kept, polychromatic with lateral
+    color. Off-axis fields of a folded off-axis paraboloid agree to 0.5 %, and the
+    polychromatic MTF to 0.02. Single precision and the NumPy kernels agree with
+    double / C++ to 1e-4 / 1e-9.
 * **Polar ↔ cartesian images** (`novaoptics.polar`): vectorized cubic-spline
   resampling (periodic in φ, continued through the origin), 30–100× faster than the
   former Pol2Cart / Cart2Pol and more accurate (1e-5 on a smooth test image).
@@ -849,7 +880,10 @@ tilt removed by default (centered on its own image point) or placed where it lan
 around the reference chief ray (dispersion and lateral color visible; the tilt moves
 the grid instead of being sampled on the pupil, so a far-off PSF does not alias); the
 pupil sampling of the PSF and MTF (it sets the image window, λ / (NA · 2/(n − 1)), and
-the MTF's resolution); *log scale* (on by default) shows the FFT and Rayleigh–Sommerfeld
+the MTF's resolution); the PSF / MTF **algorithm**: FFT (Fraunhofer, the default) or
+Rayleigh–Sommerfeld (2-D), with its precision (double, or single: about twice as fast)
+and kernels (C++ AVX-512 or NumPy; greyed out when RSDiffraction is not installed; the
+status line shows the grid, step and kernels used); *log scale* (on by default) shows the FFT and Rayleigh–Sommerfeld
 PSF images over four decades (log10), off shows them linear (redrawn without
 recomputing). By default all wavelengths
 are evaluated on the selected configuration's image plane, polychromatic or one
@@ -971,6 +1005,7 @@ r = imagesim.simulate(params, system, spec, "mandelbrot", fpa=(480, 640), pixel_
 
 ```bash
 pip install -e ".[gui]"
+pip install -e ".[rs]"   # optional: Rayleigh-Sommerfeld PSF / MTF (needs a C++17 compiler)
 novaoptics-gui                                   # or: python -m novaoptics.gui
 novaoptics-gui examples/output/results.json      # open saved designs
 ```
@@ -1099,7 +1134,9 @@ novaoptics/
                    meritfn.py (merit functions, Zemax operands), operands.py (registry),
                    oplib.py (standard operands), meritscript.py (user merit scripts),
                    merits/ (built-in merit scripts, e.g. ring_focus), quadrature.py (pupil, field, spectrum),
-                   rs.py (Rayleigh-Sommerfeld PSF), objects.py (native objects:
+                   rs.py (Rayleigh-Sommerfeld PSF, angular harmonics), rs2d.py
+                   (Rayleigh-Sommerfeld PSF / MTF of any field, 2-D FFT, RSDiffraction),
+                   objects.py (native objects:
                    placement, add / remove, vary flags, solves)
   polar.py         polar <-> cartesian image resampling
 examples/design_triplet.py   runs everything, writes examples/output/
@@ -1146,9 +1183,11 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
 * **Phase-space ranking is blind to "sphere-friendliness".** The best aspheric
   architecture need not be the best all-spherical one. Ranking architectures by
   their materialized (not just phase-space) merit is the obvious fix.
-* **Toward diffraction.** The FFT and Rayleigh–Sommerfeld PSFs work from the exit
-  pupil (the latter only for bundles coaxial with the image plane). The rays already
-  carry their local wavefront through AD, so Gaussian-beamlet launching from those
-  rays is the natural route to fields near focus and in tilted or off-axis systems.
+* **Toward diffraction.** The FFT PSF works from the exit pupil; the
+  Rayleigh–Sommerfeld PSFs propagate a geometric field from a plane behind the last
+  surface, so diffraction at earlier apertures (and fields near caustics) is not
+  modelled, and the 2-D grid grows as NA² z (fast systems with a long back focus are
+  costly). The rays already carry their local wavefront through AD, so
+  Gaussian-beamlet launching from those rays is the natural next route.
 * **Toward freeform.** Nothing in the morph is tied to rotational symmetry. Phase
   screens and the phase-to-sag hand-off extend directly to XY polynomials.

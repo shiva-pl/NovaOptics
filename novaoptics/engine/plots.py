@@ -87,7 +87,9 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
     how = "FFT" if "remove_tilt" not in p else ("tilt removed" if p["remove_tilt"] else
                                                  "at the reference chief ray")
-    _label(ax, f"PSF ({kind}, {how}, {p['dx_um']:.3g} µm px)  Strehl {p['strehl']:.3f}")
+    alg = "RS 2-D, " if p.get("algorithm") == "rs2d" else ""
+    head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} µm px)"
+    _label(ax, head + ("\n" if len(head) > 52 else "  ") + f"Strehl {p['strehl']:.3f}")
 
 
 def draw_mtf(ax, m, max_freq=None):
@@ -102,7 +104,8 @@ def draw_mtf(ax, m, max_freq=None):
     ax.set_xlabel("spatial frequency [cycles/mm]", fontsize=8, color=INK)
     ax.set_ylabel("MTF", fontsize=8, color=INK)
     ax.legend(frameon=False, fontsize=7, labelcolor=INK)
-    _label(ax, "MTF (from the PSF)")
+    _label(ax, "MTF (from the Rayleigh-Sommerfeld PSF)" if m.get("algorithm") == "rs2d"
+           else "MTF (from the PSF)")
 
 
 def draw_rs(fig, ax, r, log=True):

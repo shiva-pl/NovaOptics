@@ -14,7 +14,7 @@ merit or Zemax code.
 All from the repository root; the venv lives in `.venv`.
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev,gui]"   # setup
+python -m venv .venv && .venv/bin/pip install -e ".[dev,gui,rs]"   # setup (rs: optional RSDiffraction, C++)
 .venv/bin/python -m pytest -q                                     # full suite, ~15 min on 4 cores
 .venv/bin/python -m pytest -q tests/test_meritfn.py               # one file
 .venv/bin/python -m pytest -q tests/test_rs.py -k ring            # one test by name

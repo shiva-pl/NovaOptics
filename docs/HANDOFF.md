@@ -161,6 +161,35 @@ screen, mirror, stop, break, dummy and image.
   FFT over the full circle). The GUI request carries `"cartesian"` or
   `("polar", φ0, φ1)` in degrees.
 
+**Rayleigh–Sommerfeld PSF / MTF of any field** (`engine/rs2d.py`, on RSDiffraction)
+- The package is an optional extra (`.[rs]`, from github.com/shiva-pl/RSDiffraction).
+  It is installed in this container's venv with its C++ extension; the CPU has
+  AVX-512. `rs2d.available()` / `backend_name()`; without it the GUI item is greyed
+  out and `field()` raises ImportError with the install hint. `tests/test_rs2d.py`
+  skips without it.
+- `field(params, system, spec, field, wl, windows)` returns an `RSField`:
+  - the complex field kept (tapered over `MARGIN` samples) on the windows;
+  - its chief-ray point `center` and best-fit point `best` (the wavefront tilt
+    removed: the "remove tilt" center, matching `psf_grid` within ~0.05 µm);
+  - `peak0`, the perfect sphere's peak (a direct sum: the phases cancel);
+  - `energy`, the flux from the source plane in Strehl units × mm².
+- Fits: `_fit` is total-degree tensor Legendre series in plane coordinates (inverse
+  map degree 12; wavefront 12–28 until the residual is < 0.01 wave, reported as
+  `fit_rms_waves`). The mask is `|p| ≤ 1` from the inverse map, and the nearest traced
+  ray must pass (only failures inside the pupil count).
+- Two bugs found while validating:
+  - The grid's extent must come from rays beyond the rim. The last ray inside the
+    pupil can be a ray spacing short, which cut a ring off the pupil and gave a 10 %
+    error at defocus.
+  - The polychromatic MTF must weight wavelengths by flux (`psf(flux=True)`, as
+    `analysis.psf`). The PSF view sums Strehl units, as `psf_grid` does.
+- `analysis.compute(psf_algorithm="rs2d", rs_options=...)` makes one `fields_for`
+  call for the PSF and MTF windows, then `rs2d.psf` and `rs2d.mtf_psf` →
+  `analysis.mtf`. Results carry `"algorithm"` and `"rs"` (grid, step, z, kernels).
+- GUI: `psf_algorithm`, `rs_precision` and `rs_backend` combos in the analysis options
+  row; the RS ones are shown only with the RS algorithm (`_analysis_widgets`, now also
+  run at start-up).
+
 **Polar ↔ cartesian resampling:** `novaoptics/polar.py`.
 
 **Zemax files** (`engine/zmx.py`)
@@ -257,7 +286,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
+| (this branch) | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
+| `c555e7a` | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
 | `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
 | `44ffa8b` | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
 | `c9bb8c9` | image simulation tab (`engine/imagesim.py`); PSF log-scale check box |
@@ -353,9 +383,10 @@ The rule for new operands is in README *Merit functions*.
 - **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
   modelled. There is no vignetting analysis beyond `ok`, and no tolerance or ghost
   analysis.
-- **The RS PSF** needs the on-axis bundle to be coaxial with the image plane
-  (`rs.applicable`). It is not available for designs that stay off-axis or tilted,
-  such as the spectrometer.
+- **The angular-harmonic RS PSF** (`rs.py`) needs the on-axis bundle to be coaxial
+  with the image plane (`rs.applicable`). The 2-D RS PSF (`rs2d.py`) has no such
+  limit, but it needs a plane image and a smooth wavefront (polynomial fits), and its
+  grid grows as NA² z (`MAX_N` = 8192 per side).
 - **`psf_grid` image window:** one aliasing period, λ / (NA · 2/(n − 1)). A wider PSF
   needs more pupil samples `n`.
 - **Compilation cost:** the first evaluation of a large imported merit function
@@ -556,7 +587,7 @@ Run from the repository root. The virtual environment already exists at `.venv`
 (Python 3.13, jax 0.12.1, PySide6 6.12). To recreate it:
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev,gui]"
+python -m venv .venv && .venv/bin/pip install -e ".[dev,gui,rs]"
 ```
 
 Full suite. The last run was 166 passed in 910 s on 4 CPU cores (about 15 min):
@@ -600,6 +631,8 @@ Other environment variables:
 - `NOVAOPTICS_THREADS`: worker threads.
 - `NOVAOPTICS_CATALOGS`: extra AGF directories.
 - `FASTRSPOLAR_PATH`: the compiled RS extension.
+- `.[rs]` installs RSDiffraction (the 2-D RS PSF / MTF; a C++17 compiler and pybind11
+  build its extension, `RSDIFF_NO_OPENMP=1` without OpenMP).
 
 Examples are in the README (*Running*); `python examples/design_triplet.py --quick` is
 the smoke test.

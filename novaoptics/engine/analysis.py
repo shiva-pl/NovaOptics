@@ -260,6 +260,9 @@ def mtf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, p=None)
     out["fx"] = np.arange(N // 2) / (N * p["dx_um"] * 1e-3)
     out["fy"] = np.arange(N // 2) / (N * p["dy_um"] * 1e-3)
     out["strehl"] = p["strehl"]
+    out["algorithm"] = p.get("algorithm", "fft")
+    if "rs" in p:
+        out["rs"] = p["rs"]
     return out
 
 
@@ -343,6 +346,9 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
 
 
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
+# PSF / MTF algorithms: Fraunhofer (matrix Fourier transform of the exit pupil), or the
+# Rayleigh-Sommerfeld integral by 2-D FFT direct integration (rs2d.py, RSDiffraction)
+PSF_ALGORITHMS = (("fft", "FFT (Fraunhofer)"), ("rs2d", "Rayleigh-Sommerfeld (2-D)"))
 
 
 def _pupil_amplitude(params, system, spec, X, Y):
@@ -358,14 +364,44 @@ def _pupil_amplitude(params, system, spec, X, Y):
 
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
             wl=None, rs_region=None, rs_view="cartesian", n=64, pad=4, opd_remove_tilt=False,
-            psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64):
+            psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64,
+            psf_algorithm="fft", rs_options=None):
     """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
     OPD map then uses the reference wavelength).  The PSF is computed on a pixel grid
     (psf_pixel_um, psf_size pixels; tilt removed by default, see psf_grid); the MTF from an FFT
     PSF with a pupil grid of mtf_sampling.  "rs": the Rayleigh-Sommerfeld PSF of the
     on-axis bundle (axially symmetric systems; see rs.py) on `rs_region`, drawn as
-    `rs_view` (see rs_psf)."""
+    `rs_view` (see rs_psf).
+
+    psf_algorithm: "fft" (Fraunhofer) or "rs2d" (the Rayleigh-Sommerfeld integral from a
+    plane behind the last surface, rs2d.py: any field; one propagation per wavelength,
+    shared by the PSF and the MTF).  rs_options: keywords of rs2d.field (sampling,
+    precision, backend, n_rays, max_n)."""
     out = {}
+    if psf_algorithm not in dict(PSF_ALGORITHMS):
+        raise ValueError(f"unknown PSF algorithm {psf_algorithm!r}")
+    if psf_algorithm == "rs2d" and ("psf" in views or "mtf" in views):
+        from . import rs2d
+
+        kw = dict(rs_options or {})
+        wls, _ = _wl_list(spec, wl)
+        hws = []
+        if "psf" in views:
+            hws.append(rs2d._half_width(params, system, spec, field, wls, psf_pixel_um,
+                                        psf_size))
+        if "mtf" in views:
+            hws.append(0.5 * 4 * int(mtf_sampling) * rs2d._probe_dx(
+                params, system, spec, field, wls, kw.get("sampling", 0.8)))
+        # the MTF (and a PSF with the tilt kept) needs the reference chief ray's window
+        keep = "mtf" in views or not psf_remove_tilt
+        flds = rs2d.fields_for(params, system, spec, field, wls, hws, not keep, **kw)
+        if "psf" in views:
+            out["psf"] = rs2d.psf(params, system, spec, field, wl, psf_pixel_um, psf_size,
+                                  psf_remove_tilt, fields=flds)
+        if "mtf" in views:
+            out["mtf"] = mtf(params, system, spec, field, p=rs2d.mtf_psf(
+                params, system, spec, field, wl, mtf_sampling, fields=flds))
+        views = tuple(v for v in views if v not in ("psf", "mtf"))
     if "spot" in views:
         out["spot"] = spot_diagram(params, system, spec, field, wl=wl)
     if "opd" in views:
