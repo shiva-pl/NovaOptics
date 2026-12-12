@@ -190,6 +190,48 @@ screen, mirror, stop, break, dummy and image.
   row; the RS ones are shown only with the RS algorithm (`_analysis_widgets`, now also
   run at start-up).
 
+**Tolerancing** (`engine/tolerance.py`; README *Tolerancing*)
+- `Setup(tolerances, groups, criterion, script, compensator, defaults, signature)`;
+  `Tolerance(kind, target, value, unit, datum, enabled)`; `Group(name, first, last)`
+  (first surfaces of objects). Targets are *design* surface indices: (i,) for radius /
+  thickness / spacing / wedge (the piece's first surface), ("object", first) or
+  ("group", name) for decenter / tilt. `targets(kind)` lists what a kind can act on.
+- `default_setup` (values in `DEFAULTS`): radius 0.1 % (flats 1 fringe), thickness
+  0.1 mm, spacing 0.05 mm (not the image distance with focus compensation), element
+  decenter 0.025 mm and tilt 1′, wedge 0.025 mm ETD, datum rim + surface 1; groups
+  0.025 mm / 1′. Solved parameters (pickup targets) are skipped.
+- `build` → `Model`: a copy with hidden pose (cb 2) / return (cb 3) pairs nested
+  outer → inner as group, element, wedged surface (`before` / `after` lists sorted by
+  level), made with `objects._rebuild` (so pickups, configurations and merit rows are
+  renumbered). Element pairs sit inside the native pose / close, group pairs outside.
+  `_unfold` then replaces every fold (cb 5) by two cb 0 breaks (decenter + depth in
+  `t`, then the tilt as Rx Ry Rz) with the nominal values of configuration 1.
+  `_check` verifies that a sub-assembly doesn't turn the beam, and that every original
+  surface sits where it did, in every configuration.
+- `cases` → `Case(tol, label, sign, axis, deltas, shown)`; `deltas` are additive
+  changes on model parameters (also applied to configuration overrides of the same
+  key). "axis" wedge = element tilt about the middle of the piece: tx plus
+  dy = z sin α (ty with dx = −z sin α).
+- `evaluate_deltas(model, rows)` builds the dense change matrix over the touched keys,
+  compiles `_batch_fn` once per (criterion, compensator, keys) via `merit.compiled`,
+  and runs `CHUNK` = 16 rows per call (padded, so one program), with progress and
+  cancel between chunks. `_refocus`: `lax.scan` over `STEPS` of a vmapped 3-point
+  parabola on criterion², keeping the best point evaluated.
+- Criteria: `_quality` (RMS OPD and spot per configuration like `rms_wfe` /
+  `evaluate_engine`, field-weighted, failed-ray count), `_merit_fn` (jittable
+  `meritfn.merit_value`, or the RMS of `merit.residuals`), scripts (`load_script`,
+  `Evaluation` helpers, built-ins in `engine/tolscripts/`).
+- `Sensitivity`: `operands()` per tolerance and axis, `ranked`, `rss`, `estimate`,
+  `worst_case`, `report`. Plot: `engine/plots.draw_sensitivity`.
+- GUI: `gui/tolerancing.py` `ToleranceWindow` (Design › Tolerancing…, Ctrl+T;
+  `MainWindow.open_tolerancing`; follows the selected surface design while visible).
+  The setup is stored as `EngineDesign.tolerancing` (saved in JSON); a stale
+  `signature` (surface count and objects) brings back the defaults.
+
+**Layout drawings:** glasses are shaded by name (`plot.GlassShades`, palette
+`GLASS_SHADES`, legend from `ax.glass_shades`); `plot.scale_bar` puts a 1/2/5 × 10ⁿ mm
+bar above the drawing's right corner (`ax.scale_length`).
+
 **Polar ↔ cartesian resampling:** `novaoptics/polar.py`.
 
 **Zemax files** (`engine/zmx.py`)
@@ -205,6 +247,8 @@ screen, mirror, stop, break, dummy and image.
 
 ### GUI (`novaoptics/gui/`, PySide6)
 
+- **Tolerancing window** (`gui/tolerancing.py`, a separate window): see *Tolerancing*
+  above.
 - **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
   `gui/objects.py`), Merit, Performance, Image analysis, Image simulation
   (`gui/imagesim.py`), Prescription, System (`gui/lensdata.py`), Merit function
@@ -286,7 +330,8 @@ screen, mirror, stop, break, dummy and image.
 
 | commit | change |
 |---|---|
-| (this branch) | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
+| (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
+| `5fc58f6` | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
 | `c555e7a` | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
 | `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
 | `44ffa8b` | image simulation: all wavelengths on a configuration's plane, per-wavelength convolution, geometric PSFs for large defocus |
@@ -312,10 +357,18 @@ screen, mirror, stop, break, dummy and image.
 Nothing is half-implemented; the working tree is clean. Open items, roughly by
 priority:
 
-1. **Stale docstrings** (§3).
-2. **Finite objects, next steps:** angle fields with a finite object, the object
+1. **Tolerancing, next steps** (user: "later on"):
+   - Monte Carlo: random draws of every enabled tolerance at once
+     (`evaluate_deltas` already takes rows with many changes; draw distributions per
+     tolerance: uniform, normal, end-point), statistics and a cumulative plot.
+   - Surface irregularity as Zernike phase added on a surface (a phase term or an
+     extra Zernike sag set the model can perturb).
+   - Inverse sensitivity, index / Abbe tolerances, compensators other than focus,
+     a tilt pivot choice.
+2. **Stale docstrings** (§3).
+3. **Finite objects, next steps:** angle fields with a finite object, the object
    distance as a variable / configuration operand (it is static now), virtual objects.
-3. **Image simulation, next steps:**
+4. **Image simulation, next steps:**
    - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
      Still needed: a temperature-map input in the GUI, dense spectral sampling across
      the responsivity band instead of only the system's wavelengths, and emissivity.
@@ -323,17 +376,17 @@ priority:
    - Color pictures as true spectra (e.g. reflectance spectra) rather than reflectance
      in the sensor's own channels.
    - A detector center other than the image of field (0, 0).
-3. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+5. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-4. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+6. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
-4. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+7. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
    `Obj.before` / `Obj.after` and their negative distances after mirrors.
-5. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+8. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
    README *Performance*).
-6. **Pipeline next steps** listed in the README:
+9. **Pipeline next steps** listed in the README:
    - multi-lens growth beyond 5 elements isn't monotone;
    - architectures could be ranked by their materialized merit;
    - Gaussian beamlets.
@@ -381,8 +434,15 @@ The rule for new operands is in README *Merit functions*.
     aiming), total merit 0.00433 vs 0.00449;
   - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
 - **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
-  modelled. There is no vignetting analysis beyond `ok`, and no tolerance or ghost
-  analysis.
+  modelled. There is no vignetting analysis beyond `ok`, and no ghost analysis.
+- **Tolerancing:**
+  - Sensitivity only (no Monte Carlo yet).
+  - The return break projects onto the axis, so a tilted element's following gap
+    shrinks by t(1 − cos θ): second order (5e-8 t at 1′).
+  - Folds are unfolded with configuration 1's values. A configuration that moves a
+    fold mirror is refused by `_check`.
+  - The cases count failed rays (`Sensitivity.nfail`), but they don't penalize the
+    RMS criteria.
 - **The angular-harmonic RS PSF** (`rs.py`) needs the on-axis bundle to be coaxial
   with the image plane (`rs.applicable`). The 2-D RS PSF (`rs2d.py`) has no such
   limit, but it needs a plane image and a smooth wavefront (polynomial fits), and its
@@ -485,6 +545,25 @@ The rule for new operands is in README *Merit functions*.
   - It holds for any parameterization: tilts, global placement, solves, and Zemax
     systems whose distances after mirrors are legitimately negative.
   - Dummy surfaces and the stop don't count, so virtual reference planes still work.
+- **Tolerancing perturbs parameters, never structure.** The hidden breaks are
+  inserted once, so all cases share one compiled program and run as a vmapped batch.
+  Rejected: rebuilding the system per case, which would cost a compilation per case
+  and break the batch.
+  - Folds are unfolded so a tilted fold mirror deviates the beam rather than dragging
+    the optics after it (the native fold follows the mirror; right for design, wrong
+    for an assembly error).
+  - Element tolerances act in the element's own frame (inside its placement). Groups
+    act outside, and can't contain a turn.
+  - Refocus is a parabolic line search, not jax.grad of grad. The chief-ray aiming
+    `custom_jvp` makes second derivatives fragile, and criterion² is nearly quadratic
+    in focus. A scan over a vmapped 3-point step keeps the compiled program small:
+    7 unrolled evaluations took 77 s to compile, against 17 s now.
+  - Wedge datums: rim + surface 1 / rim + surface 2 (the other surface tilted about
+    its vertex by ETD / D), or optical axis (the lens tilts about the middle of the
+    glass in its seat).
+  - The user's wedge default "0.025 um of ETD" was taken as 0.025 mm (25 µm). 25 nm
+    of ETD is beyond any centering process. It is `DEFAULTS["wedge"]`, editable in
+    the window.
 - **RS PSF:** a numpy fallback for the FastRSPolar extension (they agree to 1e-12), so
   the extension is optional. Images are synthesized from angular harmonics, which
   replaced the slow Pol2Cart remapping.

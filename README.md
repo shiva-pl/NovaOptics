@@ -1001,6 +1001,118 @@ r = imagesim.simulate(params, system, spec, "mandelbrot", fpa=(480, 640), pixel_
 # r["image"]: [rows, cols, 3] demosaiced, r["raw"]: the Bayer frame
 ```
 
+## Tolerancing
+
+`engine/tolerance.py` runs a sensitivity analysis of a surface design. A `Setup` lists
+the tolerances, the sub-assemblies they may move, the criterion and the compensator.
+
+| tolerance | acts on | unit | default |
+|---|---|---|---|
+| radius | a surface | % of R, or power fringes at 632.8 nm over its semi-diameter (flat surfaces: fringes) | 0.1 % (flats: 1 fringe) |
+| thickness | a glass piece of a lens | mm | 0.1 mm |
+| spacing | the gap after an object (not the image distance when focus is compensated) | mm | 0.05 mm |
+| decenter | an element or a sub-assembly, in x and in y | mm | 0.025 mm |
+| tilt | an element or a sub-assembly, about x and about y, about its first vertex | arcmin | 1′ |
+| wedge | a glass piece: edge-thickness difference over the lens diameter, or the angle | mm ETD or arcmin | 0.025 mm ETD |
+
+Centration needs a datum, which decides what the wedge does in the barrel:
+
+* *rim + surface 1*: the rim and surface 1 define the axis, so surface 2 is tilted
+  about its vertex by the wedge angle (ETD / D).
+* *rim + surface 2*: the same with the roles swapped.
+* *optical axis*: the lens is centred on its optical axis but its rim is not. Seated by
+  the rim, the whole lens tilts by the wedge angle about the middle of the glass.
+
+A **sub-assembly** is a run of elements decentered and tilted as one (about its first
+vertex). It must not contain a fold: its return would undo the turn.
+
+**How it works.** Perturbations are parameters, never structure. The design is copied
+once into a *toleranced model*: every element, sub-assembly and wedged surface with a
+decenter or tilt tolerance is wrapped in a pair of hidden coordinate breaks (a pose and
+a return to the axis, zero at the nominal design). Fold breaks, which make the axis
+follow the mirror, become fixed relative breaks with their nominal values. A tilted
+fold mirror therefore deviates the beam by 2θ instead of dragging the optics after it
+along. Thickness and spacing changes move what follows, as in any sequential program.
+The model is checked to reproduce every surface of the nominal design. Every case is
+then a vector of parameter changes, so all cases share one compiled program and run
+as one vmapped batch (16 cases per call). The same entry point
+(`evaluate_deltas`) takes any combination of perturbations at once, which is what a
+Monte Carlo run will need.
+
+**Criteria:**
+
+* RMS wavefront [waves] or RMS spot [µm]: polychromatic, field-weighted RMS over the
+  fields, mean over the configurations.
+* The merit function: the design's `MeritFunction` value, or the RMS of the
+  optimizer's residuals.
+* A **criterion script**: a `.py` file defining `criterion(ev)`, optionally with
+  `NAME`, `UNIT` and `HIGHER_IS_BETTER`. `ev` is the perturbed, refocused design, with
+  the helpers `rms_opd()`, `rms_spot()`, `merit()` and `mtf(freq, field)`. The built-in
+  `mtf_mean` (in `engine/tolscripts/`, a template) averages the diffraction MTF at
+  30 cycles/mm over the fields.
+
+The **compensator** "back focus" refocuses every case, and the nominal design, on the
+image distance. It runs three parabolic steps (0.05, 0.005, 0.0005 mm) on the
+criterion squared, as one `lax.scan` over a vmapped three-point evaluation. A script
+criterion is refocused on the RMS wavefront.
+
+The result (`Sensitivity`) holds:
+
+* the change at + and − of every tolerance, per axis;
+* `ranked()`, the worst first;
+* `rss()` and `estimate()`, nominal ± the root-sum-square of the per-operand
+  degradations;
+* `worst_case()`, every degradation added;
+* `report()`, as text.
+
+A Cooke triplet (f/6, ±10°, F/d/C) with the default tolerances and a sub-assembly of
+L1 + L2 gives 68 cases in about 15 s, compilation included (0.2 s once compiled):
+
+```
+nominal 0.148 waves
+  L2 wedge y        ±0.025 mm ETD   +0.1822 / +0.06178
+  L2 wedge x        ±0.025 mm ETD   +0.1238 / +0.1238
+  L3 wedge y        ±0.025 mm ETD   +0.09365 / +0.02057
+  L2 decenter y     ±0.025 mm       -0.01173 / +0.06501
+  ...
+RSS change 0.2677 waves: estimated 0.4157 waves (worst case 0.9526 waves)
+```
+
+As expected for a Cooke triplet, the centration of the strong negative middle lens
+dominates. Moving L1 + L2 as one changes the RMS wavefront exactly as moving L3 by
+the opposite amount.
+
+```python
+import dataclasses
+
+from novaoptics.engine import tolerance as T
+
+setup = T.default_setup(problem, params, spec, groups=[T.Group("front", 0, 3)])
+setup.tolerances[0] = dataclasses.replace(setup.tolerances[0], value=0.05)
+r = T.sensitivity(problem, params, spec, setup)
+print(r.report(15))
+```
+
+In the GUI, *Design › Tolerancing…* (Ctrl+T) opens a separate window for the selected
+design. It holds:
+
+* the sub-assemblies (name, first and last element);
+* the tolerance table: on/off, value, unit, wedge datum, and after a run the change at
+  + and −. *Add…* takes a kind and what it acts on, and *Defaults…* edits the default
+  values and can reset every row to them;
+* the criterion (and script) and the compensator;
+* *Run sensitivity*, a background run with progress and *Stop*;
+* a bar chart of the N most sensitive tolerances, and the text report.
+
+The setup is saved with the design. When the design's structure changes, the window
+returns to the defaults.
+
+Not yet: Monte Carlo runs, inverse sensitivity (tolerances from an allowed
+degradation), surface irregularity (Zernike phase on a surface), index and Abbe
+tolerances, compensators other than focus.
+
+![tolerancing window](docs/gui_tolerancing.png)
+
 ## GUI
 
 ```bash
@@ -1126,7 +1238,8 @@ novaoptics/
   gui/app.py       PySide6 main window; gui/objects.py object editor (under the layout);
                    gui/lensdata.py system editor (specification, configurations);
                    gui/meriteditor.py merit function editor; gui/samplers.py field
-                   and wavelength sampling dialogs
+                   and wavelength sampling dialogs; gui/tolerancing.py tolerancing
+                   window
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
                    OPD, PSF, MTF, field curves), plots.py, convert.py,
@@ -1139,7 +1252,8 @@ novaoptics/
                    rs.py (Rayleigh-Sommerfeld PSF, angular harmonics), rs2d.py
                    (Rayleigh-Sommerfeld PSF / MTF of any field, 2-D FFT, RSDiffraction),
                    objects.py (native objects:
-                   placement, add / remove, vary flags, solves)
+                   placement, add / remove, vary flags, solves), tolerance.py
+                   (tolerancing: sensitivity analysis), tolscripts/ (criterion scripts)
   polar.py         polar <-> cartesian image resampling
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures
@@ -1175,7 +1289,8 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   air (object heights; no virtual objects, no angle fields with a finite object, no
   object distance as a variable or per configuration). There is no vignetting analysis
   beyond flagging failed rays and the image simulation's relative illumination, and no
-  ghost or tolerance analysis. Image simulation has no detector noise, pixel crosstalk
+  ghost analysis. Tolerancing is a sensitivity analysis: no Monte Carlo or surface
+  irregularity yet. Image simulation has no detector noise, pixel crosstalk
   or thermal input in the GUI yet. .zmx export writes a
   single configuration.
 * **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);

@@ -98,6 +98,12 @@ Patterns that hold across the engine:
   - `bundle` aims the chief ray at the stop (implicit `custom_jvp`) and returns image
     points, OPD and the chief rays.
   - Never produce NaN; flag rays through `ok` instead.
+- **Tolerancing** (`engine/tolerance.py`, window `gui/tolerancing.py`).
+  - Cases perturb the parameters of one *toleranced model* (hidden pose / return
+    breaks around what moves, folds unfolded), never its structure. So all cases
+    share one compiled program and run vmapped.
+  - Tolerance targets are design surface indices, and the setup is stored per design
+    (`EngineDesign.tolerancing`).
 - **GUI split.**
   - `gui/runner.py` is Qt-free: run jobs, design statistics (`evaluate_engine`), JSON
     save/load. Put logic there or in the engine; `gui/app.py` and the editors only
