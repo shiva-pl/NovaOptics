@@ -53,6 +53,10 @@ def _terms(s, p):
     return " ".join(f"{c:.10g}" for c in coef)
 
 
+TOL_COLUMN = 7  # the object list's "tolerance" check box
+TOLERANCED_KINDS = ("lens", "mirror", "surface", "screen", "stop")
+
+
 @dataclasses.dataclass
 class _Cell:
     """A value cell of the property grid: what an edit changes."""
@@ -96,10 +100,15 @@ class ObjectEditor(QtWidgets.QWidget):
         self.convert_btn.hide()
         top.addWidget(self.convert_btn)
         left.addLayout(top)
-        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table = QtWidgets.QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["object", "label", "description",
                                               "clear SD [mm]", "mech. SD [mm]",
-                                              "gap after [mm]", "placement"])
+                                              "gap after [mm]", "placement", "tolerance"])
+        self.table.horizontalHeaderItem(TOL_COLUMN).setToolTip(
+            "unchecked: the object is left out of tolerancing (its tolerances are not "
+            "evaluated)")
+        self.table.itemChanged.connect(self._tolerance_toggled)
+        self._filling = False
         self.table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
@@ -173,6 +182,7 @@ class ObjectEditor(QtWidgets.QWidget):
         sy = d.problem.system
         obj = (f"object at {sy.object_distance:g} mm" if sy.finite else "object at infinity")
         self.info.setText(f"{d.name}: {obj}, {len(self.obs)} objects")
+        self._filling = True
         self.table.setRowCount(len(self.obs))
         csd = self._clear_sd()
         for r, o in enumerate(self.obs):
@@ -186,8 +196,30 @@ class ObjectEditor(QtWidgets.QWidget):
                     f"{mech:.4g}" if mech > 0 else "", gap, place]
             for c, v in enumerate(vals):
                 self.table.setItem(r, c, QtWidgets.QTableWidgetItem(v))
+            it = QtWidgets.QTableWidgetItem("")
+            if o.kind in TOLERANCED_KINDS:
+                it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                it.setCheckState(Qt.Checked if OB.toleranced(d.problem, o) else Qt.Unchecked)
+                it.setToolTip("include this object in tolerancing")
+            else:
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.table.setItem(r, TOL_COLUMN, it)
+        self._filling = False
         self.table.setCurrentCell(min(max(cur, 0), len(self.obs) - 1), 0)
         self._show_props(self.table.currentRow())
+
+    def _tolerance_toggled(self, item):
+        """The tolerance check box of an object: leave it out of tolerancing or not."""
+        if self._filling or item.column() != TOL_COLUMN or self.design is None:
+            return
+        r = item.row()
+        if not (0 <= r < len(self.obs)) or self.obs[r].kind not in TOLERANCED_KINDS:
+            return
+        d = self.design
+        on = item.checkState() == Qt.Checked
+        if on == OB.toleranced(d.problem, self.obs[r]):
+            return
+        self._commit(OB.set_toleranced(d.problem, r, on, d.params), d.params, keep=r)
 
     def _clear_sd(self):
         """Clear semi-diameters of the last evaluation, if they still belong to the

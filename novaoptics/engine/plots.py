@@ -478,12 +478,13 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     return sd
 
 
-def draw_sensitivity(ax, result, n=15):
+def draw_sensitivity(ax, result, n=15, relative=False):
     """Horizontal bars of the `n` most sensitive tolerances of a tolerance.Sensitivity:
-    the criterion's change at + and at - each tolerance (worst offender on top)."""
-    rows = result.ranked(n)
+    the criterion's change at + and at - each tolerance (worst offender on top);
+    relative: in % of the nominal criterion."""
+    rows = result.ranked(n, relative)
     _style(ax)
-    u = f" [{result.unit}]" if result.unit else ""
+    u = " [% of nominal]" if relative else (f" [{result.unit}]" if result.unit else "")
     if not rows:
         ax.text(0.5, 0.5, "no tolerances", ha="center", va="center", color=MUTED,
                 transform=ax.transAxes)
@@ -506,8 +507,10 @@ def draw_sensitivity(ax, result, n=15):
     better = "higher is better" if result.higher_is_better else "lower is better"
     ax.set_xlabel(f"change{u} ({better})", fontsize=8, color=INK)
     un = f" {result.unit}" if result.unit else ""
-    ax.set_title(f"{result.criterion}: nominal {result.nominal:.4g}{un}\n"
-                 f"RSS estimate {result.estimate():.4g}{un}, worst case "
-                 f"{result.worst_case():.4g}{un}", fontsize=8.5, color=INK, loc="left")
+    rss = f"{result.estimate():.4g}{un}, worst case {result.worst_case():.4g}{un}"
+    if relative:
+        rss += f" ({(result.estimate() - result.nominal) * result.scale:+.3g} %)"
+    ax.set_title(f"{result.criterion}: nominal {result.nominal:.4g}{un}\nRSS estimate {rss}",
+                 fontsize=8.5, color=INK, loc="left")
     ax.legend(loc="best", frameon=False, fontsize=7.5, labelcolor=INK)
     ax.set_ylim(-0.7, len(rows) - 0.3)

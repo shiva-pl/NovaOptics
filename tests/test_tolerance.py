@@ -2,6 +2,7 @@
 same error built by hand, folds stay put, compensator, criteria, sensitivity report."""
 
 import dataclasses
+import json
 
 import jax.numpy as jnp
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 
 from novaoptics.engine import Builder, Spec
 from novaoptics.engine import merit as EM
+from novaoptics.engine import objects as OB
 from novaoptics.engine import tolerance as T
 from novaoptics.engine.trace import bundle
 
@@ -43,7 +45,7 @@ def cooke(pose=None, wedge=None, gap=38.8107):
 
 
 def rms(prob, P, spec=SPEC):
-    return float(T._quality(P, prob, spec)[0])
+    return float(T._quality(P, prob, spec)["opd"])
 
 
 def only(setup, kind, target):
@@ -165,8 +167,8 @@ def test_focus_compensator_and_sensitivity_report():
         assert rms(m.problem, T.perturbed_params(m, (), r.nominal_comp + x)) >= best - 1e-9
     # a thicker L3 moves the focus: the compensator follows it
     th = [c for c in r.cases if c.label.endswith("thickness")]
-    xs = {c.sign: x for c, x in zip(r.cases, r.comp) if c in th}
-    a, b = xs[1] - r.nominal_comp, xs[-1] - r.nominal_comp
+    xs = {c.sign: x[0] for c, x in zip(r.cases, r.comp) if c in th}
+    a, b = xs[1] - r.nominal_comp[0], xs[-1] - r.nominal_comp[0]
     assert a * b < 0 and min(abs(a), abs(b)) > 1e-3
     ops = r.ranked()
     assert ops[0][5] >= ops[-1][5]
@@ -191,6 +193,43 @@ def test_spot_merit_and_script_criteria():
     assert sc.higher_is_better and 0.0 < sc.nominal <= 1.0
     assert sc.estimate() <= sc.nominal
     assert "mtf_mean" in T.builtin_scripts()
+
+
+def test_exclusion_negligible_and_more_compensators():
+    """An object left out in the object editor is not toleranced; tiny tolerances are
+    negligible; any gap can be the primary compensator, with limited decenters as more."""
+    prob, P = cooke()
+    o = OB.objects(prob.system, P["s"])
+    assert [x.kind for x in o][:3] == ["lens", "stop", "lens"]
+    ex = OB.set_toleranced(prob, 2, False, P["s"])  # L2
+    assert ex == prob and not OB.toleranced(ex, o[2]) and OB.toleranced(ex, o[0])
+    setup = T.Setup([T.Tolerance("decenter", ("object", 3), 0.025),
+                     T.Tolerance("decenter", ("object", 5), 0.025),
+                     T.Tolerance("thickness", (5,), 1e-5),
+                     T.Tolerance("spacing", (4,), 0.1)], [], "rms_opd", compensator="gap:4")
+    assert ("gap:4", "L2 gap after") in T.primary_choices(prob, P)
+    assert T.is_excluded(setup.tolerances[0], ex, P) and \
+        not T.is_excluded(setup.tolerances[1], ex, P)
+    r = T.sensitivity(ex, P, SPEC, setup)
+    assert {c.tol for c in r.cases} == {1, 2}  # L2 excluded, its gap compensates
+    assert {k for k, _ in r.skipped} == {0, 3}
+    assert r.comp_labels == ["L2 gap after"]
+    assert r.negligible(0.1) == [2] and r.negligible(0.0) == []
+    rel = r.operands(relative=True)
+    for a, b in zip(r.operands(), rel):
+        assert b[3] == pytest.approx(a[3] * 100 / r.nominal)
+    # L3 decenter compensated by L1's decenter, limited to 5 µm
+    more = dataclasses.replace(setup, compensator="none", tolerances=setup.tolerances[1:2],
+                               compensators=[T.Compensator("decenter", ("object", 0),
+                                                           0.005)])
+    r2 = T.sensitivity(prob, P, SPEC, more)
+    assert len(r2.comp_labels) == 2 and r2.comp_units == ["mm", "mm"]
+    assert np.all(np.abs(r2.comp) <= 0.005 + 1e-9)
+    assert np.max(np.abs(r2.comp)) > 1e-3  # it does move
+    r3 = T.sensitivity(prob, P, SPEC, dataclasses.replace(more, compensators=[]))
+    assert np.max(r2.values) < np.max(r3.values)
+    back = T.Setup.from_dict(json.loads(json.dumps(more.to_dict())))
+    assert back.compensators == more.compensators and back.negligible == more.negligible
 
 
 def test_tolerancing_window(tmp_path):
@@ -248,6 +287,52 @@ def test_tolerancing_window(tmp_path):
     assert len(ax.patches) == 2 * len(w.result.operands())
     r = next(r for r, t in enumerate(w.setup.tolerances) if t.kind == "thickness" and t.enabled)
     assert w.table.item(r, 6).text() and w.table.item(r, 7).text()
+    # relative changes in % of the nominal, in the table and the chart
+    w.relative.setChecked(True)
+    assert w.table.item(r, 6).text().endswith("%")
+    assert "% of nominal" in w.figure.axes[0].get_xlabel()
+    # negligible: the smallest tolerance falls under a threshold just above it
+    big = {}
+    for c, ch in zip(w.result.cases, w.result.change):
+        big[c.tol] = max(big.get(c.tol, 0.0), abs(float(ch)) * w.result.scale)
+    k0 = min(big, key=big.get)
+    if big[k0] < 99.0:
+        w.negligible.setValue(big[k0] + 0.002)
+        thr = w.negligible.value()  # rounded by the spin box
+        assert w.setup.negligible == thr and big[k0] < thr
+        assert w.drop_negligible.isEnabled()
+        w.disable_negligible()
+        off = {k for k, v in big.items() if v < thr}
+        assert all(not w.setup.tolerances[k].enabled for k in off)
+        assert sum(t.enabled for t in w.setup.tolerances) == 3 - len(off)
+    # the primary compensator: any gap; more compensators in their own dialog
+    assert w.compensator.count() == len(T.primary_choices(prob, P))
+    w.compensator.setCurrentIndex(w.compensator.findData("gap:4"))
+    assert w.setup.compensator == "gap:4" and d.tolerancing["compensator"] == "gap:4"
+    from novaoptics.gui.tolerancing import CompensatorDialog
+
+    dlg = CompensatorDialog(d, w.setup.groups, [T.Compensator("tilt", ("object", 0), 2.0)])
+    assert dlg.table.rowCount() == 1
+    dlg.table.cellWidget(0, 1).setCurrentIndex(T.COMP_KINDS.index("decenter"))
+    dlg._add_row(T.Compensator("gap", (6,)))
+    c = dlg.compensators()
+    assert [x.kind for x in c] == ["decenter", "gap"] and c[0].target == ("object", 0)
+    assert c[1].target == (6,)
+    # an object left out of tolerancing in the object editor: its rows are greyed out
+    oe = main.objecteditor
+    oe.show_design(d)
+    from novaoptics.gui.objects import TOL_COLUMN
+
+    l2 = next(i for i, o in enumerate(oe.obs) if o.first == 3)
+    oe.table.item(l2, TOL_COLUMN).setCheckState(Qt.Unchecked)
+    assert not OB.toleranced(d.problem, oe.obs[l2])
+    assert oe.table.item(l2, TOL_COLUMN).checkState() == Qt.Unchecked
+    w.show_design(d)  # what the main window does once the design is re-evaluated
+    assert w.result is not None  # the same structure keeps the last run
+    rows = [i for i, t in enumerate(w.setup.tolerances) if T.is_excluded(t, d.problem, d.params)]
+    assert rows and all("(excluded)" in w.table.item(i, 1).text() for i in rows)
+    R.save([d], path)
+    assert not OB.toleranced(R.load(path)[0].problem, oe.obs[l2])
     # a structural change: the saved setup no longer fits, the defaults come back
     d3 = R.EngineDesign("other", *cooke(pose=(0, 0, 0, 0))[:2], SPEC,
                         tolerancing=d.tolerancing)

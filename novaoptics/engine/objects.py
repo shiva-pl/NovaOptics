@@ -447,6 +447,21 @@ def set_grating(problem, params, i, lines_per_um, order=1):
     return prob, P
 
 
+def set_toleranced(problem, k, on, params=None):
+    """Include object k (index into objects()) in tolerancing or leave it out (the flag
+    lives on its first surface)."""
+    o = objects(problem.system, params)[k]
+    S = list(problem.system.surfaces)
+    S[o.first] = dataclasses.replace(S[o.first], toleranced=bool(on))
+    return dataclasses.replace(problem, system=dataclasses.replace(problem.system,
+                                                                   surfaces=tuple(S)))
+
+
+def toleranced(problem, o):
+    """Is object o included in tolerancing?"""
+    return problem.system.surfaces[o.first].toleranced
+
+
 def set_vary(free, problem, i, key, on):
     """Mark a parameter of surface i variable (or not)."""
     if free is None:

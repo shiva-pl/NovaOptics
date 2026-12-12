@@ -70,6 +70,9 @@ class Surface:
     stop: bool = False
     cb_order: int = 0
     label: str = field(default="", compare=False)
+    # False on an object's first surface: the object is left out of tolerancing (not
+    # part of the optics' structure, so it does not take part in equality either)
+    toleranced: bool = field(default=True, compare=False)
     medium: str = field(default="", init=False)
 
     def __post_init__(self):
