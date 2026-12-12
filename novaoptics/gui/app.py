@@ -1468,9 +1468,12 @@ class MainWindow(QtWidgets.QMainWindow):
                                                    lw=1.5, label=lab)
                            for i, lab in enumerate(labels) if fsel is None or i in fsel]
             handles += [matplotlib.lines.Line2D([], [], color=P.PHASE, lw=1.8,
-                                                ls=(0, (2, 1.5)), label="ideal phase"),
-                        matplotlib.patches.Rectangle((0, 0), 1, 1, fc=P.GLASS, ec=P.GLASS_EDGE,
-                                                     label="glass")]
+                                                ls=(0, (2, 1.5)), label="ideal phase")]
+            glasses = getattr(ax, "glass_shades", None) or [("glass", P.GLASS, P.GLASS_EDGE)]
+            if len(glasses) > 6:  # too many for one legend row
+                glasses = [("glass", P.GLASS, P.GLASS_EDGE)]
+            handles += [matplotlib.patches.Rectangle((0, 0), 1, 1, fc=fc, ec=ec, label=name)
+                        for name, fc, ec in glasses]
             ax.legend(handles=handles, loc="lower left", ncol=len(handles), frameon=False,
                       fontsize=7.5, labelcolor=P.INK)
         self.layout_plot.canvas.draw_idle()

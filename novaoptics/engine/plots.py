@@ -393,7 +393,7 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     whose rays are drawn (None: all); `color_by`: "field" or "wavelength"."""
     from matplotlib.patches import Polygon
 
-    from ..plot import GLASS, GLASS_EDGE, PHASE
+    from ..plot import GLASS_EDGE, PHASE, GlassShades, scale_bar
 
     if isinstance(params, dict):
         from .merit import config_spec, config_surfaces
@@ -431,6 +431,7 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     drawn = [s.shape != "cb" and not (i == system.n - 1 and s.interact == "none")
              for i, s in enumerate(S)]
     hl = (lambda i: highlight[0] <= i <= highlight[1]) if highlight else (lambda i: False)
+    shades = GlassShades()
     for i, s in enumerate(S):
         if not drawn[i]:
             continue
@@ -441,8 +442,9 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
             if j is not None:
                 poly = np.r_[c[:, [2, 1]], curves[j][::-1][:, [2, 1]]]
                 on = hl(i) and hl(j)
-                ax.add_patch(Polygon(poly, closed=True, fc=HIGHLIGHT if on else GLASS,
-                                     ec=HIGHLIGHT if on else GLASS_EDGE, lw=1.6 if on else 0.8,
+                fc, ec = shades(s.material.upper(), s.material)
+                ax.add_patch(Polygon(poly, closed=True, fc=HIGHLIGHT if on else fc,
+                                     ec=HIGHLIGHT if on else ec, lw=1.6 if on else 0.8,
                                      alpha=0.45 if on else 1.0, zorder=0))
         col = HIGHLIGHT if hl(i) else None
         if s.interact == "reflect":
@@ -469,6 +471,8 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
             color=HIGHLIGHT if on else INK, lw=2.4 if on else 1.0)
     ax.set_aspect("equal")
     ax.axis("off")
+    ax.glass_shades = shades.used
+    scale_bar(ax)
     if title:
         ax.set_title(title, fontsize=9, color=INK, loc="left")
     return sd

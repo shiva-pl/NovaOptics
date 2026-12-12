@@ -1018,7 +1018,9 @@ screens turn into glass live (dashed magenta = ideal phase that remains). After 
 run, the slider scrubs through every step of a design's path. Below it, *Rays*
 chooses what the drawing traces: every field or one, at the reference wavelength, at
 every wavelength or at one (surfaces keep the size all fields need), and colors the
-rays by field or by wavelength (automatic: by wavelength when several are drawn). **Merit** shows the
+rays by field or by wavelength (automatic: by wavelength when several are drawn). Lenses
+of the same glass share a shade (the legend names the glasses), and a scale bar (a 1, 2
+or 5 × 10ⁿ mm length, about a fifth of the drawing) sits above its right corner. **Merit** shows the
 trajectory (one line per architecture while running), **Performance** compares the
 selected designs on a dense field grid (RMS wavefront error, spot, AD field curves,
 distortion), **Image analysis** shows the spot diagram, OPD map, PSF and MTF of the

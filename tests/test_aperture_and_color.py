@@ -105,6 +105,35 @@ def test_lenses_drawn_whole_and_highlighted():
     assert any(p.get_facecolor()[:3] == to_rgba(HIGHLIGHT)[:3] for p in ax.patches)
 
 
+def test_same_glass_same_shade_and_a_scale_bar():
+    from matplotlib.colors import to_rgba
+    from matplotlib.figure import Figure
+
+    from novaoptics.engine.plots import draw_system
+    from novaoptics.plot import nice_length
+
+    b = Builder()
+    b.add(c=1 / 40.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 200.0, t=6.0)
+    b.stop(t=2.0)
+    b.add(c=-1 / 30.0, t=2.0, material="N-SF5")
+    b.add(c=1 / 40.0, t=6.0)
+    b.add(c=1 / 80.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 35.0, t=45.0)
+    b.image()
+    system, P = b.build()
+    spec = Spec(epd=10.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
+    ax = Figure().add_subplot()
+    draw_system(ax, P, system, spec)
+    assert [g[0] for g in ax.glass_shades] == ["N-BK7", "N-SF5"]
+    fills = [p.get_facecolor()[:3] for p in ax.patches]
+    bk7, sf5 = (to_rgba(g[1])[:3] for g in ax.glass_shades)
+    assert fills.count(bk7) == 2 and fills.count(sf5) == 1
+    assert ax.scale_length == 20.0  # a fifth of ~ 80 mm, rounded to 1/2/5 x 10^k
+    assert any(a.get_gid() == "scale_bar" for a in ax.artists)
+    assert [nice_length(s) for s in (1.0, 7.0, 60.0, 400.0)] == [0.2, 2.0, 10.0, 50.0]
+
+
 def test_psf_on_a_pixel_grid_with_and_without_tilt():
     from novaoptics.engine import analysis as A
 

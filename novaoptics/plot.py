@@ -11,7 +11,7 @@ from matplotlib.patches import Polygon
 
 from . import analysis as A
 from .merit import sag
-from .system import Layout, Spec, vertex_positions
+from .system import Layout, Spec, glass_label, vertex_positions
 from .trace import launch, trace_ray
 
 # Reference categorical palette (light mode), slots in fixed order.
@@ -25,6 +25,62 @@ SURFACE = "#fcfcfb"
 GLASS = "#cde2fb"
 GLASS_EDGE = "#256abf"
 PHASE = "#d55181"
+# glass fills (fill, edge): one shade per distinct glass, in order of appearance
+GLASS_SHADES = [(GLASS, GLASS_EDGE), ("#cdeedd", "#1b8a5f"), ("#fde0c8", "#c45a1c"),
+                ("#f9ecbd", "#a8790a"), ("#f6d6e3", "#b8457a"), ("#e0daf5", "#6a52b8"),
+                ("#c9ecec", "#1f8585"), ("#e4e3dd", "#6f6e66")]
+
+
+class GlassShades:
+    """The same glass gets the same shade: `shade(key, label)` -> (fill, edge), assigned
+    in order of first appearance; `used` lists (label, fill, edge) for a legend."""
+
+    def __init__(self):
+        self._map = {}
+        self.used = []
+
+    def __call__(self, key, label=None):
+        if key not in self._map:
+            fc, ec = GLASS_SHADES[len(self._map) % len(GLASS_SHADES)]
+            self._map[key] = (fc, ec)
+            self.used.append((label or str(key), fc, ec))
+        return self._map[key]
+
+
+def nice_length(span, frac=0.2):
+    """A 1/2/5 x 10^k length close to `frac` of `span`."""
+    target = max(float(span) * frac, 1e-9)
+    k = np.floor(np.log10(target))
+    for m in (5.0, 2.0, 1.0):
+        if m * 10**k <= target * 1.5:
+            return m * 10**k
+    return 10**k
+
+
+def scale_bar(ax, unit="mm"):
+    """A size bar in data units (an equal-aspect drawing) above the axes' right corner,
+    on the title line: a 1/2/5 x 10^k length about a fifth of the drawing's width,
+    labelled with its length.  Sets `ax.scale_length`."""
+    from matplotlib.offsetbox import AnchoredOffsetbox, AuxTransformBox, HPacker, TextArea
+    from matplotlib.patches import Rectangle
+
+    ax.autoscale_view()
+    x0, x1 = ax.get_xlim()
+    L = nice_length(abs(x1 - x0))
+    h = L * 0.012
+    bar = AuxTransformBox(ax.transData)
+    bar.add_artist(Rectangle((0, -h / 2), L, h, fc=INK, ec="none"))
+    for x in (0, L):
+        bar.add_artist(Rectangle((x - h / 2, -3 * h), h, 6 * h, fc=INK, ec="none"))
+    text = TextArea(f"{L:g} {unit}", textprops=dict(color=INK, fontsize=7.5))
+    box = HPacker(children=[text, bar], align="center", pad=0, sep=5)
+    art = AnchoredOffsetbox(loc="lower right", child=box, pad=0.2, borderpad=0.0,
+                            frameon=False, bbox_to_anchor=(1.0, 1.0),
+                            bbox_transform=ax.transAxes)
+    art.set_gid("scale_bar")
+    ax.add_artist(art)
+    ax.scale_length = L
+    return L
 
 
 def _style(ax):
@@ -108,6 +164,7 @@ def draw_layout(ax, params, layout: Layout, spec: Spec, beta=1.0, title=None, sd
                                                                         beta)
     sd = sd_g if sd is None else sd
     vp = vertex_positions(params, layout)
+    shades = GlassShades()
     n_f = len(A.field_angles(spec, None))
     for j in range(paths.shape[0]):
         col = ray_color(j, n_f, fields, color_by)
@@ -127,7 +184,13 @@ def draw_layout(ax, params, layout: Layout, spec: Spec, beta=1.0, title=None, sd
         glassy = abs(p["c1"][i]) + abs(p["c2"][i]) > 1e-6 or p["t"][i] > 1e-3
         if glassy:
             poly = np.c_[np.r_[z1 + s1, (z2 + s2)[::-1]], np.r_[y, y[::-1]]]
-            ax.add_patch(Polygon(poly, closed=True, fc=GLASS, ec=GLASS_EDGE, lw=0.8, zorder=0))
+            nd, vd = float(p["nd"][i]), float(p["vd"][i])
+            try:
+                name = glass_label(p, layout, i)
+            except Exception:  # noqa: BLE001
+                name = f"{nd:.4f}/{vd:.1f}"
+            fc, ec = shades((round(nd, 4), round(vd, 2)), name)
+            ax.add_patch(Polygon(poly, closed=True, fc=fc, ec=ec, lw=0.8, zorder=0))
         # residual ideal phase: dashed screen whose opacity is its share of the power
         phi_phase = -2 * p["phase"][i, 0] / layout.r_norm**2
         phi_tot = abs(phi_phase) + abs((p["nd"][i] - 1) * (p["c1"][i] - p["c2"][i]))
@@ -146,6 +209,8 @@ def draw_layout(ax, params, layout: Layout, spec: Spec, beta=1.0, title=None, sd
     ax.set_xlim(-12, zi + 3)
     ax.set_ylim(-max(hi, 14), max(hi, 14))
     ax.axis("off")
+    ax.glass_shades = shades.used
+    scale_bar(ax)
     if title:
         ax.set_title(title, fontsize=9, color=INK, loc="left")
 
