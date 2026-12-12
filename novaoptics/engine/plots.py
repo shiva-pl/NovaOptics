@@ -476,3 +476,38 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
     if title:
         ax.set_title(title, fontsize=9, color=INK, loc="left")
     return sd
+
+
+def draw_sensitivity(ax, result, n=15):
+    """Horizontal bars of the `n` most sensitive tolerances of a tolerance.Sensitivity:
+    the criterion's change at + and at - each tolerance (worst offender on top)."""
+    rows = result.ranked(n)
+    _style(ax)
+    u = f" [{result.unit}]" if result.unit else ""
+    if not rows:
+        ax.text(0.5, 0.5, "no tolerances", ha="center", va="center", color=MUTED,
+                transform=ax.transAxes)
+        return
+    y = np.arange(len(rows))[::-1].astype(float)
+    h = 0.38
+    plus = np.array([r[3] for r in rows])
+    minus = np.array([r[4] for r in rows])
+    ax.barh(y + h / 2, np.nan_to_num(plus), height=h, color=SERIES[0], label="+ tolerance")
+    ax.barh(y - h / 2, np.nan_to_num(minus), height=h, color=SERIES[1], label="− tolerance")
+    labels = []
+    for lab, k, ax_, *_ in rows:
+        t = result.setup.tolerances[k]
+        labels.append(f"{lab}  ±{t.value:g} {t.unit}")
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=7.5)
+    ax.axvline(0.0, color=MUTED, lw=0.8)
+    ax.grid(axis="x", color=GRID, lw=0.6)
+    ax.set_axisbelow(True)
+    better = "higher is better" if result.higher_is_better else "lower is better"
+    ax.set_xlabel(f"change{u} ({better})", fontsize=8, color=INK)
+    un = f" {result.unit}" if result.unit else ""
+    ax.set_title(f"{result.criterion}: nominal {result.nominal:.4g}{un}\n"
+                 f"RSS estimate {result.estimate():.4g}{un}, worst case "
+                 f"{result.worst_case():.4g}{un}", fontsize=8.5, color=INK, loc="left")
+    ax.legend(loc="best", frameon=False, fontsize=7.5, labelcolor=INK)
+    ax.set_ylim(-0.7, len(rows) - 0.3)

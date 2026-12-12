@@ -304,6 +304,8 @@ class EngineDesign:
     # design statistics options: scan (radial | x | y), split (own wavelengths per
     # configuration), ignore_lateral_color
     stats: dict = field(default_factory=dict)
+    # the tolerancing setup (engine.tolerance.Setup.to_dict()), None: the defaults
+    tolerancing: dict = None
 
     @property
     def system(self):
@@ -497,6 +499,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "free": d.free,
         "stats": d.stats,
         "pickups": [list(p) for p in prob.pickups],
+        "tolerancing": d.tolerancing,
     }
 
 
@@ -536,7 +539,7 @@ def engine_from_json(row: dict) -> EngineDesign:
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),
                         row.get("note", ""), row.get("catalog"), free=row.get("free"),
-                        stats=row.get("stats") or {})
+                        stats=row.get("stats") or {}, tolerancing=row.get("tolerancing"))
 
 
 def engine_spec(spec: Spec):

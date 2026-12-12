@@ -64,9 +64,15 @@ KIND_LABELS = {"radius": "radius", "thickness": "thickness", "spacing": "spacing
                "decenter": "decenter", "tilt": "tilt", "wedge": "wedge / centration"}
 UNITS = {"radius": ("%", "fringes"), "thickness": ("mm",), "spacing": ("mm",),
          "decenter": ("mm",), "tilt": ("arcmin",), "wedge": ("mm ETD", "arcmin")}
-DATUMS = (("rim_s1", "rim + surface 1 (surface 2 tilted)"),
-          ("rim_s2", "rim + surface 2 (surface 1 tilted)"),
-          ("axis", "optical axis (lens tilts in its seat)"))
+DATUMS = (("rim_s1", "rim + surface 1"), ("rim_s2", "rim + surface 2"),
+          ("axis", "optical axis"))
+DATUM_HELP = {
+    "rim_s1": "the rim and surface 1 define the axis: surface 2 is tilted about its vertex "
+              "by the wedge angle",
+    "rim_s2": "the rim and surface 2 define the axis: surface 1 is tilted about its vertex "
+              "by the wedge angle",
+    "axis": "the lens is centred on its optical axis, its rim is not: seated by the rim, the "
+            "whole lens tilts by the wedge angle about the middle of the glass"}
 CRITERIA = (("rms_opd", "RMS wavefront [waves]"), ("rms_spot", "RMS spot [µm]"),
             ("merit", "merit function"), ("script", "custom script"))
 COMPENSATORS = (("focus", "back focus (image distance)"), ("none", "none"))
@@ -121,12 +127,15 @@ class Setup:
     criterion: str = "rms_opd"
     script: str = ""
     compensator: str = "focus"
+    defaults: dict = field(default_factory=lambda: dict(DEFAULTS))
+    signature: tuple = ()  # the design structure it was made for (signature())
 
     def to_dict(self):
         return {"tolerances": [dataclasses.asdict(t) for t in self.tolerances],
                 "groups": [dataclasses.asdict(g) for g in self.groups],
                 "criterion": self.criterion, "script": self.script,
-                "compensator": self.compensator}
+                "compensator": self.compensator, "defaults": dict(self.defaults),
+                "signature": [list(x) if isinstance(x, tuple) else x for x in self.signature]}
 
     @classmethod
     def from_dict(cls, d):
@@ -135,13 +144,45 @@ class Setup:
                     for t in d.get("tolerances", [])],
                    [Group(**g) for g in d.get("groups", [])],
                    d.get("criterion", "rms_opd"), d.get("script", ""),
-                   d.get("compensator", "focus"))
+                   d.get("compensator", "focus"), dict(DEFAULTS, **(d.get("defaults") or {})),
+                   tuple(tuple(x) if isinstance(x, list) else x
+                         for x in d.get("signature", ())))
 
 
 # --------------------------------------------------------------------------- the design
 
 def _objects(problem, params):
     return [o for o in OB.objects(problem.system, params["s"]) if o.kind != "break"]
+
+
+def signature(problem, params):
+    """The design structure a setup refers to: surface count and the objects (kind,
+    first surface, last surface).  A setup made for another structure is stale."""
+    return (len(problem.system.surfaces),) + tuple(
+        (o.kind, o.first, o.last) for o in _objects(problem, params))
+
+
+def targets(problem, params, kind, groups=()):
+    """[(label, target)] a tolerance of `kind` can act on."""
+    S = problem.system.surfaces
+    out = []
+    comp = compensator_surface(problem, params)
+    for o in _objects(problem, params):
+        n = object_name(o)
+        if kind == "radius" and o.kind in ("lens", "mirror"):
+            out += [(target_label(Tolerance("radius", (i,), 1.0), problem, params), (i,))
+                    for i in o.surfaces if S[i].interact != "none"]
+        elif kind in ("thickness", "wedge") and o.kind == "lens":
+            out += [(target_label(Tolerance(kind, (i,), 1.0), problem, params), (i,))
+                    for i in range(o.first, o.last)]
+        elif kind == "spacing" and o.kind != "image":
+            lab = f"{n} gap after" + (" (image distance)" if o.gap_surface == comp else "")
+            out.append((lab, (o.gap_surface,)))
+        elif kind in ("decenter", "tilt") and o.kind in ("lens", "mirror", "screen"):
+            out.append((n, ("object", o.first)))
+    if kind in ("decenter", "tilt"):
+        out += [(f"group {g.name}", ("group", g.name)) for g in groups]
+    return out
 
 
 def object_name(o):
@@ -190,7 +231,8 @@ def target_label(tol: Tolerance, problem, params, setup: Setup = None):
             return f"{name} R{i - o.first + 1}"
         return f"{name} R"
     if tol.kind == "thickness":
-        return f"{name} t{i - o.first + 1}" if o.last - o.first > 1 else f"{name} t"
+        return f"{name} thickness {i - o.first + 1}" if o.last - o.first > 1 else \
+            f"{name} thickness"
     if tol.kind == "wedge":
         return f"{name} piece {i - o.first + 1}" if o.last - o.first > 1 else name
     if tol.kind == "spacing":
@@ -235,7 +277,8 @@ def default_setup(problem, params, spec=None, groups=(), defaults=None, compensa
     for g in groups:
         out.append(Tolerance("decenter", ("group", g.name), D["group_decenter"], "mm"))
         out.append(Tolerance("tilt", ("group", g.name), D["group_tilt"], "arcmin"))
-    return Setup(out, list(groups), criterion, "", compensator)
+    return Setup(out, list(groups), criterion, "", compensator, D,
+                 signature(problem, params))
 
 
 # --------------------------------------------------------------------------- the model
@@ -467,10 +510,10 @@ def cases(model: Model, setup: Setup, problem, params, sd=None):
                     dc = v * FRINGE_WL * 1e-3 / h**2
                     if t.unit == "%":  # a flat surface: no percentage of an infinite R
                         continue
-                out.append(Case(k, f"{name} {t.kind}", sign, "", ((model.new[i], "c", dc),), v))
+                out.append(Case(k, name, sign, "", ((model.new[i], "c", dc),), v))
             elif t.kind in ("thickness", "spacing"):
                 i = t.target[0]
-                out.append(Case(k, f"{name} {t.kind}", sign, "", ((model.new[i], "t", v),), v))
+                out.append(Case(k, name, sign, "", ((model.new[i], "t", v),), v))
             elif t.kind in ("decenter", "tilt"):
                 pose = model.E[t.target[1]] if t.target[0] == "object" else model.G[t.target[1]]
                 for ax in ("x", "y"):

@@ -411,6 +411,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addAction("&Snap model glasses to the catalog", self.snap_selected)
         m.addAction("&Per-wavelength focus (one image plane per wavelength)",
                     self.per_wavelength_selected)
+        m.addSeparator()
+        a = m.addAction("&Tolerancing…", self.open_tolerancing)
+        a.setShortcut("Ctrl+T")
         m = self.menuBar().addMenu("&Help")
         m.addAction("&About", self.about)
 
@@ -1135,6 +1138,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.objecteditor.show_design(d)
         self.meriteditor.show_design(d)
         self.imagesim.show_design(d)
+        tw = getattr(self, "tolerancing", None)
+        if tw is not None and not tw.isHidden() and isinstance(d, R.EngineDesign):
+            tw.show_design(d)
+
+    def open_tolerancing(self):
+        """The tolerancing window, for the selected design (a phase-first design is
+        converted into a surface design first)."""
+        d = self._engine_selected()
+        if d is None:
+            return
+        from .tolerancing import ToleranceWindow
+
+        if getattr(self, "tolerancing", None) is None:
+            self.tolerancing = ToleranceWindow(self)
+            self.tolerancing.setWindowFlag(Qt.Window, True)
+        self.tolerancing.show_design(d)
+        self.tolerancing.show()
+        self.tolerancing.raise_()
+        self.tolerancing.activateWindow()
 
     # ------------------------------------------------------------------ image analysis
     def _sync_fields(self, d):

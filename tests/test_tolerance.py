@@ -63,7 +63,7 @@ def test_defaults_and_the_toleranced_model_is_the_nominal_design():
     w = next(t for t in setup.tolerances if t.kind == "wedge")
     assert (r.value, r.unit) == (0.1, "%") and (w.value, w.unit) == (0.025, "mm ETD")
     assert [T.target_label(t, prob, P) for t in setup.tolerances[:3]] == \
-        ["L1 R1", "L1 R2", "L1 t"]
+        ["L1 R1", "L1 R2", "L1 thickness"]
     m = T.build(prob, P, SPEC, setup)
     # breaks around 3 elements, 3 wedged rear surfaces and one group: 2 x 7 more surfaces
     assert len(m.problem.system.surfaces) == len(prob.system.surfaces) + 14
@@ -93,7 +93,7 @@ def test_perturbations_equal_the_same_errors_built_by_hand():
     assert w.deltas[0][2] == pytest.approx(a)
     assert value(w) == pytest.approx(rms(*cooke(wedge=a)), rel=1e-9)
     # radius 0.1 %: R1 of L1 (c / 1.001)
-    r = cs[("L1 R1 radius", 1)]
+    r = cs[("L1 R1", 1)]
     Q = {"s": [dict(p) for p in P["s"]], "mc": P["mc"]}
     Q["s"][0]["c"] = P["s"][0]["c"] / 1.001
     assert value(r) == pytest.approx(rms(prob, Q), rel=1e-9)
@@ -191,3 +191,68 @@ def test_spot_merit_and_script_criteria():
     assert sc.higher_is_better and 0.0 < sc.nominal <= 1.0
     assert sc.estimate() <= sc.nominal
     assert "mtf_mean" in T.builtin_scripts()
+
+
+def test_tolerancing_window(tmp_path):
+    """The window: defaults in the table, a sub-assembly with its rows, edits stored
+    with the design (and saved), a background run, the chart; opened from the main
+    window's Design menu."""
+    pytest.importorskip("PySide6")
+    import os
+    import time
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+    from PySide6.QtCore import Qt
+
+    from novaoptics.gui import runner as R
+    from novaoptics.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    prob, P = cooke()
+    d = R.evaluate_engine(R.EngineDesign("cooke", prob, P, SPEC))
+    main = MainWindow()
+    main.add_design(d)
+    main.open_tolerancing()
+    w = main.tolerancing
+    assert not w.isHidden() and w.title.text() == "cooke"
+    n0 = len(T.default_setup(prob, P, SPEC).tolerances)
+    assert w.table.rowCount() == n0
+    assert w.table.item(0, 1).text() == "L1 R1" and w.table.item(0, 3).text() == "0.1"
+    w.add_group()
+    assert w.groups.rowCount() == 1 and w.table.rowCount() == n0 + 2
+    assert w.table.item(n0, 1).text() == "group G1"
+    # keep three tolerances: L2 decenter (edited to 0.05 mm), L3 thickness, the group tilt
+    keep = {("decenter", ("object", 3)), ("thickness", (5,)), ("tilt", ("group", "G1"))}
+    for r, t in enumerate(list(w.setup.tolerances)):
+        if (t.kind, t.target) not in keep:
+            w.table.item(r, 0).setCheckState(Qt.Unchecked)
+        elif t.kind == "decenter":
+            w.table.item(r, 3).setText("0.05")
+    on = [t for t in w.setup.tolerances if t.enabled]
+    assert len(on) == 3 and next(t for t in on if t.kind == "decenter").value == 0.05
+    assert d.tolerancing["groups"][0]["name"] == "G1"  # stored with the design
+    path = tmp_path / "designs.json"
+    R.save([d], path)
+    d2 = R.load(path)[0]
+    assert T.Setup.from_dict(d2.tolerancing).tolerances == w.setup.tolerances
+    w.run()
+    t0 = time.time()
+    while w.running and time.time() - t0 < 600:
+        app.processEvents()
+        time.sleep(0.05)
+    assert not w.running and w.result is not None, w.report.toPlainText()
+    assert len(w.result.cases) == 4 + 2 + 4
+    assert "RSS change" in w.report.toPlainText()
+    ax = w.figure.axes[0]
+    assert len(ax.patches) == 2 * len(w.result.operands())
+    r = next(r for r, t in enumerate(w.setup.tolerances) if t.kind == "thickness" and t.enabled)
+    assert w.table.item(r, 6).text() and w.table.item(r, 7).text()
+    # a structural change: the saved setup no longer fits, the defaults come back
+    d3 = R.EngineDesign("other", *cooke(pose=(0, 0, 0, 0))[:2], SPEC,
+                        tolerancing=d.tolerancing)
+    w.show_design(d3)
+    assert not w.setup.groups and "back to the defaults" in w.status.text()
+    w.close()
+    main.close()
+    app.processEvents()
