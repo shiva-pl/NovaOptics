@@ -191,13 +191,14 @@ screen, mirror, stop, break, dummy and image.
   run at start-up).
 
 **Tolerancing** (`engine/tolerance.py`; README *Tolerancing*)
-- `Setup(tolerances, groups, criterion, script, compensator, defaults, signature)`;
+- `Setup(tolerances, groups, criterion, script, compensator, defaults, signature,
+  compensators, negligible)`;
   `Tolerance(kind, target, value, unit, datum, enabled)`; `Group(name, first, last)`
   (first surfaces of objects). Targets are *design* surface indices: (i,) for radius /
   thickness / spacing / wedge (the piece's first surface), ("object", first) or
   ("group", name) for decenter / tilt. `targets(kind)` lists what a kind can act on.
 - `default_setup` (values in `DEFAULTS`): radius 0.1 % (flats 1 fringe), thickness
-  0.1 mm, spacing 0.05 mm (not the image distance with focus compensation), element
+  0.1 mm, spacing 0.05 mm (not the primary compensator's gap, `primary_gap`), element
   decenter 0.025 mm and tilt 1′, wedge 0.025 mm ETD, datum rim + surface 1; groups
   0.025 mm / 1′. Solved parameters (pickup targets) are skipped.
 - `build` → `Model`: a copy with hidden pose (cb 2) / return (cb 3) pairs nested
@@ -213,20 +214,39 @@ screen, mirror, stop, break, dummy and image.
   key). "axis" wedge = element tilt about the middle of the piece: tx plus
   dy = z sin α (ty with dx = −z sin α).
 - `evaluate_deltas(model, rows)` builds the dense change matrix over the touched keys,
-  compiles `_batch_fn` once per (criterion, compensator, keys) via `merit.compiled`,
-  and runs `CHUNK` = 16 rows per call (padded, so one program), with progress and
-  cancel between chunks. `_refocus`: `lax.scan` over `STEPS` of a vmapped 3-point
-  parabola on criterion², keeping the best point evaluated.
+  compiles `_batch_fn` once per (criterion, compensator variables, keys) via
+  `merit.compiled`, and runs `CHUNK` = 16 rows per call (padded, so one program), with
+  progress and cancel between chunks.
+- Compensators: `Setup.compensator` is "none" | "focus" | "gap:<surface>"
+  (`primary_choices`, `primary_gap`); `Setup.compensators` holds
+  `Compensator(kind gap|decenter|tilt, target, limit, enabled)` (`comp_targets`,
+  `comp_label`); `all_compensators` puts the primary gap first. `Model.cvars`: (model
+  surface, key, scale, limit, label, unit) per unknown: a gap's `t`, or the E/G pose's
+  dx/dy (decenter) or ty/tx (tilt, scale 1/60 so the unknown is in arcmin).
+  `_compensate`: `ITERS` = 6 damped Gauss–Newton steps in a `lax.scan`, Jacobian by
+  `jax.jacfwd(has_aux=True)` of the criterion's residual vector (`_crit` → value,
+  residual, failed rays; the residual's sum of squares is the criterion's mean
+  square), λ ÷3 on success and ×4 with a half step back to the best on failure,
+  clipped at the limits; returns the best point evaluated.
+- Exclusion: `Surface.toleranced` (compare=False, so no recompilation) on an
+  object's first surface; `objects.set_toleranced` / `toleranced`. `skip_reason`
+  leaves out the tolerances of excluded objects and the spacing of a compensator gap;
+  they land in `Sensitivity.skipped`.
 - Criteria: `_quality` (RMS OPD and spot per configuration like `rms_wfe` /
   `evaluate_engine`, field-weighted, failed-ray count), `_merit_fn` (jittable
   `meritfn.merit_value`, or the RMS of `merit.residuals`), scripts (`load_script`,
   `Evaluation` helpers, built-ins in `engine/tolscripts/`).
-- `Sensitivity`: `operands()` per tolerance and axis, `ranked`, `rss`, `estimate`,
+- `Sensitivity`: `operands(relative)` per tolerance and axis (`scale` = 100 /
+  |nominal| for %), `ranked`, `negligible(threshold)`, `comp_ranges`, `rss`, `estimate`,
   `worst_case`, `report`. Plot: `engine/plots.draw_sensitivity`.
 - GUI: `gui/tolerancing.py` `ToleranceWindow` (Design › Tolerancing…, Ctrl+T;
   `MainWindow.open_tolerancing`; follows the selected surface design while visible).
   The setup is stored as `EngineDesign.tolerancing` (saved in JSON); a stale
-  `signature` (surface count and objects) brings back the defaults.
+  `signature` (surface count and objects) brings back the defaults, while the same
+  signature keeps the last run (`show_design` after an edit such as an exclusion).
+  `CompensatorDialog` edits the extra compensators; relative check box, negligible
+  spin box and *Disable negligible*. The object list (`gui/objects.py`) has a
+  `TOL_COLUMN` check box per object.
 
 **Layout drawings:** glasses are shaded by name (`plot.GlassShades`, palette
 `GLASS_SHADES`, legend from `ax.glass_shades`); `plot.scale_bar` puts a 1/2/5 × 10ⁿ mm
@@ -363,7 +383,7 @@ priority:
      tolerance: uniform, normal, end-point), statistics and a cumulative plot.
    - Surface irregularity as Zernike phase added on a surface (a phase term or an
      extra Zernike sag set the model can perturb).
-   - Inverse sensitivity, index / Abbe tolerances, compensators other than focus,
+   - Inverse sensitivity, index / Abbe tolerances, radius / glass compensators,
      a tilt pivot choice.
 2. **Stale docstrings** (§3).
 3. **Finite objects, next steps:** angle fields with a finite object, the object
@@ -554,16 +574,20 @@ The rule for new operands is in README *Merit functions*.
     for an assembly error).
   - Element tolerances act in the element's own frame (inside its placement). Groups
     act outside, and can't contain a turn.
-  - Refocus is a parabolic line search, not jax.grad of grad. The chief-ray aiming
-    `custom_jvp` makes second derivatives fragile, and criterion² is nearly quadratic
-    in focus. A scan over a vmapped 3-point step keeps the compiled program small:
-    7 unrolled evaluations took 77 s to compile, against 17 s now.
+  - Compensators are solved by damped Gauss–Newton on the criterion's residual
+    vector with forward-mode Jacobians (first derivatives only: the chief-ray aiming
+    `custom_jvp` makes second derivatives fragile), in a `lax.scan` so the program
+    stays small. It replaced a parabolic line search on criterion² (one unknown
+    only, no limits), which gave the same Cooke results. Unrolling the steps was
+    rejected: 77 s to compile.
   - Wedge datums: rim + surface 1 / rim + surface 2 (the other surface tilted about
     its vertex by ETD / D), or optical axis (the lens tilts about the middle of the
     glass in its seat).
-  - The user's wedge default "0.025 um of ETD" was taken as 0.025 mm (25 µm). 25 nm
-    of ETD is beyond any centering process. It is `DEFAULTS["wedge"]`, editable in
-    the window.
+  - The user's wedge default "0.025 um of ETD" was taken as 0.025 mm (25 µm); the
+    user confirmed it. It is `DEFAULTS["wedge"]`, editable in the window.
+  - Exclusion is a flag on the object's first surface rather than a list in the
+    setup, so it follows the object through structural edits and is set where the
+    objects are edited (the user asked for a check box in the layout).
 - **RS PSF:** a numpy fallback for the FastRSPolar extension (they agree to 1e-12), so
   the extension is optional. Images are synthesized from angular harmonics, which
   replaced the slow Pol2Cart remapping.

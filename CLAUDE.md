@@ -104,6 +104,9 @@ Patterns that hold across the engine:
     share one compiled program and run vmapped.
   - Tolerance targets are design surface indices, and the setup is stored per design
     (`EngineDesign.tolerancing`).
+  - Compensators (any gap, element / group decenter and tilt) are re-solved per case
+    by damped Gauss–Newton inside the compiled batch. Objects are excluded with
+    `Surface.toleranced` (compare=False).
 - **GUI split.**
   - `gui/runner.py` is Qt-free: run jobs, design statistics (`evaluate_engine`), JSON
     save/load. Put logic there or in the engine; `gui/app.py` and the editors only

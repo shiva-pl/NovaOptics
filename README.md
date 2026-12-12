@@ -1004,13 +1004,13 @@ r = imagesim.simulate(params, system, spec, "mandelbrot", fpa=(480, 640), pixel_
 ## Tolerancing
 
 `engine/tolerance.py` runs a sensitivity analysis of a surface design. A `Setup` lists
-the tolerances, the sub-assemblies they may move, the criterion and the compensator.
+the tolerances, the sub-assemblies they may move, the criterion and the compensators.
 
 | tolerance | acts on | unit | default |
 |---|---|---|---|
 | radius | a surface | % of R, or power fringes at 632.8 nm over its semi-diameter (flat surfaces: fringes) | 0.1 % (flats: 1 fringe) |
 | thickness | a glass piece of a lens | mm | 0.1 mm |
-| spacing | the gap after an object (not the image distance when focus is compensated) | mm | 0.05 mm |
+| spacing | the gap after an object (not the gap that is the primary compensator) | mm | 0.05 mm |
 | decenter | an element or a sub-assembly, in x and in y | mm | 0.025 mm |
 | tilt | an element or a sub-assembly, about x and about y, about its first vertex | arcmin | 1′ |
 | wedge | a glass piece: edge-thickness difference over the lens diameter, or the angle | mm ETD or arcmin | 0.025 mm ETD |
@@ -1025,6 +1025,12 @@ Centration needs a datum, which decides what the wedge does in the barrel:
 
 A **sub-assembly** is a run of elements decentered and tilted as one (about its first
 vertex). It must not contain a fold: its return would undo the turn.
+
+An object can be **left out of tolerancing**: untick its *tolerance* box in the object
+list under the layout (`objects.set_toleranced`; the flag is saved with the design
+and doesn't change the compiled program). Its tolerances stay in the setup but are not
+evaluated; the report lists them as not evaluated and the window greys them out.
+Sub-assemblies that contain it still move as one.
 
 **How it works.** Perturbations are parameters, never structure. The design is copied
 once into a *toleranced model*: every element, sub-assembly and wedged surface with a
@@ -1051,10 +1057,15 @@ Monte Carlo run will need.
   `mtf_mean` (in `engine/tolscripts/`, a template) averages the diffraction MTF at
   30 cycles/mm over the fields.
 
-The **compensator** "back focus" refocuses every case, and the nominal design, on the
-image distance. It runs three parabolic steps (0.05, 0.005, 0.0005 mm) on the
-criterion squared, as one `lax.scan` over a vmapped three-point evaluation. A script
-criterion is refocused on the RMS wavefront.
+**Compensators** are re-optimized for every case and for the nominal design, so a
+change is measured against the best nominal. The *primary* compensator is any gap
+between objects (`Setup.compensator`: "focus" for the image distance, the default,
+"gap:<surface>" for another one, or "none"). More compensators (`Setup.compensators`,
+`Compensator(kind, target, limit)`) can be other gaps, or the decenter or the tilt of
+an element or a sub-assembly, each in x and y; `limit` bounds the change (0: none).
+They are solved together by six damped Gauss–Newton steps on the criterion's residuals
+(Jacobian by forward differentiation, one `lax.scan`), keeping the best point evaluated
+and clipping at the limits. A script criterion is compensated on the RMS wavefront.
 
 The result (`Sensitivity`) holds:
 
@@ -1063,19 +1074,25 @@ The result (`Sensitivity`) holds:
 * `rss()` and `estimate()`, nominal ± the root-sum-square of the per-operand
   degradations;
 * `worst_case()`, every degradation added;
+* relative changes: `operands(relative=True)` in % of the nominal (`scale`);
+* `negligible(threshold)`: the tolerances whose every change stays below `threshold` %
+  of the nominal (`Setup.negligible`, 0.1 % by default);
+* `comp_ranges()`: the range of every compensator over the cases;
 * `report()`, as text.
 
 A Cooke triplet (f/6, ±10°, F/d/C) with the default tolerances and a sub-assembly of
-L1 + L2 gives 68 cases in about 15 s, compilation included (0.2 s once compiled):
+L1 + L2 gives 68 cases in about 25 s, compilation included (0.2 s once compiled):
 
 ```
-nominal 0.148 waves
-  L2 wedge y        ±0.025 mm ETD   +0.1822 / +0.06178
-  L2 wedge x        ±0.025 mm ETD   +0.1238 / +0.1238
-  L3 wedge y        ±0.025 mm ETD   +0.09365 / +0.02057
-  L2 decenter y     ±0.025 mm       -0.01173 / +0.06501
+nominal 0.148011 waves
+  L2 wedge y       ±0.025 mm ETD   +0.1822 / +0.06178   (+123 % / +41.7 %)
+  L2 wedge x       ±0.025 mm ETD   +0.1238 / +0.1238   (+83.7 % / +83.7 %)
+  L3 wedge y       ±0.025 mm ETD   +0.09365 / +0.02057   (+63.3 % / +13.9 %)
+  L2 decenter y    ±0.025 mm       -0.01173 / +0.06501   (-7.93 % / +43.9 %)
   ...
-RSS change 0.2677 waves: estimated 0.4157 waves (worst case 0.9526 waves)
+RSS change 0.2677 waves: estimated 0.415714 waves (worst case 0.952562 waves)
+compensator back focus (image distance): nominal +0.00734 mm, cases -0.234 .. +0.2497 mm
+negligible (below 0.1 % of nominal): L2 R2 radius
 ```
 
 As expected for a Cooke triplet, the centration of the strong negative middle lens
@@ -1100,16 +1117,20 @@ design. It holds:
 * the tolerance table: on/off, value, unit, wedge datum, and after a run the change at
   + and −. *Add…* takes a kind and what it acts on, and *Defaults…* edits the default
   values and can reset every row to them;
-* the criterion (and script) and the compensator;
+* the criterion (and script); the primary compensator, chosen from a list of the
+  gaps; *More…* opens the compensator dialog (kind, what it acts on, limit, on/off);
 * *Run sensitivity*, a background run with progress and *Stop*;
-* a bar chart of the N most sensitive tolerances, and the text report.
+* a bar chart of the N most sensitive tolerances, and the text report;
+* *relative change*: the table and the chart in % of the nominal;
+* *negligible below* (0.1 %): the changes under it are greyed out, and *Disable
+  negligible* switches those tolerances off for the next runs.
 
 The setup is saved with the design. When the design's structure changes, the window
 returns to the defaults.
 
 Not yet: Monte Carlo runs, inverse sensitivity (tolerances from an allowed
 degradation), surface irregularity (Zernike phase on a surface), index and Abbe
-tolerances, compensators other than focus.
+tolerances, radius or glass compensators.
 
 ![tolerancing window](docs/gui_tolerancing.png)
 

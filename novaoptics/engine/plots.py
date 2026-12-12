@@ -507,9 +507,10 @@ def draw_sensitivity(ax, result, n=15, relative=False):
     better = "higher is better" if result.higher_is_better else "lower is better"
     ax.set_xlabel(f"change{u} ({better})", fontsize=8, color=INK)
     un = f" {result.unit}" if result.unit else ""
-    rss = f"{result.estimate():.4g}{un}, worst case {result.worst_case():.4g}{un}"
+    rss = f"{result.estimate():.4g}{un}"
     if relative:
         rss += f" ({(result.estimate() - result.nominal) * result.scale:+.3g} %)"
+    rss += f"\nworst case {result.worst_case():.4g}{un}"
     ax.set_title(f"{result.criterion}: nominal {result.nominal:.4g}{un}\nRSS estimate {rss}",
                  fontsize=8.5, color=INK, loc="left")
     ax.legend(loc="best", frameon=False, fontsize=7.5, labelcolor=INK)
