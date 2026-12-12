@@ -1,0 +1,193 @@
+"""Tolerancing: the toleranced model is the nominal design, every perturbation equals the
+same error built by hand, folds stay put, compensator, criteria, sensitivity report."""
+
+import dataclasses
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from novaoptics.engine import Builder, Spec
+from novaoptics.engine import merit as EM
+from novaoptics.engine import tolerance as T
+from novaoptics.engine.trace import bundle
+
+VIS = (0.4861327, 0.5875618, 0.6562725)
+SPEC = Spec(epd=8.0, fields=((0.0, 0.0), (0.0, 7.0), (0.0, 10.0)), wavelengths=VIS,
+            wl_weights=(1.0, 1.0, 1.0))
+
+
+def cooke(pose=None, wedge=None, gap=38.8107):
+    """A Cooke triplet (f/6); pose: (dx, dy, tx, ty) of L2 with native pose / return
+    breaks; wedge: tilt tx [deg] of L2's rear surface about its vertex."""
+    b = Builder()
+    b.add(c=0.048007, t=8.0001, material="model", nd=1.883, vd=40.76)
+    b.add(c=0.019256, t=2.3207)
+    b.stop(t=0.2368)
+    if pose is not None:
+        k = b.pose(dx=pose[0], dy=pose[1], tx=pose[2], ty=pose[3])
+    b.add(c=-0.019118, t=1.9997, material="model", nd=1.8467, vd=23.78)
+    if wedge is not None:
+        w = b.pose(tx=wedge)
+    b.add(c=0.047564, t=0.0 if pose is not None else 3.6190)
+    if wedge is not None:
+        b.ret(w)
+    if pose is not None:
+        b.ret(k, t=3.6190)
+    b.add(c=0.017153, t=2.6670, material="model", nd=1.883, vd=40.76)
+    b.add(c=-0.030932, t=gap)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    return prob, EM.make_params(prm, prob)
+
+
+def rms(prob, P, spec=SPEC):
+    return float(T._quality(P, prob, spec)[0])
+
+
+def only(setup, kind, target):
+    return dataclasses.replace(setup, tolerances=[t for t in setup.tolerances
+                                                  if t.kind == kind and t.target == target])
+
+
+def test_defaults_and_the_toleranced_model_is_the_nominal_design():
+    prob, P = cooke()
+    g = T.Group("rear", 3, 5)
+    setup = T.default_setup(prob, P, SPEC, groups=[g])
+    kinds = [(t.kind, t.target) for t in setup.tolerances]
+    assert ("radius", (0,)) in kinds and ("thickness", (0,)) in kinds
+    assert ("spacing", (6,)) not in kinds  # the image distance is the compensator
+    assert ("wedge", (3,)) in kinds and ("decenter", ("group", "rear")) in kinds
+    r = next(t for t in setup.tolerances if t.kind == "radius")
+    w = next(t for t in setup.tolerances if t.kind == "wedge")
+    assert (r.value, r.unit) == (0.1, "%") and (w.value, w.unit) == (0.025, "mm ETD")
+    assert [T.target_label(t, prob, P) for t in setup.tolerances[:3]] == \
+        ["L1 R1", "L1 R2", "L1 t"]
+    m = T.build(prob, P, SPEC, setup)
+    # breaks around 3 elements, 3 wedged rear surfaces and one group: 2 x 7 more surfaces
+    assert len(m.problem.system.surfaces) == len(prob.system.surfaces) + 14
+    assert rms(m.problem, m.params) == pytest.approx(rms(prob, P), abs=1e-12)
+    s2 = T.Setup.from_dict(setup.to_dict())
+    assert s2.tolerances == setup.tolerances and s2.groups == setup.groups
+
+
+def test_perturbations_equal_the_same_errors_built_by_hand():
+    prob, P = cooke()
+    setup = dataclasses.replace(T.default_setup(prob, P, SPEC), compensator="none")
+    m = T.build(prob, P, SPEC, setup)
+    cs = {(c.label, c.sign): c for c in T.cases(m, setup, prob, P)}
+
+    def value(case):
+        return rms(m.problem, T.perturbed_params(m, case.deltas))
+
+    # element decenter and tilt: as the object's own placement breaks
+    d = cs[("L2 decenter y", 1)]
+    assert value(d) == pytest.approx(rms(*cooke(pose=(0, 0.025, 0, 0))), rel=1e-9)
+    t = cs[("L2 tilt x", -1)]  # about y, -1 arcmin
+    assert value(t) == pytest.approx(rms(*cooke(pose=(0, 0, 0, -1 / 60))), rel=1e-6)
+    # wedge (rim + surface 1): the rear surface tilted about its vertex by ETD / D
+    w = cs[("L2 wedge y", 1)]
+    sd = T.semi_diameters(prob, P, SPEC)
+    a = np.rad2deg(np.arctan2(0.025, 2 * max(sd[3], sd[4])))
+    assert w.deltas[0][2] == pytest.approx(a)
+    assert value(w) == pytest.approx(rms(*cooke(wedge=a)), rel=1e-9)
+    # radius 0.1 %: R1 of L1 (c / 1.001)
+    r = cs[("L1 R1 radius", 1)]
+    Q = {"s": [dict(p) for p in P["s"]], "mc": P["mc"]}
+    Q["s"][0]["c"] = P["s"][0]["c"] / 1.001
+    assert value(r) == pytest.approx(rms(prob, Q), rel=1e-9)
+
+
+def test_axis_datum_tilts_the_lens_about_its_middle():
+    from novaoptics.engine.system import frames
+
+    prob, P = cooke()
+    t = T.Tolerance("wedge", (3,), 2.0, "arcmin", datum="axis")
+    setup = T.Setup([t], compensator="none")
+    m = T.build(prob, P, SPEC, setup)
+    c = next(c for c in T.cases(m, setup, prob, P) if c.axis == "y" and c.sign == 1)
+    F0 = frames(m.params["s"], m.problem.system)
+    F1 = frames(T.perturbed_params(m, c.deltas)["s"], m.problem.system)
+    i = m.new[3]
+    mid = lambda F: np.asarray(F[i][0]) + np.asarray(F[i][1])[:, 2] * 0.5 * 1.9997
+    assert np.linalg.norm(mid(F1) - mid(F0)) < 1e-6  # the pivot stays (to second order)
+    assert np.linalg.norm(np.asarray(F1[i][0]) - np.asarray(F0[i][0])) > 1e-4
+
+
+def fold_system():
+    b = Builder()
+    b.stop(t=2.0)
+    b.add(c=1 / 51.68, t=4.0, material="N-BK7")
+    b.add(c=0.0, t=20.0)
+    k = b.pose(tx=45.0)
+    b.mirror(c=0.0)
+    b.fold(k, t=28.0)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    spec = Spec(epd=5.0, fields=((0.0, 0.0),), wavelengths=(0.5875618,), wl_weights=(1.0,))
+    return prob, EM.make_params(prm, prob), spec
+
+
+def test_a_tilted_fold_mirror_deviates_the_beam():
+    prob, P, spec = fold_system()
+    mirror = next(o for o in T._objects(prob, P) if o.kind == "mirror")
+    setup = T.Setup([T.Tolerance("tilt", ("object", mirror.first), 1.0)], compensator="none")
+    m = T.build(prob, P, spec, setup)
+    assert not any(s.cb_order == 5 for s in m.problem.system.surfaces if s.shape == "cb")
+    c = next(c for c in T.cases(m, setup, prob, P) if c.axis == "y" and c.sign == 1)
+    px = py = jnp.zeros(1)
+
+    def chief(p):
+        return np.asarray(bundle(p["s"], m.problem.system, spec, (0.0, 0.0), 0.5875618,
+                                 px, py)["chief_img"])
+
+    shift = np.linalg.norm(chief(T.perturbed_params(m, c.deltas)) - chief(m.params))
+    assert shift == pytest.approx(2 * np.deg2rad(1 / 60) * 28.0, rel=1e-3)
+    # a sub-assembly across the fold cannot move as one
+    o = T._objects(prob, P)
+    g = T.Group("bad", o[1].first, mirror.first)
+    with pytest.raises(ValueError, match="turns the beam"):
+        T.build(prob, P, spec, T.Setup([T.Tolerance("decenter", ("group", "bad"), 0.01)], [g]))
+
+
+def test_focus_compensator_and_sensitivity_report():
+    prob, P = cooke()
+    setup = T.Setup([T.Tolerance("thickness", (5,), 0.1),
+                     T.Tolerance("decenter", ("object", 3), 0.025)], [], "rms_opd")
+    r = T.sensitivity(prob, P, SPEC, setup)
+    assert len(r.cases) == 2 + 4
+    # refocused: the nominal design is at its best focus
+    m = T.build(prob, P, SPEC, setup)
+    best = r.nominal
+    for x in (-0.002, 0.002):
+        assert rms(m.problem, T.perturbed_params(m, (), r.nominal_comp + x)) >= best - 1e-9
+    # a thicker L3 moves the focus: the compensator follows it
+    th = [c for c in r.cases if c.label.endswith("thickness")]
+    xs = {c.sign: x for c, x in zip(r.cases, r.comp) if c in th}
+    a, b = xs[1] - r.nominal_comp, xs[-1] - r.nominal_comp
+    assert a * b < 0 and min(abs(a), abs(b)) > 1e-3
+    ops = r.ranked()
+    assert ops[0][5] >= ops[-1][5]
+    assert r.estimate() == pytest.approx(r.nominal + r.rss())
+    assert r.worst_case() >= r.estimate()
+    assert "RSS change" in r.report()
+    # without the compensator, a thickness change hurts more
+    r0 = T.sensitivity(prob, P, SPEC, dataclasses.replace(setup, compensator="none"))
+    assert np.max(r0.values[:2]) > np.max(r.values[:2])
+
+
+def test_spot_merit_and_script_criteria():
+    prob, P = cooke()
+    setup = T.Setup([T.Tolerance("tilt", ("object", 0), 2.0)], [], "rms_spot")
+    spot = T.sensitivity(prob, P, SPEC, setup)
+    assert spot.unit == "µm" and 1.0 < spot.nominal < 50.0
+    mf = T.sensitivity(prob, P, SPEC, dataclasses.replace(setup, criterion="merit"))
+    assert mf.nominal > 0 and np.all(np.isfinite(mf.values))
+    sc = T.sensitivity(prob, P, Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.5875618,),
+                                     wl_weights=(1.0,)),
+                       dataclasses.replace(setup, criterion="script", script="mtf_mean"))
+    assert sc.higher_is_better and 0.0 < sc.nominal <= 1.0
+    assert sc.estimate() <= sc.nominal
+    assert "mtf_mean" in T.builtin_scripts()
