@@ -17,6 +17,10 @@ import jax.numpy as jnp
 from .. import glass as G
 
 _REGISTRY: dict = {}  # name -> (formula, coefficients)
+# name -> (wavelengths [um], absorption coefficient alpha [1/mm]) from the catalog's
+# internal transmittance (AGF IT lines): tau = exp(-alpha L) over a path L [mm]
+_ABSORPTION: dict = {}
+TAU_FLOOR = 1e-6  # an IT value of 0: opaque, alpha = -ln(TAU_FLOOR) / thickness
 DEFAULT_AGF = Path(__file__).resolve().parents[2] / "schott2025.AGF"
 AIR = ("air", "", "vacuum")
 
@@ -38,9 +42,18 @@ def register(glasses, override=False):
     """Register catalog.Glass objects (e.g. from catalog.read_agf) by name.  A name that
     is already registered keeps its earlier definition unless `override` (as lens design
     programs search their catalogs in order)."""
+    import numpy as np
+
     for g in glasses:
         if override or g.name not in _REGISTRY:
             _REGISTRY[g.name] = (g.formula, tuple(float(c) for c in g.coef))
+            it = getattr(g, "it", None)
+            if it:
+                a = np.array(sorted(it), float)
+                tau = np.clip(a[:, 1], TAU_FLOOR, 1.0)
+                _ABSORPTION[g.name] = (a[:, 0], -np.log(tau) / a[:, 2])
+            else:
+                _ABSORPTION.pop(g.name, None)
 
 
 def user_catalogs():
@@ -112,6 +125,34 @@ def disp(name):
     if formula not in FORMULAS:
         raise NotImplementedError(f"AGF dispersion formula {formula} ({name}) is not supported")
     return np.array([float(formula), *(list(c[:N_COEF]) + [0.0] * (N_COEF - len(c[:N_COEF])))])
+
+
+def absorption(name, wl_um):
+    """Bulk absorption coefficient alpha [1/mm] of a medium at wl_um (numpy, host
+    side): from a catalog glass's internal transmittance data (interpolated linearly,
+    constant beyond the table), 0 for air, model glasses and glasses without data."""
+    import numpy as np
+
+    if name in AIR or name == "model":
+        return 0.0
+    try:
+        key = resolve_name(name)
+    except KeyError:
+        return 0.0
+    t = _ABSORPTION.get(key)
+    if t is None:
+        return 0.0
+    return float(np.interp(float(wl_um), t[0], t[1]))
+
+
+def has_absorption(name):
+    """True when the catalog has internal transmittance data for this glass."""
+    if name in AIR or name == "model":
+        return False
+    try:
+        return resolve_name(name) in _ABSORPTION
+    except KeyError:
+        return False
 
 
 def kind(name):

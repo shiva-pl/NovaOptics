@@ -73,6 +73,10 @@ class Design:
     catalog: str | None = None
     snaps: list = field(default_factory=list)  # the pipeline path, for scrubbing
     perf: dict = field(default_factory=dict)  # filled by `evaluate`
+    # system-wide settings: the detector (engine.detector.Detector.to_dict()) and the
+    # polarization setup (engine.polarization.Setup.to_dict()); None: the defaults
+    detector: dict = None
+    polarization: dict = None
 
     @property
     def prescription(self) -> str:
@@ -247,7 +251,22 @@ def to_json(d: Design) -> dict:
         "layout": layout_dict(lay),
         "params": {k: v.tolist() for k, v in to_numpy(d.params).items()},
         "prescription": d.prescription, "perf": perf,
+        "detector": d.detector, "polarization": d.polarization,
     }
+
+
+def detector_of(d):
+    """The design's detector (engine.detector.Detector; the default one if unset)."""
+    from ..engine.detector import Detector
+
+    return Detector.from_dict(getattr(d, "detector", None))
+
+
+def polarization_of(d):
+    """The design's polarization setup (engine.polarization.Setup)."""
+    from ..engine.polarization import Setup
+
+    return Setup.from_dict(getattr(d, "polarization", None))
 
 
 def save(designs, path):
@@ -273,7 +292,8 @@ def from_json(row: dict, default_catalog=None) -> Design:
     perf = {k: (np.asarray(v) if isinstance(v, list) else v)
             for k, v in row.get("perf", {}).items()}
     return Design(row["design"], params, lay, spec, row.get("seconds", 0.0), row.get("note", ""),
-                  catalog, perf=perf)
+                  catalog, perf=perf, detector=row.get("detector"),
+                  polarization=row.get("polarization"))
 
 
 def load(path, default_catalog=None):
@@ -306,6 +326,10 @@ class EngineDesign:
     stats: dict = field(default_factory=dict)
     # the tolerancing setup (engine.tolerance.Setup.to_dict()), None: the defaults
     tolerancing: dict = None
+    # system-wide settings: the detector (engine.detector.Detector.to_dict()) and the
+    # polarization setup (engine.polarization.Setup.to_dict()); None: the defaults
+    detector: dict = None
+    polarization: dict = None
 
     @property
     def system(self):
@@ -500,6 +524,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "stats": d.stats,
         "pickups": [list(p) for p in prob.pickups],
         "tolerancing": d.tolerancing,
+        "detector": d.detector, "polarization": d.polarization,
     }
 
 
@@ -539,7 +564,8 @@ def engine_from_json(row: dict) -> EngineDesign:
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),
                         row.get("note", ""), row.get("catalog"), free=row.get("free"),
-                        stats=row.get("stats") or {}, tolerancing=row.get("tolerancing"))
+                        stats=row.get("stats") or {}, tolerancing=row.get("tolerancing"),
+                        detector=row.get("detector"), polarization=row.get("polarization"))
 
 
 def engine_spec(spec: Spec):
@@ -626,4 +652,5 @@ def engine_from_design(d: Design) -> EngineDesign:
 
     region = load_catalog(d.catalog, d.spec) if d.catalog else None
     prob, P, spec = ED.from_element(d.params, d.layout, d.spec, region=region)
-    return EngineDesign(d.name + " (surfaces)", prob, P, spec, note=d.note, catalog=d.catalog)
+    return EngineDesign(d.name + " (surfaces)", prob, P, spec, note=d.note, catalog=d.catalog,
+                        detector=getattr(d, "detector", None))

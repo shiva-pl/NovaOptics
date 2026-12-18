@@ -17,6 +17,7 @@ from matplotlib.figure import Figure
 
 from .. import plot as P
 from ..engine import imagesim as IS
+from .detector import DetectorBox
 
 PUPIL_SAMPLING = (32, 64, 128, 256)
 
@@ -35,7 +36,6 @@ class ImageSimPanel(QtWidgets.QWidget):
         self.running = False
         self._token = 0
         self._cancel = False
-        self.sensor = None  # imagesim.load_sensor's result
         self.picture_params = {}  # test image -> its parameters (imagesim.TEST_PARAMS)
         self.finished.connect(self._on_finished)
         lay = QtWidgets.QHBoxLayout(self)
@@ -89,47 +89,22 @@ class ImageSimPanel(QtWidgets.QWidget):
         f.addRow(self.width_label, self.width)
         form_lay.addWidget(box)
 
-        # detector
-        box = QtWidgets.QGroupBox("Detector")
+        # detector: the design's (system-wide), and how it is read out here
+        self.detector_box = DetectorBox()
+        self.detector_box.changed.connect(self._detector_changed)
+        self.rows, self.cols, self.pixel = (self.detector_box.rows, self.detector_box.cols,
+                                            self.detector_box.pixel)
+        self.sensor_label = self.detector_box.sensor_label
+        self.sensor_clear = self.detector_box.sensor_clear
+        form_lay.addWidget(self.detector_box)
+        box = QtWidgets.QGroupBox("Readout")
         f = QtWidgets.QFormLayout(box)
-        self.rows = QtWidgets.QSpinBox()
-        self.rows.setRange(1, 8192)
-        self.rows.setValue(480)
-        self.cols = QtWidgets.QSpinBox()
-        self.cols.setRange(1, 8192)
-        self.cols.setValue(640)
-        h = QtWidgets.QHBoxLayout()
-        h.addWidget(self.cols)
-        h.addWidget(QtWidgets.QLabel("×"))
-        h.addWidget(self.rows)
-        f.addRow("pixels (columns × rows)", h)
-        self.pixel = QtWidgets.QDoubleSpinBox()
-        self.pixel.setRange(0.01, 1000.0)
-        self.pixel.setDecimals(3)
-        self.pixel.setValue(10.0)
-        self.pixel.setSuffix(" µm")
-        f.addRow("pixel size", self.pixel)
         self.oversample = QtWidgets.QSpinBox()
         self.oversample.setRange(0, 16)
         self.oversample.setSpecialValueText("automatic")
         self.oversample.setToolTip("simulation samples per pixel side (automatic: Nyquist "
                                    "sampling of the PSFs, within the memory limit)")
         f.addRow("oversampling", self.oversample)
-        h = QtWidgets.QHBoxLayout()
-        self.sensor_label = QtWidgets.QLabel("none (flat responsivity)")
-        self.sensor_label.setWordWrap(True)
-        b = QtWidgets.QPushButton("Load…")
-        b.setToolTip("a sensor file (.json or text): columns, rows, pixel size, spectral "
-                     "responsivity (mono, or R, G, B), Bayer pattern; or a bare two-column "
-                     "responsivity table (wavelength [µm, or nm if above 50], responsivity)")
-        b.clicked.connect(self._browse_sensor)
-        self.sensor_clear = QtWidgets.QPushButton("Clear")
-        self.sensor_clear.clicked.connect(lambda: self.load_sensor(None))
-        h.addWidget(b)
-        h.addWidget(self.sensor_clear)
-        h.addStretch(1)
-        f.addRow("sensor", h)
-        f.addRow(self.sensor_label)
         self.color = QtWidgets.QCheckBox("color image (the sensor's R, G, B channels)")
         self.color.setToolTip("each channel white-balanced (a white scene: 1 in every "
                               "channel); off: one channel, the sum of R, G and B (or the "
@@ -224,6 +199,8 @@ class ImageSimPanel(QtWidgets.QWidget):
             self.result = None
             self.save_button.setEnabled(False)
         self.design = d
+        self.detector_box.show_design(d)
+        self._sync_sensor_controls()
         self.run_button.setEnabled(d is not None or self.running)
         configs = getattr(getattr(d, "problem", None), "configs", None) or ()
         names = [c.name or f"config {i + 1}" for i, c in enumerate(configs)] or ["—"]
@@ -294,53 +271,31 @@ class ImageSimPanel(QtWidgets.QWidget):
         if path:
             self.file_path.setText(path)
 
-    def _browse_sensor(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Sensor data", "", "Sensor data (*.json *.txt *.csv *.dat *.sensor);;All (*)")
-        if path:
-            try:
-                self.load_sensor(path)
-            except (OSError, ValueError) as e:
-                QtWidgets.QMessageBox.warning(self, "Sensor data", str(e))
+    @property
+    def sensor(self):
+        """The design's detector (engine.detector.Detector)."""
+        return self.detector_box.detector()
 
     def load_sensor(self, path):
-        """Load a sensor file (imagesim.load_sensor; None: no sensor, flat responsivity):
-        its columns, rows and pixel size fill the detector fields, its responsivity
-        (mono, or R, G, B) and Bayer pattern are used by the simulation."""
-        if path is None:
-            self.sensor = None
-            self.sensor_label.setText("none (flat responsivity)")
-            self.sensor_label.setToolTip("")
-            self._sync_sensor_controls()
-            return
-        sen = IS.load_sensor(path)
-        self.sensor = sen
-        for key, box in (("columns", self.cols), ("rows", self.rows), ("pixel_um", self.pixel)):
-            if sen[key] is not None:
-                box.setValue(sen[key])
-        parts = [sen["name"]]
-        if sen["columns"] and sen["rows"]:
-            parts.append(f"{sen['columns']} × {sen['rows']}")
-        if sen["pixel_um"]:
-            parts.append(f"{sen['pixel_um']:g} µm")
-        ch = sen["channels"]
-        if ch:
-            wl = next(iter(ch.values()))[0]
-            kind = "R, G, B" if "R" in ch else "mono"
-            parts.append(f"{kind} {wl[0]:.3g}–{wl[-1]:.3g} µm")
-        if sen["cfa"]:
-            parts.append(f"Bayer {sen['cfa']}")
-        self.sensor_label.setText(", ".join(parts))
-        self.sensor_label.setToolTip(path)
-        rgb = "R" in ch
+        """Load a sensor file into the design's detector (DetectorBox.load_sensor)."""
+        self.detector_box.load_sensor(path)
+
+    def refresh_detector(self):
+        """The design's detector was edited elsewhere (another tab)."""
+        self.detector_box.refresh()
+        self._sync_sensor_controls()
+
+    def _detector_changed(self, det):
+        """A sensor with R, G, B turns the color image on (and its Bayer pattern)."""
+        rgb = det.color
         if self.color.isChecked() == rgb:
             self._color_toggled(rgb)
         self.color.setChecked(rgb)
-        self.cfa.setCurrentIndex(max(self.cfa.findData(sen["cfa"]), 0) if sen["cfa"] else 0)
+        self.cfa.setCurrentIndex(max(self.cfa.findData(det.cfa), 0) if det.cfa else 0)
         self._sync_sensor_controls()
 
     def color_on(self):
-        return bool(self.sensor and "R" in self.sensor["channels"] and self.color.isChecked())
+        return bool(self.sensor.color and self.color.isChecked())
 
     def _color_toggled(self, on):
         if on and self.wavelength.count():  # one wavelength would come out gray
@@ -348,7 +303,7 @@ class ImageSimPanel(QtWidgets.QWidget):
         self._sync_sensor_controls()
 
     def _sync_sensor_controls(self):
-        rgb = bool(self.sensor and "R" in self.sensor["channels"])
+        rgb = self.sensor.color
         self.color.setVisible(rgb)
         on = rgb and self.color.isChecked()
         self.cfa.setVisible(on)
@@ -357,7 +312,7 @@ class ImageSimPanel(QtWidgets.QWidget):
     def spectral(self):
         """(responsivity, channels, cfa) for simulate() from the sensor and the color
         choice."""
-        ch = (self.sensor or {}).get("channels") or {}
+        ch = self.sensor.channels
         if "R" in ch and self.color.isChecked():
             return None, {c: ch[c] for c in "RGB"}, self.cfa.currentData()
         if "mono" in ch:

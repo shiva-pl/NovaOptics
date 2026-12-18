@@ -5,6 +5,8 @@ AGF records used here::
     NM <name> <formula> <MIL> <nd> <vd> <exclude> <status> [<melt freq>]
     CD <c0> <c1> ... <c9>        dispersion coefficients (wavelength in um)
     LD <lambda_min> <lambda_max> validity range of the dispersion formula [um]
+    IT <lambda> <tau> <thickness> internal transmittance tau [0..1] of a sample
+                                  `thickness` [mm] thick at lambda [um]
 
 Dispersion formulas: 1 = Schott (n^2 = a0 + a1 L^2 + a2 L^-2 + a3 L^-4 + a4 L^-6
 + a5 L^-8), 2 = Sellmeier 1 (n^2 - 1 = sum K_i L^2 / (L^2 - L_i)).  Status codes
@@ -43,6 +45,8 @@ class Glass:
     lmin: float = 0.0
     lmax: float = 100.0
     comment: str = ""  # AGF GC line
+    # internal transmittance data (AGF IT lines): (wavelength [um], tau, thickness [mm])
+    it: list = field(default_factory=list)
 
     def index(self, wl_um):
         L2 = np.asarray(wl_um, dtype=float) ** 2
@@ -79,6 +83,13 @@ def read_agf(path) -> list[Glass]:
             cur.comment = line[2:].strip()
         elif cur is not None and tok[0] == "LD":
             cur.lmin, cur.lmax = float(tok[1]), float(tok[2])
+        elif cur is not None and tok[0] == "IT" and len(tok) >= 4:
+            try:
+                wl, tau, thick = (float(v) for v in tok[1:4])
+            except ValueError:
+                continue
+            if wl > 0 and thick > 0:
+                cur.it.append((wl, tau, thick))
     if cur is not None:
         glasses.append(cur)
     return glasses

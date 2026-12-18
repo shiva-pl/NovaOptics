@@ -37,6 +37,7 @@ from .. import progress  # noqa: E402
 from ..continuation import PATTERNS  # noqa: E402
 from . import runner as R  # noqa: E402
 from .imagesim import ImageSimPanel  # noqa: E402
+from .polarization import PolarizationPanel  # noqa: E402
 from .lensdata import LensDataEditor  # noqa: E402
 from .objects import ObjectEditor  # noqa: E402
 from .meriteditor import MeritEditor  # noqa: E402
@@ -192,7 +193,8 @@ def _analysis(req):
                 mtf_sampling=int(o.get("sampling", 64)), n=int(o.get("sampling", 64)),
                 psf_algorithm=o.get("algorithm", "fft"),
                 rs_options=dict(precision=o.get("rs_precision", "double"),
-                                backend=o.get("rs_backend", "auto")))
+                                backend=o.get("rs_backend", "auto")),
+                polarization=_polarization_setup(o.get("polarization")))
     if view == "overview":
         views = ("spot", "psf") if split else ("spot", "opd", "psf", "mtf")
     else:
@@ -216,6 +218,22 @@ def _analysis(req):
     field = spec.fields[min(k, len(spec.fields) - 1)]
     wl = None if wl_idx <= 0 else spec.wavelengths[min(wl_idx - 1, len(spec.wavelengths) - 1)]
     return [(d.name, EA.compute(params, system, spec, field, views, wl, region, rs_view, **opts))]
+
+
+def _polarization_key(d):
+    """The design's polarization setup as part of an analysis request (None: off)."""
+    import json
+
+    s = R.polarization_of(d)
+    return json.dumps(s.to_dict(), sort_keys=True) if s.enabled else None
+
+
+def _polarization_setup(key):
+    import json
+
+    from ..engine.polarization import Setup
+
+    return None if key is None else Setup.from_dict(json.loads(key))
 
 
 _PERF = {}  # (id(design), wavelength, configuration) -> (design.perf it was made for, stats)
@@ -269,6 +287,9 @@ def _analysis_summary(panels):
         parts = []
         if "psf" in data:
             parts.append(f"Strehl {data['psf']['strehl']:.3f}")
+            if "transmission" in data["psf"]:
+                parts.append(f"polarization ray trace ({data['psf']['polarization']}): "
+                             f"transmission {data['psf']['transmission']:.3f}")
         rs_ = (data.get("psf") or data.get("mtf") or {}).get("rs")
         if rs_:
             parts.append(f"Rayleigh-Sommerfeld {rs_['grid'][1]} × {rs_['grid'][0]} samples of "
@@ -828,6 +849,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(w, "Image analysis")
         self.imagesim = ImageSimPanel(_engine_model)
         self.tabs.addTab(self.imagesim, "Image simulation")
+        self.polarization = PolarizationPanel(_engine_model)
+        self.tabs.addTab(self.polarization, "Polarization")
+        # the detector is system-wide: an edit in one tab shows in the other
+        self.imagesim.detector_box.changed.connect(
+            lambda _: self.polarization.refresh_detector())
+        self.polarization.detector_changed.connect(lambda _: self.imagesim.refresh_detector())
+        self.polarization.settings_changed.connect(self._polarization_changed)
         mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
         self.rx = QtWidgets.QPlainTextEdit(readOnly=True)
         self.rx.setFont(mono)
@@ -1101,7 +1129,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                  if self.table.currentRow() >= 0 else 0)
             self._selection_changed()
         else:
-            for ed in (self.lensdata, self.objecteditor, self.meriteditor, self.imagesim):
+            for ed in (self.lensdata, self.objecteditor, self.meriteditor, self.imagesim,
+                       self.polarization):
                 ed.show_design(None)
             for panel, text in ((self.perf_plot, "Image quality of the selected designs "
                                                  "appears here."),
@@ -1138,6 +1167,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.objecteditor.show_design(d)
         self.meriteditor.show_design(d)
         self.imagesim.show_design(d)
+        self.polarization.show_design(d)
         tw = getattr(self, "tolerancing", None)
         if tw is not None and not tw.isHidden() and isinstance(d, R.EngineDesign):
             tw.show_design(d)
@@ -1224,7 +1254,13 @@ class MainWindow(QtWidgets.QMainWindow):
                  ("sampling", self.sampling.currentData()),
                  ("algorithm", self.psf_algorithm.currentData()),
                  ("rs_precision", self.rs_precision.currentData()),
-                 ("rs_backend", self.rs_backend.currentData())))
+                 ("rs_backend", self.rs_backend.currentData()),
+                 ("polarization", _polarization_key(d))))
+
+    def _polarization_changed(self, d):
+        """The design's polarization setup changed: the image analyses may use it."""
+        self._analysis_shown = None
+        self._refresh_analysis()
 
     def _refresh_analysis(self):
         sel = self.selected()
@@ -1582,7 +1618,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _derived(self, d, prob, params, label, seconds):
         return R.EngineDesign(f"{d.name} · {label}", prob, params, d.spec, seconds,
                               f"{label} (from {d.name})", d.catalog, free=None,
-                              stats=dict(getattr(d, "stats", None) or {}))
+                              stats=dict(getattr(d, "stats", None) or {}),
+                              detector=getattr(d, "detector", None),
+                              polarization=(getattr(d, "polarization", None)
+                                            if prob.system.n == d.problem.system.n else None))
 
     def optimize_selected(self):
         d = self._engine_selected()

@@ -917,11 +917,13 @@ scene as seen from the lens) imaged by the selected design onto a detector:
   object at infinity, where the picture lies in the plane of the field tangents (a
   rectilinear view), or [mm] on a finite object. By default it just covers the
   detector. Test images are generated fine enough for the optics (up to 4096 px).
-* **Detector:** columns × rows, pixel size, oversampling (simulation samples per pixel
-  side; automatic: Nyquist of the incoherent cutoff at the shortest wavelength, at most
-  3072 samples per side), and an optional **sensor file** (`imagesim.load_sensor`;
+* **Detector** (the design's system-wide detector, see *Polarization*): columns × rows,
+  pixel size and an optional **sensor file** (`imagesim.load_sensor`;
   examples in `examples/sensors/`, illustrative curves). Loading it fills columns,
   rows and pixel size. Every entry is optional; nm are used if the values are above 50.
+  The readout adds the oversampling (simulation samples per pixel side; automatic:
+  Nyquist of the incoherent cutoff at the shortest wavelength, at most 3072 samples
+  per side).
   * Text: `key = value` (or `key: value`) lines, then a table.
     * Keys: `name`, `columns`, `rows`, `pixel_um` (or `pixel_x` = `pixel_y`), `cfa`
       (`RGGB`, `BGGR`, `GRBG`, `GBRG`).
@@ -1134,6 +1136,117 @@ tolerances, radius or glass compensators.
 
 ![tolerancing window](docs/gui_tolerancing.png)
 
+## Polarization
+
+`engine/polarization.py` traces the polarization state along the real rays
+(polarization ray tracing, PRT, after Chipman). At every surface a ray meets, with k
+and k' the directions before and after, N the normal and s = k × N / |k × N|:
+
+    P = a_s s s^T + a_p p' p^T + k' k^T,      p = k × s,  p' = k' × s
+
+* For a reflection, a_s and a_p are the reflection coefficients.
+* For a refraction, they are the transmission coefficients times
+  sqrt(n' cos θ' / n cos θ), so |a|² is the power transmittance of the ray tube.
+* The system's matrix is the product over the surfaces. It is multiplied by
+  sqrt(τ) for the bulk absorption of every glass path: τ = exp(−α L), with α from the
+  catalog's internal transmittance data (the AGF `IT` lines, now read by
+  `catalog.read_agf`; `materials.absorption`). Model glasses and glasses without data
+  don't absorb.
+* Phase convention: N = n − i k, the convention of thin-film optics.
+* `trace.trace_ray` now also returns each surface's direction, normal and index (unused
+  outputs cost nothing in a compiled program).
+
+**Coatings** are data, so changing one never recompiles. Each is computed by the
+thin-film characteristic matrix (`polarization.film`):
+
+| coating | surfaces | what it is |
+|---|---|---|
+| uncoated | refracting (default) | Fresnel |
+| ideal | any (default on phase surfaces) | no loss, no retardance |
+| MgF2 λ/4 | refracting | one quarter wave at the design wavelength |
+| V-coat (Al2O3 / MgF2) | refracting | two quarter waves |
+| aluminium | mirrors (default) | bulk metal, n and k tabulated |
+| protected aluminium | mirrors | aluminium under a half wave of SiO2 |
+| silver, gold | mirrors | bulk metal, n and k tabulated |
+
+* The design wavelength of the quarter waves defaults to the reference wavelength.
+* The metals' n and k are approximate tables (aluminium after Rakić; silver and gold
+  after Johnson & Christy), for illustration. `Coating` and `COATINGS` take your own
+  stacks from Python.
+* A coating sits on the glass: a ray leaving the glass meets its layers in reverse
+  order. On a mirror it sits on the metal.
+* Diffraction efficiency of phase surfaces is not modelled.
+
+**Jones and Mueller matrices** of a ray: J = [e'_i · P e_j].
+* The incident field is described in the incoming beam's pupil basis (x-like, y-like).
+* The exit field is described in a basis perpendicular to the exiting ray: the image
+  surface's y projected onto that plane, and e1' = e2' × k'.
+* Both bases are right-handed about the ray, so an ideal mirror gives Mueller
+  diag(1, 1, −1, −1): circular polarization changes hand.
+* M = A (J ⊗ J*) A⁻¹, with Stokes vectors (I, Ix − Iy, I45 − I−45, IR − IL).
+  Right circular is Jones (1, i)/√2.
+
+**Field maps** (`field_maps`): the Mueller matrix of the beam at each field point.
+* It is the pupil average of the rays' Mueller matrices (incoherent: what a power
+  detector sees), weighted by the apodization. Failed rays transmit nothing.
+* It is computed on an n × n grid of fields (the sampling, e.g. 5 × 5) and
+  interpolated by cubic splines onto the displayed map.
+* The map spans either the fields (x and y up to the largest field when every field
+  lies on one axis) or the **detector**: its area on the image surface, mapped to
+  fields by the real chief rays (the image simulation's inverse map).
+* One wavelength, or the band average: the design's wavelengths with their weights,
+  times the detector's responsivity when it has one.
+* The transmission map is that of the chosen incident light, (M S)₀ / S₀. For
+  unpolarized light it is m00.
+* `normalized(M)` divides every element by m00 and keeps m00 as the transmission.
+
+An uncoated Cooke triplet (six surfaces at n ≈ 1.88) transmits 55.8 %. A
+quarter-wave MgF2 coating on the first surface raises that to 61.3 %. Off axis, the
+diattenuation reaches m01/m00 = ±0.03 and m02/m00 = ±0.06 at the corners of the
+±10° field.
+
+**The polarization ray tracing option** (`Setup.enabled`, system-wide): the Image
+analysis PSF and MTF (FFT) then use a **vector pupil**.
+* Each exit-field component of each incoherent incident state is transformed (for
+  unpolarized light, x and y, half each), and the intensities add.
+* Coating amplitude and retardance across the pupil therefore act as apodization and
+  aberration.
+* The Strehl ratio is relative to the transmitted amplitude without any phase.
+* The PSF also reports the pupil-averaged transmission.
+* The Rayleigh–Sommerfeld algorithms and the image simulation stay scalar.
+
+```python
+from novaoptics.engine import polarization as PZ
+from novaoptics.engine.detector import Detector
+
+setup = PZ.Setup(input="unpolarized", coatings={0: "MgF2 λ/4"})  # surface 0 coated
+r = PZ.field_maps(params, system, spec, setup, n=5)               # over the fields
+T, M = r["T_map"], PZ.normalized(r["M_map"])                      # [64, 64], [64, 64, 4, 4]
+r = PZ.field_maps(params, system, spec, setup, n=5, domain="detector",
+                  detector=Detector(columns=640, rows=480, pixel_um=10.0))
+psf = analysis.psf_grid(params, system, spec, (0, 10), polarization=setup)
+```
+
+**The detector is a system-wide setting** (`engine/detector.py`, `Detector`).
+* It holds the columns, rows, pixel size, spectral responsivity (mono or R, G, B) and
+  Bayer pattern, and is saved with the design (`design.detector`).
+* The Image simulation and the Polarization tab edit the same detector, and an edit in
+  one shows in the other.
+* A design without one adopts the detector shown.
+
+**Polarization tab** (`gui/polarization.py`):
+* the polarization ray tracing settings, saved with the design: use in the image
+  analyses, the incident light (unpolarized, linear x / y / ±45° / at an angle, right
+  or left circular), bulk absorption, the coatings' design wavelength;
+* the coating of every surface that acts on the light;
+* the detector;
+* the field map: transmission, or the Mueller matrix (16 maps, each on its own scale,
+  optionally normalized to m00), over the fields or the detector, sampling n × n, one
+  wavelength or the band (optionally weighted by the detector's responsivity), pupil
+  sampling. It is computed in the background.
+
+![polarization tab](docs/gui_polarization.png)
+
 ## GUI
 
 ```bash
@@ -1260,7 +1373,8 @@ novaoptics/
                    gui/lensdata.py system editor (specification, configurations);
                    gui/meriteditor.py merit function editor; gui/samplers.py field
                    and wavelength sampling dialogs; gui/tolerancing.py tolerancing
-                   window
+                   window; gui/imagesim.py, gui/polarization.py (tabs);
+                   gui/detector.py (the detector editor both use)
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
                    OPD, PSF, MTF, field curves), plots.py, convert.py,
@@ -1274,7 +1388,10 @@ novaoptics/
                    (Rayleigh-Sommerfeld PSF / MTF of any field, 2-D FFT, RSDiffraction),
                    objects.py (native objects:
                    placement, add / remove, vary flags, solves), tolerance.py
-                   (tolerancing: sensitivity analysis), tolscripts/ (criterion scripts)
+                   (tolerancing: sensitivity analysis), tolscripts/ (criterion scripts),
+                   imagesim.py (image simulation), detector.py (the system-wide
+                   detector), polarization.py (polarization ray tracing, coatings,
+                   transmission and Mueller field maps)
   polar.py         polar <-> cartesian image resampling
 examples/design_triplet.py   runs everything, writes examples/output/
 examples/diagnose.py         diagnostics report and figures
@@ -1311,7 +1428,10 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   object distance as a variable or per configuration). There is no vignetting analysis
   beyond flagging failed rays and the image simulation's relative illumination, and no
   ghost analysis. Tolerancing is a sensitivity analysis: no Monte Carlo or surface
-  irregularity yet. Image simulation has no detector noise, pixel crosstalk
+  irregularity yet. Polarization: a fixed set of coatings (more from Python),
+  approximate metal data, no diffraction efficiency of phase surfaces, no birefringent
+  or stress-birefringent media; the Rayleigh–Sommerfeld PSFs and the image simulation
+  are scalar. Image simulation has no detector noise, pixel crosstalk
   or thermal input in the GUI yet. .zmx export writes a
   single configuration.
 * **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);

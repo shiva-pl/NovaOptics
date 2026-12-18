@@ -14,6 +14,13 @@
   the spectral weights.  Strehl ratio = peak / peak of the same pupil without aberration.
 * **MTF**: modulus of the Fourier transform of the (polychromatic) PSF, sagittal (x)
   and tangential (y) cuts, with the diffraction-limited MTF of the same pupil.
+* **Polarization** (`polarization`: a polarization.Setup): the PSF and MTF use the
+  polarization ray trace.  The pupil function becomes vector: each exit-field component
+  (two, perpendicular to each ray) of each incoherent incident state (unpolarized: x and
+  y) is transformed and the intensities added, so Fresnel / coating amplitude and
+  retardance across the pupil act as apodization and aberration.  The unaberrated
+  reference (Strehl) is the transmitted amplitude without any phase.  The result also
+  carries the pupil-averaged transmission.
 """
 
 from __future__ import annotations
@@ -165,7 +172,16 @@ def _dirs_fn_k(system: System, spec: Spec, n_pts: int):
                                                             px, py, ref_wl=wl)["dir"])
 
 
-def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
+def _pol_pupils(params, system, spec, field, wl, n, polarization):
+    """The vector pupil's amplitude maps (polarization.pupil_fields), or [1] (scalar)."""
+    if polarization is None:
+        return [np.ones((n, n))]
+    from .polarization import pupil_fields
+
+    return pupil_fields(params, system, spec, polarization, field, wl, n)
+
+
+def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True, polarization=None):
     from .system import frames
 
     f = _grid_fn(system, spec, n)
@@ -178,13 +194,16 @@ def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
     mask = (X**2 + Y**2 <= 1.0) & np.asarray(ok).reshape(n, n)
     W = np.asarray(opd).reshape(n, n) / (wl * 1e-3) if aberrated else np.zeros((n, n))
     W = W - W[mask].mean()
-    P = np.zeros((n, n), complex)
-    amp = _pupil_amplitude(params, system, spec, X, Y)
-    P[mask] = (amp * np.exp(2j * np.pi * W))[mask] if np.ndim(amp) else np.exp(2j * np.pi * W[mask])
+    amp = _pupil_amplitude(params, system, spec, X, Y) * np.ones((n, n))
+    Q = _pol_pupils(params, system, spec, field, wl, n, polarization)
+    if not aberrated:  # the transmitted amplitude without any phase
+        Q = [np.sqrt(sum(np.abs(q) ** 2 for q in Q))]
     N = n * pad
-    Pp = np.zeros((N, N), complex)
-    Pp[:n, :n] = P
-    I = np.abs(np.fft.fftshift(np.fft.fft2(Pp))) ** 2
+    I = np.zeros((N, N))
+    for q in Q:
+        Pp = np.zeros((N, N), complex)
+        Pp[:n, :n] = np.where(mask, amp * q * np.exp(2j * np.pi * W), 0.0)
+        I += np.abs(np.fft.fftshift(np.fft.fft2(Pp))) ** 2
     R_img = np.asarray(frames(params, system)[-1][1])
     cL, cM = _dircos_fit(dirs, R_img, X, Y, mask)
     dpx = g[1] - g[0]
@@ -200,22 +219,23 @@ def _psf_one(params, system, spec, field, wl, n, pad, aberrated=True):
     return I, lam / (N * dL), lam / (N * dM), np.asarray(ref)
 
 
-def psf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4):
+def psf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, polarization=None):
     """PSF on a grid centered on the reference chief image point.
 
     Returns intensity normalized to unit sum, the grid coordinates [um] (x, y), the
     Strehl ratio and the per-axis sampling.  wl=None: polychromatic (spectral weights).
+    polarization: a polarization.Setup (vector pupil, see the module docstring).
     """
     wls, wts = _wl_list(spec, wl)
     ref_wl = spec.ref_wavelength if wl is None else wl
-    I_ref, dx0, dy0, _ = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
+    I_ref, dx0, dy0, chief0 = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
     N = n * pad
     total = np.zeros((N, N))
     ideal = np.zeros((N, N))
-    _, _, _, chief0 = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
     for w_l, w in zip(wls, wts):
-        I, dx, dy, chief = _psf_one(params, system, spec, field, w_l, n, pad)
-        I0, *_ = _psf_one(params, system, spec, field, w_l, n, pad, False)
+        I, dx, dy, chief = _psf_one(params, system, spec, field, w_l, n, pad,
+                                    polarization=polarization)
+        I0, *_ = _psf_one(params, system, spec, field, w_l, n, pad, False, polarization)
         s = I0.sum()
         I, I0 = I / s, I0 / s  # same normalization: Strehl = peak ratio
         if (dx, dy) != (dx0, dy0):
@@ -267,7 +287,7 @@ def mtf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, p=None)
 
 
 def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=None,
-             grid=128, remove_tilt=True):
+             grid=128, remove_tilt=True, polarization=None):
     """PSF on a pixel grid of your choice (matrix Fourier transform of the pupil: any
     pixel size and grid, no padding), Fraunhofer with the image-space direction cosines
     of the real rays.  remove_tilt: each wavelength's wavefront tilt removed, so its PSF
@@ -276,7 +296,9 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     lambda / (2 NA).  The pupil sampling n limits the image window to one period,
     lambda / (NA * 2 / (n - 1)), around each wavelength's PSF (zero outside: raise n for
     wider PSFs).  Strehl units per wavelength; polychromatic with the spectral weights.
-    Same result layout as `psf`."""
+    polarization: a polarization.Setup (vector pupil, see the module docstring; the
+    result then has "transmission", the pupil-averaged power transmission).  Same result
+    layout as `psf`."""
     from .system import frames
 
     wls, wts = _wl_list(spec, wl)
@@ -290,6 +312,7 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     total = ideal = None
     x = None
     offsets = []
+    trans = []
     fd = jnp.asarray(field, float)
     rw = jnp.asarray(spec.ref_wavelength, float)
     chief0 = np.asarray(f(params, fd, rw, rw)[4])  # the reference chief ray's image point
@@ -307,8 +330,13 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
         A = np.c_[np.ones(mask.sum()), X[mask], Y[mask]]
         cf, *_ = np.linalg.lstsq(A, W[mask], rcond=None)
         W = W - (cf[0] + cf[1] * X + cf[2] * Y)
-        P = np.where(mask, amp * np.exp(2j * np.pi * W), 0.0)
-        P0 = np.where(mask, amp, 0.0)
+        Q = _pol_pupils(params, system, spec, field, w_l, n, polarization)
+        Ps = [np.where(mask, amp * q * np.exp(2j * np.pi * W), 0.0) for q in Q]
+        q0 = np.sqrt(sum(np.abs(q) ** 2 for q in Q))
+        P0 = np.where(mask, amp * q0, 0.0)
+        if polarization is not None:
+            a2 = np.where(disc, amp, 0.0) ** 2
+            trans.append(float((a2 * q0 ** 2).sum() / a2.sum()))
         cL, cM = _dircos_fit(dirs, R_img, X, Y, mask)
         lam = w_l * 1e-3
         if x is None:
@@ -332,17 +360,24 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
         # a wavelength whose PSF center is off the grid is left out (and reported)
         half = abs(x[0]) + 0.5 * (x[1] - x[0])
         on_grid = abs(sx) <= half and abs(sy) <= half
-        I = np.where(win, np.abs(Ay @ P @ Ax.T) ** 2 / s, 0.0) if on_grid else np.zeros_like(win, float)
+        if on_grid:
+            I = np.where(win, sum(np.abs(Ay @ P @ Ax.T) ** 2 for P in Ps) / s, 0.0)
+        else:
+            I = np.zeros_like(win, float)
         I0 = np.abs(Ay0 @ P0 @ Ax0.T) ** 2 / s
         total = w * I if total is None else total + w * I
         ideal = w * I0 if ideal is None else ideal + w * I0
     strehl = float(total.max() / ideal.max())
     d_um = (x[1] - x[0]) * 1e3
     outside = not total.sum() > 0  # the PSF landed off the grid (tilt kept)
-    return {"I": total / total.sum() if not outside else total, "I_ideal": ideal / ideal.sum(),
-            "x_um": x * 1e3, "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
-            "wavelengths": list(wls), "remove_tilt": remove_tilt, "outside": outside,
-            "offsets_um": offsets}
+    out = {"I": total / total.sum() if not outside else total, "I_ideal": ideal / ideal.sum(),
+           "x_um": x * 1e3, "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
+           "wavelengths": list(wls), "remove_tilt": remove_tilt, "outside": outside,
+           "offsets_um": offsets}
+    if polarization is not None:
+        out["transmission"] = float(np.dot(wts, trans))
+        out["polarization"] = polarization.input
+    return out
 
 
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
@@ -365,7 +400,7 @@ def _pupil_amplitude(params, system, spec, X, Y):
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
             wl=None, rs_region=None, rs_view="cartesian", n=64, pad=4, opd_remove_tilt=False,
             psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64,
-            psf_algorithm="fft", rs_options=None):
+            psf_algorithm="fft", rs_options=None, polarization=None):
     """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
     OPD map then uses the reference wavelength).  The PSF is computed on a pixel grid
     (psf_pixel_um, psf_size pixels; tilt removed by default, see psf_grid); the MTF from an FFT
@@ -376,7 +411,8 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
     psf_algorithm: "fft" (Fraunhofer) or "rs2d" (the Rayleigh-Sommerfeld integral from a
     plane behind the last surface, rs2d.py: any field; one propagation per wavelength,
     shared by the PSF and the MTF).  rs_options: keywords of rs2d.field (sampling,
-    precision, backend, n_rays, max_n)."""
+    precision, backend, n_rays, max_n).  polarization: a polarization.Setup for the
+    FFT PSF and MTF (vector pupil; the Rayleigh-Sommerfeld algorithms stay scalar)."""
     out = {}
     if psf_algorithm not in dict(PSF_ALGORITHMS):
         raise ValueError(f"unknown PSF algorithm {psf_algorithm!r}")
@@ -408,9 +444,10 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
         out["opd"] = opd_map(params, system, spec, field, wl, remove_tilt=opd_remove_tilt)
     if "psf" in views:
         out["psf"] = psf_grid(params, system, spec, field, wl, n, psf_pixel_um, psf_size,
-                              psf_remove_tilt)
+                              psf_remove_tilt, polarization)
     if "mtf" in views:
-        p = psf(params, system, spec, field, wl, int(mtf_sampling), pad)
+        p = psf(params, system, spec, field, wl, int(mtf_sampling), pad,
+                polarization=polarization)
         out["mtf"] = mtf(params, system, spec, field, p=p)
     if "rs" in views:
         kind, phi = rs_view, (0.0, 2 * np.pi)

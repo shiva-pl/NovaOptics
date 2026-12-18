@@ -248,6 +248,45 @@ screen, mirror, stop, break, dummy and image.
   spin box and *Disable negligible*. The object list (`gui/objects.py`) has a
   `TOL_COLUMN` check box per object.
 
+**Polarization** (`engine/polarization.py`; README *Polarization*)
+- PRT matrix per surface, P = a_s s' s^T + a_p p' p^T + k' k^T (Chipman convention;
+  transmission coefficients power-normalized), `ray_prt` multiplies them in a
+  `lax.scan` and applies sqrt(tau) of the bulk absorption (geometric path between
+  consecutive intercepts, alpha of the medium after each surface).
+  `trace.trace_ray` returns `dirs`, `normals` (zero where nothing acts) and `n` per
+  surface for it.
+- Coefficients: `film` (characteristic matrix, Macleod tangential admittances,
+  converted to field amplitudes: r_p sign flipped, t_p times cos0 / cos_s; bare
+  interface = no layers). `_csqrt` keeps the decaying branch. Mode 2 "ideal": a = 1
+  (refraction), r_s = −1, r_p = +1 (mirror, i.e. E -> −E).
+- `surface_data` (host, per wavelength): mode, layer indices / thicknesses
+  [S, MAX_LAYERS = 8], metal substrate override, absorption. Data arrays: one compiled
+  program per (system, analysis._key(spec)) in `_jones_fn`, shapes per pupil size.
+- Coatings: `COATINGS` (name -> `Coating(kind bare | ideal | metal, layers in quarter
+  waves, metal, surfaces refract | reflect | both)`), `coating_choices` (defaults:
+  uncoated / aluminium / ideal on phase surfaces; dummies in air and the stop: none),
+  `Setup.coatings` {surface index: name}. Layer materials `_SELLMEIER` (MgF2, SiO2,
+  Al2O3), metals `_METALS` (approximate n, k), catalog glasses or a number.
+- Bases: input = trace.pupil_basis of each launched ray; exit = image-surface y
+  projected perpendicular to the ray, e1 = e2 x k. `mueller` = A (J kron J*) A^-1.
+- `field_mueller` (pupil average over `pupil_grid(n)` + the chief ray), `field_domain`
+  (fields: bounding box, or the disc's square when the fields lie on one axis;
+  detector: `imagesim._inverse_map` + `_eval`), `band` (spec weights x detector
+  responsivity), `field_maps` (n x n samples, `_interp` cubic / linear splines, NaNs
+  filled), `normalized`.
+- PSF: `analysis.psf_grid` / `psf` / `compute(polarization=Setup)` use
+  `pupil_fields` (one amplitude map per exit component per incoherent state);
+  "transmission" in the PSF result. RS algorithms and imagesim stay scalar.
+- Catalog: `catalog.Glass.it` (AGF IT lines), `materials._ABSORPTION`,
+  `absorption(name, wl)`, `has_absorption`.
+
+**Detector** (`engine/detector.py`): `Detector(name, columns, rows, pixel_um, channels,
+cfa, path)`, `responsivity()` (mono or R + G + B), `with_sensor`, `to_dict`. Stored as
+`design.detector` (both design kinds, saved in JSON; `runner.detector_of`), edited by
+`gui/detector.DetectorBox` in the Image simulation and Polarization tabs (app.py
+connects the two boxes). A design without one adopts the detector shown. Derived
+designs and `engine_from_design` copy it.
+
 **Layout drawings:** glasses are shaded by name (`plot.GlassShades`, palette
 `GLASS_SHADES`, legend from `ax.glass_shades`); `plot.scale_bar` puts a 1/2/5 × 10ⁿ mm
 bar above the drawing's right corner (`ax.scale_length`).
@@ -271,8 +310,13 @@ bar above the drawing's right corner (`ax.scale_length`).
   above.
 - **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
   `gui/objects.py`), Merit, Performance, Image analysis, Image simulation
-  (`gui/imagesim.py`), Prescription, System (`gui/lensdata.py`), Merit function
-  (`gui/meriteditor.py`), Log.
+  (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Prescription, System
+  (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+- **Polarization tab**: settings stored as `design.polarization`
+  (`runner.polarization_of`); `settings_changed` invalidates the Image analysis
+  (`_polarization_key` is part of the analysis request when enabled); field maps in a
+  thread with progress and cancel; plots `engine/plots.draw_transmission_map`,
+  `draw_mueller_map`.
 - **Image simulation** (`engine/imagesim.py`, the panel `gui/imagesim.py`; README
   *Image simulation tab*):
   - The panel runs `imagesim.simulate` on its own thread. *Stop* sets a flag that
@@ -351,6 +395,7 @@ bar above the drawing's right corner (`ax.scale_length`).
 | commit | change |
 |---|---|
 | (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
+| (branch `tolerancing`) | polarization ray tracing, coatings, transmission and Mueller field maps, Polarization tab; system-wide detector |
 | `5fc58f6` | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
 | `c555e7a` | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
 | `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
@@ -388,7 +433,12 @@ priority:
 2. **Stale docstrings** (§3).
 3. **Finite objects, next steps:** angle fields with a finite object, the object
    distance as a variable / configuration operand (it is static now), virtual objects.
-4. **Image simulation, next steps:**
+4. **Polarization, next steps:** a coating editor in the GUI (stacks are Python-only),
+   measured metal data, polarization pupil maps (ellipses, retardance and
+   diattenuation per ray), Lu-Chipman decomposition of the field maps, coatings keyed
+   by object instead of surface index (a structural edit can move them), the vector
+   pupil in the RS PSFs and the image simulation.
+5. **Image simulation, next steps:**
    - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
      Still needed: a temperature-map input in the GUI, dense spectral sampling across
      the responsivity band instead of only the system's wavelengths, and emissivity.
@@ -396,17 +446,17 @@ priority:
    - Color pictures as true spectra (e.g. reflectance spectra) rather than reflectance
      in the sensor's own channels.
    - A detector center other than the image of field (0, 0).
-5. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+6. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-6. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+7. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
-7. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+8. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
    `Obj.before` / `Obj.after` and their negative distances after mirrors.
-8. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+9. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
    README *Performance*).
-9. **Pipeline next steps** listed in the README:
+10. **Pipeline next steps** listed in the README:
    - multi-lens growth beyond 5 elements isn't monotone;
    - architectures could be ranked by their materialized merit;
    - Gaussian beamlets.
@@ -455,6 +505,12 @@ The rule for new operands is in README *Merit functions*.
   - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
 - **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
   modelled. There is no vignetting analysis beyond `ok`, and no ghost analysis.
+- **Polarization:**
+  - Metal n, k are approximate tables. No birefringence, no diffraction efficiency.
+  - Coatings are stored by surface index: a structural edit can shift them (a coating
+    that no longer suits its surface falls back to the default).
+  - The exit basis (y projected) is not rotationally symmetric, so the on-axis pupil
+    average departs from the identity by O(NA^4) (1e-5 at F/6).
 - **Tolerancing:**
   - Sensitivity only (no Monte Carlo yet).
   - The return break projects onto the axis, so a tilted element's following gap
@@ -565,6 +621,15 @@ The rule for new operands is in README *Merit functions*.
   - It holds for any parameterization: tilts, global placement, solves, and Zemax
     systems whose distances after mirrors are legitimately negative.
   - Dummy surfaces and the stop don't count, so virtual reference planes still work.
+- **Polarization ray tracing reuses the scalar tracer's rays.** `trace_ray` returns
+  the per-surface directions, normals and indices, and the PRT is built from them.
+  Rejected: a second tracer (two sets of geometry to keep in sync). Coatings,
+  absorption and metals are host-computed data per wavelength, so editing them never
+  recompiles. Transmission is power-normalized per ray tube. The field maps average
+  Mueller matrices over the pupil (incoherent, a power detector's view), not Jones
+  matrices.
+- **The detector is system-wide** (user request): one `Detector` per design, used by
+  the image simulation and the polarization maps (domain and band weighting).
 - **Tolerancing perturbs parameters, never structure.** The hidden breaks are
   inserted once, so all cases share one compiled program and run as a vmapped batch.
   Rejected: rebuilding the system per case, which would cost a compilation per case

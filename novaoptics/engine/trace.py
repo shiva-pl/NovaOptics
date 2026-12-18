@@ -139,7 +139,11 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
 
     Returns the global intercept at every surface `pts` [S, 3], the final direction,
     the optical path to every surface `opl` [S], the local intercepts `local` [S, 3],
-    and `ok` (no miss / TIR / evanescent order anywhere).
+    and `ok` (no miss / TIR / evanescent order anywhere).  For the polarization ray
+    trace (polarization.py) also, per surface: the global direction after it `dirs`
+    [S, 3], the global unit normal `normals` [S, 3] (zero where the surface does not
+    act on the ray: breaks, dummies, the stop) and the index after it `n` [S] (unused
+    outputs cost nothing in a compiled program).
     """
     fr = frames(params, system) if fr is None else fr
     pos, d = origin, direction
@@ -148,7 +152,8 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
     opl = jnp.asarray(0.0) if system.finite else jnp.dot(origin, direction)
     n1 = jnp.asarray(1.0)
     ok = jnp.asarray(True)
-    pts, opls, locs = [], [], []
+    pts, opls, locs, dirs, normals, idx = [], [], [], [], [], []
+    zero3 = jnp.zeros(3)
     medium = ("air", None)  # material and parameters of the medium the ray is in
     # the signed path along the ray since the last surface that acted on it: it must be
     # positive when the ray reaches the next acting surface or the image (a gap whose sign
@@ -160,6 +165,9 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
             pts.append(pos)
             opls.append(opl)
             locs.append(R.T @ (pos - O))
+            dirs.append(d)
+            normals.append(zero3)
+            idx.append(n1)
             continue
         pl = R.T @ (pos - O)
         dl = R.T @ d
@@ -176,8 +184,10 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
         if acts:
             path = jnp.asarray(0.0)
         n2 = M.index(s.material, wl_um, p)
+        Ng = zero3
         if s.interact != "none":
             N = _normal(s, p, q[0], q[1])
+            Ng = R @ N
             v = n1 * dl
             if s.phase:
                 W, (gx, gy) = jax.value_and_grad(
@@ -207,8 +217,12 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
         pts.append(pos)
         opls.append(opl)
         locs.append(q)
+        dirs.append(d)
+        normals.append(Ng)
+        idx.append(n1)
     return {"pts": jnp.stack(pts), "dir": d, "opl": jnp.stack(opls), "local": jnp.stack(locs),
-            "ok": ok, "n_img": n1}
+            "ok": ok, "n_img": n1, "dirs": jnp.stack(dirs), "normals": jnp.stack(normals),
+            "n": jnp.stack(idx)}
 
 
 def field_direction(field_deg):

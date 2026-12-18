@@ -88,6 +88,8 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     how = "FFT" if "remove_tilt" not in p else ("tilt removed" if p["remove_tilt"] else
                                                  "at the reference chief ray")
     alg = "RS 2-D, " if p.get("algorithm") == "rs2d" else ""
+    if "transmission" in p:
+        alg += f"polarized: {p.get('polarization', '')} T {p['transmission']:.3f}, "
     head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} µm px)"
     _label(ax, head + ("\n" if len(head) > 52 else "  ") + f"Strehl {p['strehl']:.3f}")
 
@@ -515,3 +517,122 @@ def draw_sensitivity(ax, result, n=15, relative=False):
                  fontsize=8.5, color=INK, loc="left")
     ax.legend(loc="best", frameon=False, fontsize=7.5, labelcolor=INK)
     ax.set_ylim(-0.7, len(rows) - 0.3)
+
+
+# --------------------------------------------------------------------- polarization
+def _map_extent(r):
+    xi, yi = np.asarray(r["xi"]), np.asarray(r["yi"])
+    pad_x = 0.5 if xi[0] == xi[-1] else 0.0
+    pad_y = 0.5 if yi[0] == yi[-1] else 0.0
+    return (xi[0] - pad_x, xi[-1] + pad_x, yi[0] - pad_y, yi[-1] + pad_y)
+
+
+def _map_axes(ax, r, small=False):
+    _style(ax)
+    fs = 6.5 if small else 8
+    ax.tick_params(labelsize=fs - 1)
+    if not small:
+        what = "detector" if r["domain"] == "detector" else r["label"]
+        ax.set_xlabel(f"{what} x [{r['unit']}]", fontsize=fs, color=INK)
+        ax.set_ylabel(f"{what} y [{r['unit']}]", fontsize=fs, color=INK)
+
+
+def _band_text(r):
+    w = r["wavelengths"]
+    return (f"{w[0] * 1e3:.1f} nm" if len(w) == 1 else
+            f"band {min(w) * 1e3:.0f}–{max(w) * 1e3:.0f} nm ({len(w)} wavelengths)")
+
+
+INPUT_NAMES = {"unpolarized": "unpolarized", "x": "linear x", "y": "linear y",
+               "45": "linear +45°", "-45": "linear −45°", "angle": "linear",
+               "rcp": "right circular", "lcp": "left circular"}
+
+
+def draw_transmission_map(fig, r, title=""):
+    """The transmission field map of polarization.field_maps (interpolated, with the
+    sample points)."""
+    fig.clear()
+    ax = fig.add_subplot(111)
+    _map_axes(ax, r)
+    T = np.asarray(r["T_map"])
+    im = ax.imshow(T, origin="lower", extent=_map_extent(r), cmap="viridis", aspect="equal",
+                   interpolation="bilinear")
+    X, Y = np.meshgrid(r["x"], r["y"])
+    ax.plot(X.ravel(), Y.ravel(), "o", ms=3, mfc="none", mec="white", mew=0.8)
+    cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cb.ax.tick_params(labelsize=7)
+    cb.set_label("transmission", fontsize=8)
+    n = len(r["x"])
+    Ts = np.asarray(r["T"])
+    head = (f"Transmission · {INPUT_NAMES.get(r['input'], r['input'])} · {_band_text(r)} · "
+            f"{n} × {len(r['y'])} samples")
+    sub = f"min {np.nanmin(Ts):.4f}, max {np.nanmax(Ts):.4f}, mean {np.nanmean(Ts):.4f}"
+    ax.set_title(((title + "\n") if title else "") + head + "\n" + sub, fontsize=8.5,
+                 color=INK, loc="left")
+
+
+def draw_mueller_map(fig, r, normalize=True, title=""):
+    """The 16 Mueller-matrix elements of polarization.field_maps as field maps (each
+    with its own color scale); normalize: m_ij / m_00 (m_00 stays the transmission)."""
+    from .polarization import normalized
+
+    fig.clear()
+    Mm = np.asarray(r["M_map"])
+    Ms = np.asarray(r["M"])
+    if normalize:
+        Mm, Ms = normalized(Mm), normalized(Ms)
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
+
+    ext = _map_extent(r)
+    # elements below this are rounding noise of the ray trace: shown as zero
+    tiny = 1e-9 * max(float(np.nanmax(np.abs(Mm[..., 0, 0]))), 1e-300)
+    def fmt(lo, hi):
+        """Tick labels with as many digits as the range needs."""
+        span = max(hi - lo, 1e-300)
+        mag = max(abs(lo), abs(hi), 1e-300)
+        digits = int(np.clip(np.ceil(np.log10(mag / span)) + 2, 2, 8))
+        return FuncFormatter(lambda v, _: f"{v:.{digits}g}")
+
+    gs = fig.add_gridspec(4, 4, hspace=0.6, wspace=0.65, top=0.83, bottom=0.05, left=0.05,
+                          right=0.96)
+    for i in range(4):
+        for j in range(4):
+            ax = fig.add_subplot(gs[i, j])
+            _map_axes(ax, r, small=True)
+            z = np.where(np.abs(Mm[..., i, j]) < tiny, 0.0, Mm[..., i, j])
+            zs = np.where(np.abs(Ms[..., i, j]) < tiny, 0.0, Ms[..., i, j])
+            lo, hi = np.nanmin(z), np.nanmax(z)
+            if i == j:  # transmission and depolarization-like terms: their own range
+                cmap, vmin, vmax = "viridis", lo, hi
+            else:
+                v = max(abs(lo), abs(hi))
+                cmap, vmin, vmax = "RdBu_r", -v, v
+            if vmax - vmin < 1e-12 * max(abs(vmax), 1.0):
+                pad = 1e-6 * max(abs(vmax), 1.0)
+                vmin, vmax = vmin - pad, vmax + pad
+            if not np.any(z):  # zero everywhere: no scale to show
+                ax.imshow(z, origin="lower", extent=ext, cmap="Greys", vmin=-1, vmax=1,
+                          aspect="auto")
+            else:
+                im = ax.imshow(z, origin="lower", extent=ext, cmap=cmap, vmin=vmin, vmax=vmax,
+                               aspect="auto", interpolation="bilinear")
+                cb = fig.colorbar(im, ax=ax, fraction=0.08, pad=0.03, format=fmt(vmin, vmax))
+                cb.ax.yaxis.set_major_locator(MaxNLocator(3))
+                cb.ax.tick_params(labelsize=5.5)
+            name = f"m{i}{j}" + ("" if (i, j) == (0, 0) or not normalize else "/m00")
+            if (i, j) == (0, 0):
+                name += " (transmission)"
+            rng = ("0" if not np.any(zs) else
+                   f"{np.nanmin(zs):.4g} … {np.nanmax(zs):.4g}")
+            ax.set_title(f"{name}\n{rng}", fontsize=6.5, color=INK)
+            if i < 3:
+                ax.set_xticklabels([])
+            if j > 0:
+                ax.set_yticklabels([])
+    what = "detector" if r["domain"] == "detector" else r["label"]
+    head = (f"Mueller matrix (pupil average){', normalized to m00' if normalize else ''} · "
+            f"{INPUT_NAMES.get(r['input'], r['input'])} transmission in m00\n"
+            f"{_band_text(r)} · {len(r['x'])} × {len(r['y'])} samples, interpolated · "
+            f"axes: {what} x, y [{r['unit']}]")
+    fig.suptitle(((title + "\n") if title else "") + head, fontsize=8.5, color=INK, x=0.01,
+                 ha="left")
