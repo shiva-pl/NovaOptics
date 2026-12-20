@@ -392,7 +392,18 @@ def test_operand_catalog_and_hidden_merit_listing():
 
     cat = OPS.catalog()
     names = [e["name"] for e in cat]
-    assert "OPDX" in names and "EFFL" in names and "ZPLM" not in names
+    assert "OPDX" in names and "EFFL" in names
+    # ZPLM itself is not listed, only its macros (each with its number)
+    assert all(e["i1"] is not None for e in cat if e["name"] == "ZPLM")
+    from novaoptics.engine.operands import macro
+
+    @macro(997, "a test macro")
+    def _m(ctx, op):
+        return 0.0
+
+    m = [e for e in OPS.catalog() if e["name"] == "ZPLM" and e["i1"] == 997]
+    assert len(m) == 1 and m[0]["doc"] == "a test macro"
+    del OPS.MACROS[997]
     effl = next(e for e in cat if e["name"] == "EFFL")
     assert effl["source"] == "standard" and effl["params"] == (("Int2", "wave"),)
     assert next(e for e in cat if e["name"] == "OPDX")["source"] == "built in"
