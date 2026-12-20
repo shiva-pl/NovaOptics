@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
@@ -152,13 +153,21 @@ class MeritEditor(QtWidgets.QWidget):
         v.addWidget(self.doc)
 
         row = QtWidgets.QHBoxLayout()
-        for text, fn in (("Add operand", self.add_row), ("Delete", self.delete_rows),
+        for text, fn in (("Add operand", self.add_row),
+                         ("Operands…", self.show_operands),
+                         ("Delete", self.delete_rows),
                          ("Import Zemax .mf…", self.import_mf),
                          ("Load operand definitions…", self.load_defs),
                          ("Save…", self.save), ("Open…", self.open)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
+        b = QtWidgets.QPushButton("Hidden terms…")
+        b.setToolTip("what the merit function contains besides its rows: the performance "
+                     "block's sampling, the failed-ray penalty, the first-order targets and "
+                     "the built-in constraints")
+        b.clicked.connect(self.show_hidden)
+        row.addWidget(b)
         row.addStretch(1)
         self.status = QtWidgets.QLabel("")
         row.addWidget(self.status)
@@ -342,6 +351,47 @@ class MeritEditor(QtWidgets.QWidget):
         self._fill()
         self.table.scrollToBottom()
 
+    def add_operand(self, name, i1=None):
+        """Append a row of operand type `name` (a ZPLM macro: i1 = its number), weight 1,
+        in every configuration, and select it."""
+        self.ops = self._read_rows()
+        self.ops.append(MF.Operand(name, None, int(i1 or 0), weight=1.0))
+        self.ops = list(MF.numbered(self.ops))
+        self.values = self.contrib = None
+        self._fill()
+        t = len(self.shown) - 1
+        self.table.setCurrentCell(t, C_TYPE)
+        self.table.scrollToBottom()
+        self.status.setText(f"added {name}{f' {i1}' if i1 else ''}: set its parameters, "
+                            "target and weight")
+
+    def show_operands(self):
+        """The operand viewer (every defined operand; add one to the rows)."""
+        dlg = getattr(self, "_operand_viewer", None)
+        if dlg is None:
+            dlg = self._operand_viewer = OperandViewer(self)
+            dlg.add_requested.connect(self.add_operand)
+        dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def show_hidden(self):
+        """The hidden terms of the design's (applied) merit function, as text."""
+        if self.design is None:
+            return None
+        dlg = HiddenTermsDialog(self.design, self._unapplied(), self)
+        dlg.show()
+        return dlg
+
+    def _unapplied(self):
+        if self.design.problem.merit is None:
+            return False  # the built-in default is in use (the listing says so)
+        try:
+            return self.merit_function() != self.design.problem.merit
+        except Exception:  # noqa: BLE001 - a half-edited row
+            return True
+
     def delete_rows(self):
         self.ops = self._read_rows()
         rows = sorted({i.row() for i in self.table.selectedItems()}, reverse=True)
@@ -459,3 +509,197 @@ class MeritEditor(QtWidgets.QWidget):
         self.ops = list(mf.operands)
         self.values = self.contrib = None
         self._fill()
+
+
+class OperandViewer(QtWidgets.QDialog):
+    """Every defined operand (standard, built in, from operand files and merit scripts,
+    ZPLM macros): type, parameters, scope, source, description.  *Add to editor* (or a
+    double click) appends a row of the selected type."""
+
+    add_requested = Signal(str, object)  # operand type, macro number (or None)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Optimization operands")
+        self.resize(900, 520)
+        v = QtWidgets.QVBoxLayout(self)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(QtWidgets.QLabel("filter"))
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("type or words of the description")
+        self.filter.textChanged.connect(self._apply_filter)
+        h.addWidget(self.filter, 1)
+        self.count = QtWidgets.QLabel("")
+        h.addWidget(self.count)
+        v.addLayout(h)
+        self.table = QtWidgets.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(("type", "parameters", "scope", "source",
+                                              "description"))
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.setWordWrap(False)
+        hh = self.table.horizontalHeader()
+        for c in range(4):
+            hh.setSectionResizeMode(c, QtWidgets.QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        self.table.cellDoubleClicked.connect(lambda r, _c: self.add_selected())
+        self.table.currentCellChanged.connect(lambda r, *_: self._show_doc(r))
+        v.addWidget(self.table, 1)
+        self.doc = QtWidgets.QLabel("")
+        self.doc.setWordWrap(True)
+        self.doc.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(self.doc)
+        h = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Load operand definitions…")
+        b.clicked.connect(self._load)
+        h.addWidget(b)
+        h.addStretch(1)
+        self.add_button = QtWidgets.QPushButton("Add to editor")
+        self.add_button.setDefault(True)
+        self.add_button.clicked.connect(self.add_selected)
+        h.addWidget(self.add_button)
+        b = QtWidgets.QPushButton("Close")
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        v.addLayout(h)
+        self.entries = []
+
+    def refresh(self):
+        """Re-read the registry (operands may have been loaded since)."""
+        self.entries = OPS.catalog()
+        self.table.setRowCount(len(self.entries))
+        for r, e in enumerate(self.entries):
+            name = e["name"] + (f" {e['i1']}" if e["i1"] is not None else "")
+            pars = ", ".join(f"{c}: {lab}" for c, lab in e["params"]) or "–"
+            scope = "all configurations at once" if e["scope"] == "system" else "per configuration"
+            for c, text in enumerate((name, pars, scope, e["source"], e["doc"])):
+                it = QtWidgets.QTableWidgetItem(text)
+                if c == 4:
+                    it.setToolTip(e["doc"])
+                self.table.setItem(r, c, it)
+        self._apply_filter()
+        if self.table.currentRow() < 0 and self.entries:
+            self.table.setCurrentCell(0, 0)
+
+    def _apply_filter(self, *_):
+        words = self.filter.text().lower().split()
+        shown = 0
+        for r, e in enumerate(self.entries):
+            text = " ".join((e["name"], str(e["i1"] or ""), e["doc"], e["source"])).lower()
+            hide = not all(w in text for w in words)
+            self.table.setRowHidden(r, hide)
+            shown += not hide
+        self.count.setText(f"{shown} of {len(self.entries)}")
+
+    def _show_doc(self, r):
+        if not 0 <= r < len(self.entries):
+            self.doc.setText("")
+            return
+        e = self.entries[r]
+        pars = "; ".join(f"{c} = {lab}" for c, lab in e["params"]) or "no parameters"
+        self.doc.setText(f"<b>{e['name']}{' ' + str(e['i1']) if e['i1'] is not None else ''}"
+                         f"</b> ({e['source']}): {e['doc']}<br>{pars}")
+
+    def selected(self):
+        r = self.table.currentRow()
+        if not 0 <= r < len(self.entries) or self.table.isRowHidden(r):
+            return None
+        return self.entries[r]
+
+    def add_selected(self):
+        e = self.selected()
+        if e is not None:
+            self.add_requested.emit(e["name"], e["i1"])
+
+    def _load(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Operand definitions", "",
+                                                        "Python (*.py)")
+        if not path:
+            return
+        try:
+            OPS.load_file(path)
+        except Exception as e:  # noqa: BLE001
+            QtWidgets.QMessageBox.critical(self, "Operand definitions", str(e))
+            return
+        self.refresh()
+
+
+class HiddenTermsDialog(QtWidgets.QDialog):
+    """A text listing of the merit function's hidden part (meritfn.hidden_listing): the
+    definitions at once; *Show current values* evaluates them (in the background)."""
+
+    done = Signal(int, object)
+
+    def __init__(self, design, unapplied=False, parent=None):
+        super().__init__(parent)
+        self.design = design
+        self.setWindowTitle(f"Hidden merit terms: {design.name}")
+        self.resize(860, 640)
+        self._token = 0
+        v = QtWidgets.QVBoxLayout(self)
+        if design.problem.merit is None:
+            note = ("The design has no merit function: the optimizer uses the built-in "
+                    "default below. Apply in the editor to use the editor's merit function.")
+        else:
+            note = ("The merit function as applied to the design." +
+                    (" The editor has changes that are not applied yet: Apply to include "
+                     "them." if unapplied else ""))
+        self.note = QtWidgets.QLabel(note)
+        self.note.setWordWrap(True)
+        v.addWidget(self.note)
+        self.text = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.text.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        self.text.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        v.addWidget(self.text, 1)
+        h = QtWidgets.QHBoxLayout()
+        self.values_button = QtWidgets.QPushButton("Show current values")
+        self.values_button.setToolTip("evaluate every first-order and constraint residual "
+                                      "(0: a hinged constraint is satisfied)")
+        self.values_button.clicked.connect(self.show_values)
+        h.addWidget(self.values_button)
+        self.status = QtWidgets.QLabel("")
+        h.addWidget(self.status, 1)
+        b = QtWidgets.QPushButton("Copy")
+        b.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(
+            self.text.toPlainText()))
+        h.addWidget(b)
+        b = QtWidgets.QPushButton("Close")
+        b.clicked.connect(self.close)
+        h.addWidget(b)
+        v.addLayout(h)
+        self.done.connect(self._on_done)
+        d = design
+        self.text.setPlainText(MF.hidden_listing(d.problem, d.spec))
+
+    def show_values(self):
+        """Evaluate the residuals in the background; the listing is replaced when done."""
+        self._token += 1
+        token = self._token
+        d = self.design
+        self.values_button.setEnabled(False)
+        self.status.setText("evaluating (compiles on first use)…")
+
+        def job():
+            try:
+                r = MF.hidden_listing(d.problem, d.spec, d.params)
+            except Exception as e:  # noqa: BLE001 - shown in the dialog
+                r = e
+            try:
+                self.done.emit(token, r)
+            except RuntimeError:  # the dialog is gone
+                pass
+
+        threading.Thread(target=job, daemon=True, name="novaoptics-hidden-merit").start()
+
+    def _on_done(self, token, r):
+        if token != self._token:
+            return
+        self.values_button.setEnabled(True)
+        if isinstance(r, Exception):
+            self.status.setText(f"evaluation failed: {r}")
+            return
+        self.text.setPlainText(r)
+        self.status.setText("current values shown")

@@ -595,6 +595,29 @@ The merit value is sqrt(Σ w (v − t)² / Σ w) over the block's samples and th
 Zemax reports it. The merit function is saved with the design and can be saved and
 opened on its own (`.merit.json`).
 
+Two buttons in the *Merit function* tab show what is defined and what the table does
+not show:
+* **Operands…** opens the operand viewer: every defined operand type.
+  * The types come from the standard ones (`oplib.py`), `OPDX`, files loaded with
+    *Load operand definitions…*, merit scripts, and `ZPLM` macros.
+  * Each shows its parameters (which of Int1 … Data6 it uses), its scope (per
+    configuration, or all at once), its source and its description, with a filter.
+  * *Add to editor* (or a double click) appends a row of that type, in every
+    configuration, with weight 1 (`operands.catalog()`).
+* **Hidden terms…** lists the part of the merit that has no rows
+  (`meritfn.hidden_listing`):
+  * the performance block's sampling per configuration (wavelengths, fields, pupil
+    samples, residual count, total weight) and the failed-ray penalty;
+  * the first-order targets with their weights;
+  * every built-in constraint with its settings: glass centre and edge thickness, air
+    gaps, a stop staying in its air space, no hemispheres, back focal distance, track,
+    model glasses in the glass map, ideal-phase terms.
+
+  It shows the merit as applied, or the built-in default when the design has none.
+  *Show current values* evaluates each first-order and constraint residual, weighted
+  (0 when a hinged constraint is satisfied; `merit.hidden_terms`, labels from
+  `merit.hidden_labels`, kept in step with the residuals).
+
 **Operands** are Python functions. The standard ones are built in (`engine/oplib.py`):
 EFFL, AXCL, CENX/CENY, RAIN, MAXX/MINN/DIFF, OPLT/OPGT, the mechanical bounds CTGT/CTLT,
 MNCG/MXCG, MNCA/MXCA, MNEG, MNEA, DMLT/DMGT, real-ray data REAX/REAY (local) and

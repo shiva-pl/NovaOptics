@@ -664,3 +664,105 @@ def from_dict(d):
     ops = tuple(Operand(**{k: tup(v) for k, v in op.items()}) for op in d.get("operands", ()))
     return MeritFunction(default=dm, operands=ops, constraints=d.get("constraints", True),
                          first_order=d.get("first_order", True))
+
+
+# ------------------------------------------------------------------- hidden terms
+def hidden_listing(problem, spec, params=None, cfg=None):
+    """A text listing of what the merit function contains besides its operand rows: the
+    performance block's sampling, the failed-ray penalty, the first-order targets, the
+    mechanical / glass / phase constraints and their settings.  With `params`, the
+    current value of every first-order and constraint residual (hinged constraints: 0
+    when satisfied)."""
+    from . import merit as EM
+
+    cfg_v = {k: float(v) for k, v in (cfg or EM.make_cfg()).items()}
+    b = EM.hidden_blocks(problem)
+    mf = problem.merit
+    n_conf = len(problem.configs)
+    L = []
+    head = "the built-in default merit (no merit function)" if mf is None else \
+        f"merit function with {len(mf.operands)} operand row(s), {len(mf.active())} active"
+    L += [f"Merit: {head}; {n_conf} configuration(s).", ""]
+    # the performance block
+    L.append("1. Image quality")
+    if b["performance"]:
+        dm = mf.default
+        L.append(f"   Performance block: {dm.describe(n_conf)}, weight {dm.weight:g}.")
+        for c in _default_configs(dm, problem):
+            d = _block_data(problem, spec, dm, c)
+            nf = len(_default_fields(dm, spec))
+            n_pupil = 1 + dm.rings * dm.arms
+            wl = ", ".join(f"{w * 1e3:.1f}" for w in d["wls"])
+            L.append(f"   configuration {c + 1}: wavelengths {wl} nm, {nf} field(s), "
+                     f"{n_pupil} pupil samples each; {len(d['wls']) * nf * n_pupil} "
+                     f"wavefront residuals{' + ray errors (x, y)' if dm.spot else ''}; "
+                     f"total weight {float(np.sum(d['w'])):.4g}.")
+        L.append(f"   Failed rays: {EM.MISS:g} per ray (in the performance block).")
+    elif b["image"]:
+        t = problem.targets
+        L.append(f"   Built-in: RMS wavefront (waves, piston removed) and ray errors (spot "
+                 f"weight w_spot = {cfg_v['w_spot']:g}) over {1 + t.n_rings * t.n_arms} pupil "
+                 f"samples ({t.n_rings} rings × {t.n_arms} arms), every field and "
+                 "wavelength of each configuration, weighted by the field, wavelength and "
+                 "configuration weights.")
+        L.append(f"   Failed rays: {EM.MISS:g} per ray.")
+    else:
+        L.append("   none (operand rows only)")
+        L.append(f"   Failed rays: {EM.MISS:g} per ray, charged in the built-in blocks below "
+                 "(and each operand row charges its own).")
+    L.append("")
+    # first order and mechanics
+    t = problem.targets
+    L.append("2. First-order targets" + ("" if b["first"] else ": off"))
+    if b["first"]:
+        efls = [c.efl if c.efl is not None else t.efl for c in problem.configs]
+        if not any(efls):
+            L.append("   none set (no focal-length target)")
+        else:
+            L.append(f"   focal length {', '.join('–' if e is None else f'{e:g} mm' for e in efls)}"
+                     f" (per configuration), weight w_efl = {cfg_v['w_efl']:g}")
+            if t.max_distortion is not None:
+                L.append(f"   |distortion| ≤ {t.max_distortion:g} at every field, weight "
+                         f"w_dist = {cfg_v['w_dist']:g}")
+    L.append("")
+    L.append("3. Constraints" + ("" if b["mech"] else ": off"))
+    if b["mech"]:
+        L.append(f"   weight w_constraint = {cfg_v['w_constraint']:g}; glass centre "
+                 f"thickness {cfg_v['tmin']:g}–{cfg_v['tmax']:g} mm, edge ≥ "
+                 f"{cfg_v['emin']:g} mm; air gaps ≥ {cfg_v['gmin']:g} mm (centre and edge); "
+                 f"back focal distance ≥ {cfg_v['bfd_min']:g} mm"
+                 + (f"; total track ≤ {t.max_track:g} mm" if t.max_track is not None else "")
+                 + "; semi-diameters from the rays of each configuration.")
+        L.append(f"   model glasses inside the glass bounds (weight w_glass = "
+                 f"{cfg_v['w_glass']:g}){' and the catalog glass map' if t.region else ''};"
+                 f" ideal-phase higher terms weighted by sqrt(mu), mu = {cfg_v['mu']:g}.")
+    L.append("")
+    if b["first"] or b["mech"]:
+        if params is None:
+            for c, conf in enumerate(problem.configs):
+                lab = EM.hidden_labels(problem, spec, conf, b["first"], b["mech"])
+                L.append(f"   configuration {c + 1}{(' ' + conf.name) if conf.name else ''}: "
+                         f"{len(lab)} residual(s)")
+                L += [f"     {g:<12} {text}" for g, text in lab]
+        else:
+            for c, (conf, rows) in enumerate(zip(problem.configs,
+                                                 EM.hidden_terms(params, problem, spec, cfg))):
+                active = sum(1 for *_, v in rows if abs(v) > 0)
+                L.append(f"   configuration {c + 1}{(' ' + conf.name) if conf.name else ''}: "
+                         f"{len(rows)} residual(s), {active} non-zero (sum of squares "
+                         f"{sum(v * v for *_, v in rows):.4g})")
+                L.append(f"     {'group':<12} {'residual':>12}  term (weighted; hinged "
+                         "constraints: 0 when satisfied)")
+                L += [f"     {g:<12} {v:>12.4g}  {text}" for g, text, v in rows]
+    else:
+        L.append("   (no first-order or constraint residuals)")
+    import textwrap
+
+    out = []
+    for line in L:  # wrap the prose, keep the tables
+        if len(line) > 96 and not line.startswith("     "):
+            ind = " " * (len(line) - len(line.lstrip()))
+            out += textwrap.wrap(line, 96, subsequent_indent=ind + "  ")
+        else:
+            out.append(line)
+    return "\n".join(out)

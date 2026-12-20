@@ -377,3 +377,45 @@ def test_own_wavelength_weights_integrate_the_spectrum():
     share = np.array([1.0, 2.0, 1.0]) / 4 * 3  # equal weights: 1 per configuration
     assert np.sum(weighted**2, 1) == pytest.approx(share * np.sum(equal**2, 1), rel=1e-12)
     assert MF.default_weight(dataclasses.replace(q), sp) == pytest.approx(3.0)
+
+
+def test_operand_catalog_and_hidden_merit_listing():
+    """Every defined operand is listed with its parameters and source; the hidden
+    terms' labels match the residuals the merit adds, one for one."""
+    import dataclasses
+    import sys
+    from pathlib import Path
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import meritfn as MF
+    from novaoptics.engine import operands as OPS
+
+    cat = OPS.catalog()
+    names = [e["name"] for e in cat]
+    assert "OPDX" in names and "EFFL" in names and "ZPLM" not in names
+    effl = next(e for e in cat if e["name"] == "EFFL")
+    assert effl["source"] == "standard" and effl["params"] == (("Int2", "wave"),)
+    assert next(e for e in cat if e["name"] == "OPDX")["source"] == "built in"
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_tolerance import SPEC, cooke
+
+    prob, P = cooke()
+    prob = dataclasses.replace(prob, targets=EM.Targets(efl=50.0, max_distortion=0.01))
+    text = MF.hidden_listing(prob, SPEC)
+    assert "built-in default merit" in text and "|distortion| ≤ 0.01" in text
+    lab = EM.hidden_labels(prob, SPEC, prob.configs[0])
+    rows = EM.hidden_terms(P, prob, SPEC)[0]
+    assert [t for _, t, _ in rows] == [t for _, t in lab]  # labels in step
+    # EFL, 3 distortions; 3 lenses x 5, two air spaces (6 with the stop, 4), BFD; 3 glasses
+    assert len(lab) == 1 + 3 + 15 + 6 + 4 + 1 + 12
+    # a thinner L2 violates the minimum thickness: its residual is non-zero
+    P2 = {"s": [dict(p) for p in P["s"]], "mc": P["mc"]}
+    P2["s"][3]["t"] = P2["s"][3]["t"] * 0 + 1.0
+    rows2 = dict(((t, v) for _, t, v in EM.hidden_terms(P2, prob, SPEC)[0]))
+    assert rows2["glass 4–5 (model): centre thickness ≥ tmin"] == pytest.approx(10.0)
+    # a merit function without constraints and first-order targets: nothing hidden there
+    mf = MF.MeritFunction(default=MF.DefaultMerit(), operands=(MF.Operand("EFFL", None, 0, 2),),
+                          constraints=False, first_order=False)
+    text = MF.hidden_listing(dataclasses.replace(prob, merit=mf), SPEC, P)
+    assert "Performance block" in text and "Constraints: off" in text
+    assert "no first-order or constraint residuals" in text

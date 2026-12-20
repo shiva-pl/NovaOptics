@@ -302,7 +302,9 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     focal-length target as arrays (see config_data).  `image`, `first`, `mech` switch
     the image-quality, first-order and mechanics / glass / phase blocks (a merit
     function supplies its own image quality); `miss` the MISS penalty for failed rays
-    (a merit function's performance block has its own)."""
+    (a merit function's performance block has its own).  The first-order and mechanics
+    residuals are labelled by `hidden_labels` (the merit editor's hidden terms): change
+    both together."""
     from .trace import sag
 
     system, targets = problem.system, problem.targets
@@ -531,4 +533,93 @@ def _rms_wfe(params, problem: Problem, spec: Spec, vp=0.0, own=False):
         data, _ = config_data(spec, conf, problem.targets)
         data = {k: jnp.asarray(v) for k, v in data.items()}
         res.append(_rms_one(config_surfaces(params, problem, c), problem, spec, data, vp, own))
+    return res
+
+
+# ---------------------------------------------------------------- the hidden terms
+def hidden_labels(problem: Problem, spec: Spec, conf: Config, first=True, mech=True):
+    """Labels of the first-order and mechanics residuals `_config_residuals` adds for one
+    configuration (image=False, miss=False), in its order.  Surface numbers are 1-based.
+    Keep in step with `_config_residuals`: `hidden_terms` checks the count."""
+    system, targets = problem.system, problem.targets
+    data, _ = config_data(spec, conf, targets)
+    out = []
+    if _any_efl(problem) and first:
+        out.append(("first order", "focal length: (EFL − target) / target × w_efl"
+                    + ("" if data["use_efl"] else " (no target in this configuration: 0)")))
+        if targets.max_distortion is not None:
+            for f in data["fields"]:
+                out.append(("first order", f"distortion at field ({f[0]:g}, {f[1]:g}) ≤ "
+                            f"{targets.max_distortion:g} × w_dist (hinge)"))
+    if not mech:
+        return out
+    S = system.surfaces
+    for a, b, mid in _runs(system):
+        if S[a].material not in ("air", "", "vacuum"):
+            ramp = " (ramped while morphing)" if any(a == f for f, _ in problem.morphing) else ""
+            out += [("constraints", f"glass {a + 1}–{b + 1} ({S[a].material}): centre thickness "
+                     f"≥ tmin{ramp}"),
+                    ("constraints", f"glass {a + 1}–{b + 1}: centre thickness ≤ tmax"),
+                    ("constraints", f"glass {a + 1}–{b + 1}: edge thickness ≥ emin{ramp}")]
+        else:
+            out += [("constraints", f"air {a + 1}–{b + 1}: centre gap ≥ gmin"),
+                    ("constraints", f"air {a + 1}–{b + 1}: edge gap ≥ gmin")]
+            for k in mid:
+                out += [("constraints", f"surface {a + 1} stays in front of surface {k + 1} "
+                         "within its semi-diameter"),
+                        ("constraints", f"surface {b + 1} stays behind surface {k + 1} "
+                         "within its semi-diameter")]
+        for k in (a, b):
+            out.append(("constraints", f"surface {k + 1}: |c| × semi-diameter ≤ 0.8 (no "
+                        "hemisphere)"))
+    out.append(("constraints", "back focal distance ≥ bfd_min"))
+    if targets.max_track is not None:
+        out.append(("constraints", f"total track ≤ {targets.max_track:g} mm"))
+    for k, s in enumerate(S):
+        if s.material == "model":
+            g = [f"n_d ≥ {G.ND_BOUNDS[0]:g}", f"n_d ≤ {G.ND_BOUNDS[1]:g}",
+                 f"V_d ≥ {G.VD_BOUNDS[0]:g}", f"V_d ≤ {G.VD_BOUNDS[1]:g}"]
+            if targets.region is not None:
+                g.append("inside the catalog's glass map")
+            out += [("glass", f"surface {k + 1} model glass: {t}") for t in g]
+        if s.phase in ("ideal", "glass") and s.n_phase > 1:
+            out += [("phase", f"surface {k + 1}: phase term rho^{j + 2} [waves] × sqrt(mu)")
+                    for j in range(s.n_phase - 1)]
+    return out
+
+
+def hidden_blocks(problem: Problem):
+    """Which built-in blocks the residuals contain: dict(image, first, mech, miss,
+    performance) (see `residuals`)."""
+    mf = problem.merit
+    if mf is None:
+        return dict(image=True, first=True, mech=True, miss=True, performance=False)
+    return dict(image=False, first=mf.first_order, mech=mf.constraints,
+                miss=mf.default is None, performance=mf.default is not None)
+
+
+def hidden_terms(params, problem: Problem, spec: Spec, cfg=None):
+    """Current values of the first-order and mechanics residuals, per configuration:
+    [[(group, label, value), ...], ...] (0: satisfied for the hinged constraints)."""
+    cfg = make_cfg() if cfg is None else cfg
+    b = hidden_blocks(problem)
+    any_efl = _any_efl(problem)
+
+    def fn(p):
+        out = []
+        for c, conf in enumerate(problem.configs):
+            data, iref = config_data(spec, conf, problem.targets)
+            data = {k: jnp.asarray(v) for k, v in data.items()}
+            out.append(_config_residuals(config_surfaces(p, problem, c), problem, spec, data,
+                                         iref, cfg, any_efl, image=False, first=b["first"],
+                                         mech=b["mech"], miss=False))
+        return out
+
+    vals = [np.asarray(v, float) for v in compiled("hidden terms", problem, spec, fn)(params)]
+    res = []
+    for conf, v in zip(problem.configs, vals):
+        lab = hidden_labels(problem, spec, conf, b["first"], b["mech"])
+        if len(lab) != len(v):  # out of step with _config_residuals: show them unlabeled
+            lab = [("residual", f"#{k + 1}") for k in range(len(v))]
+        res.append([(g, t, float(x)) for (g, t), x in zip(lab, v)])
     return res

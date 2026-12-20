@@ -115,6 +115,43 @@ def defined(name):
     return name.upper() in REGISTRY or name.upper() in BUILTIN
 
 
+def source(name):
+    """Where an operand is defined: "built in", "standard" (oplib.py), "merit script"
+    or "user file" (load_file)."""
+    key = name.upper()
+    if key in BUILTIN:
+        return "built in"
+    fn = REGISTRY.get(key)
+    mod = getattr(fn, "__module__", "") or ""
+    if mod.endswith("oplib") or mod.endswith(".operands"):
+        return "standard"
+    if "meritscript" in mod or mod.startswith("novaoptics_merit"):
+        return "merit script"
+    return "user file"
+
+
+def catalog():
+    """Every defined operand and macro, sorted by name: dicts with "name" (the row type),
+    "i1" (the macro number for ZPLM macros, else None), "doc", "params" (the labels of
+    the columns it uses: (column, label) pairs), "scope" and "source"."""
+    cols = ("Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5", "Data6")
+    out = []
+    for name in sorted(set(REGISTRY) | set(BUILTIN)):
+        if name == "ZPLM":
+            continue
+        out.append({"name": name, "i1": None, "doc": DOCS.get(name, ""),
+                    "params": tuple((c, lab) for c, lab in zip(cols, labels(name)) if lab),
+                    "scope": scope(name), "source": source(name)})
+    for num in sorted(MACROS):
+        fn = MACROS[num]
+        out.append({"name": "ZPLM", "i1": num, "doc": DOCS.get(f"ZPLM {num}", ""),
+                    "params": (("Int1", f"macro {num}"),),
+                    "scope": "config", "source": "macro (" + (
+                        "standard" if (getattr(fn, "__module__", "") or "").endswith("oplib")
+                        else "user") + ")"})
+    return out
+
+
 class Context:
     """What an operand sees: one configuration of the design.
 

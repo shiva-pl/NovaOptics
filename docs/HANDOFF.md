@@ -336,6 +336,15 @@ bar above the drawing's right corner (`ax.scale_length`).
   `gui/objects.py`), Merit, Performance, Image analysis, Image simulation
   (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Prescription, System
   (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+- **Merit function tab** (`gui/meriteditor.py`): *Operands…* opens `OperandViewer`
+  (`operands.catalog()`: name, macro number, doc, used columns, scope, `source()`;
+  filter; `add_requested` → `MeritEditor.add_operand`, a row in all configurations
+  with weight 1). *Hidden terms…* opens `HiddenTermsDialog`
+  (`meritfn.hidden_listing(problem, spec, params=None)` for the applied merit;
+  *Show current values* runs it with params in a thread). The labels
+  (`merit.hidden_labels`) mirror `_config_residuals`' first-order and mechanics blocks
+  loop for loop; `merit.hidden_terms` falls back to numbered rows if the counts differ,
+  and `tests/test_meritfn.py` checks they agree. Change both together.
 - **Polarization tab**: settings stored as `design.polarization`
   (`runner.polarization_of`); `settings_changed` invalidates the Image analysis
   (`_polarization_key` is part of the analysis request when enabled); field maps in a

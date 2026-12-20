@@ -401,6 +401,83 @@ def test_merit_editor_and_saved_merit_function(tmp_path):
     app.processEvents()
 
 
+def test_operand_viewer_and_hidden_merit_terms(tmp_path):
+    """The Merit function tab's operand viewer (filter, add a row, operands loaded from
+    a file appear) and the listing of the merit function's hidden part."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import dataclasses
+    import sys
+    import time
+
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.engine import meritfn as MF
+    from novaoptics.gui import meriteditor as ME
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_tolerance import SPEC, cooke
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    prob, P = cooke()
+    prob = dataclasses.replace(prob, targets=EM.Targets(efl=50.0))
+    d = R.EngineDesign("cooke", prob, P, SPEC)
+    w = ME.MeritEditor()
+    w.show_design(d)
+    v = w.show_operands()
+    assert not v.isHidden() and v.table.rowCount() >= 30
+    v.filter.setText("focal length")
+    names = [v.entries[r]["name"] for r in range(v.table.rowCount()) if not v.table.isRowHidden(r)]
+    assert "EFFL" in names and "OPDX" not in names and v.count.text().startswith(str(len(names)))
+    r = next(r for r, e in enumerate(v.entries) if e["name"] == "EFFL")
+    v.table.setCurrentCell(r, 0)
+    assert "EFFL" in v.doc.text() and "wave" in v.doc.text()
+    v.add_selected()
+    assert w.table.rowCount() == 1 and w.table.item(0, ME.C_TYPE).text() == "EFFL"
+    op = w.merit_function().operands[0]
+    assert (op.name, op.config, op.weight) == ("EFFL", None, 1.0)
+    assert w.table.horizontalHeaderItem(ME.C_PAR + 1).text() == "wave"
+    # operands from a file show up after a refresh
+    f = tmp_path / "ops.py"
+    f.write_text("from novaoptics.engine.operands import operand\n"
+                 "@operand('ZZTEST', 'a test operand', params=('surface',))\n"
+                 "def zz(ctx, op):\n    return 0.0\n")
+    from novaoptics.engine import operands as OPS
+
+    OPS.load_file(f)
+    v.refresh()
+    e = next(e for e in v.entries if e["name"] == "ZZTEST")
+    assert e["source"] == "user file" and e["params"] == (("Int1", "surface"),)
+    v.close()
+    # the hidden terms: the built-in default before Apply, the definitions, then values
+    h = w.show_hidden()
+    text = h.text.toPlainText()
+    assert "built-in default merit" in text and "focal length 50 mm" in text
+    assert "glass 1–2 (model): centre thickness ≥ tmin" in text
+    assert "no merit function" in h.note.text()
+    w.apply()
+    h2 = w.show_hidden()
+    assert "1 operand row(s)" in h2.text.toPlainText() and "not applied" not in h2.note.text()
+    w.constraints.setChecked(False)
+    h3 = w.show_hidden()
+    assert "not applied yet" in h3.note.text()
+    h3.close()
+    w.constraints.setChecked(True)
+    h2.show_values()
+    t0 = time.time()
+    while not h2.values_button.isEnabled() and time.time() - t0 < 300:
+        app.processEvents()
+        time.sleep(0.02)
+    assert h2.status.text() == "current values shown", h2.status.text()
+    assert "non-zero (sum of squares" in h2.text.toPlainText()
+    for dlg in (h, h2):
+        dlg.close()
+    w.close()
+    w.deleteLater()
+    app.processEvents()
+
+
 def test_image_analysis_views_and_wavelength_split():
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
