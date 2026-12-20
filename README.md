@@ -868,6 +868,54 @@ tracers agree to 1e-14 mm on all four example designs.
     color. Off-axis fields of a folded off-axis paraboloid agree to 0.5 %, and the
     polychromatic MTF to 0.02. Single precision and the NumPy kernels agree with
     double / C++ to 1e-4 / 1e-9.
+* **Gaussian beamlet PSF and MTF** (`engine.gbd`): the field anywhere behind the
+  system as a coherent sum of Gaussian beamlets carried by the real rays.
+  * **Decomposition.** An n × n grid of beamlets fills the entrance pupil, spacing
+    d = EPD / n, 1/e amplitude radius w = overlap · d. Their sum reproduces the pupil
+    field to exp(−π² overlap²): 4e-5 at the default overlap 1. Each beamlet starts at
+    its waist (object at infinity) or with the spherical wave's curvature on the
+    z = 0 plane (finite object).
+  * **Propagation.** Each beamlet rides a base ray. Forward-mode derivatives of the
+    trace with respect to the launch position and direction give the 4 × 4 transverse
+    ray matrix [[A, B], [C, D]] after every surface (positions in the plane
+    perpendicular to the ray, momenta n times the direction cosines). This is the
+    rays' AD-carried neighbourhood. The complex curvature then follows
+    Q′ = (C + DQ)(A + BQ)⁻¹, and the amplitude det(A + BQ)^−½.
+  * **Gouy phase.** The branch of that square root is tracked surface by surface:
+    across a gap of length L in index n, det gains the factor det(I + (L/n)Q), whose
+    factors (1 + sλ) never cross the negative real axis. A surface multiplies det by
+    a real number, whose sign is 0 or π. Taking the principal branch instead loses
+    3 % of the Strehl ratio of a perfect relay with an intermediate focus.
+  * **Evaluation.** At any point, each beamlet is propagated from its base ray to the
+    plane through that point, U ∝ det(I + sQ)^−½ exp(i k₀ [L + n dz + dr·Q(s)dr / 2]),
+    and the beamlets are summed coherently. The point may lie on the image surface, on
+    a **defocused plane** or near a caustic. There is no far-field assumption, and no
+    grid growing as NA² z: the cost is beamlets × points.
+  * **Apertures.** Beamlets whose base ray falls outside a surface's mechanical
+    semi-diameter (`sd` > 0) are removed. This approximates the aperture's
+    diffraction: the edge is soft over a beamlet width.
+  * **Units.** Strehl units are relative to all beamlets arriving in phase at the grid
+    center, each on its own base ray (in focus, also for a defocused plane). The
+    irradiance `I_abs` is in units of the entrance pupil's, and `captured` is the share
+    of the decomposed beam's power on the grid. The centering and the MTF follow the
+    FFT PSF's.
+  * **Validity.** A beamlet is a paraxial beam about its base ray. Its focal spot,
+    λ F n / (π · overlap), bounds the region where the sum is valid (42 µm at F/5 with
+    the default 48 beamlets per side), and its width must stay small against the
+    scale over which the wavefront's curvature changes. Strong aberrations need more
+    beamlets.
+  * **Checks** (`tests/test_gbd.py`):
+    * A perfect F/5 lens gives Strehl 1.000, the Airy pattern to 3 % of the peak, and
+      the paraxial through-focus curve [sin(u/4)/(u/4)]² to 4e-3. All of the
+      decomposed beam's power falls on a 256-pixel grid (1.002: energy is
+      conserved).
+    * A perfect 1:1 relay (a focus inside the system), a paraboloid mirror and a
+      finite object all give Strehl 1.000.
+    * A 0.7 semi-diameter passes 49 % of the power.
+    * The Cooke triplet at 10° matches the FFT PSF with correlation 0.9999 and Strehl
+      within 0.01 (0.627 against 0.634), and its MTF within 0.03. It takes 0.3 s
+      once compiled, where the 2-D Rayleigh–Sommerfeld grid would need
+      7504 × 11995 samples.
 * **Polar ↔ cartesian images** (`novaoptics.polar`): vectorized cubic-spline
   resampling (periodic in φ, continued through the origin), 30–100× faster than the
   former Pol2Cart / Cart2Pol and more accurate (1e-5 on a smooth test image).
@@ -880,10 +928,14 @@ tilt removed by default (centered on its own image point) or placed where it lan
 around the reference chief ray (dispersion and lateral color visible; the tilt moves
 the grid instead of being sampled on the pupil, so a far-off PSF does not alias); the
 pupil sampling of the PSF and MTF (it sets the image window, λ / (NA · 2/(n − 1)), and
-the MTF's resolution); the PSF / MTF **algorithm**: FFT (Fraunhofer, the default) or
+the MTF's resolution); the PSF / MTF **algorithm**: FFT (Fraunhofer, the default),
 Rayleigh–Sommerfeld (2-D), with its precision (double, or single: about twice as fast)
 and kernels (C++ AVX-512 or NumPy; greyed out when RSDiffraction is not installed; the
-status line shows the grid, step and kernels used); *log scale* (on by default) shows the FFT and Rayleigh–Sommerfeld
+status line shows the grid, step and kernels used), or **Gaussian beamlets**, with the
+beamlets across the pupil (24–96, default 48), the overlap (default 1), a **defocus**
+(the PSF on a plane that far behind the image surface) and *semi-diameters clip*
+(vignetting); the status line shows the beamlets, their waist, the clipped ones and the
+power on the grid; *log scale* (on by default) shows the FFT and Rayleigh–Sommerfeld
 PSF images over four decades (log10), off shows them linear (redrawn without
 recomputing). By default all wavelengths
 are evaluated on the selected configuration's image plane, polychromatic or one
@@ -1386,6 +1438,7 @@ novaoptics/
                    merits/ (built-in merit scripts, e.g. ring_focus), quadrature.py (pupil, field, spectrum),
                    rs.py (Rayleigh-Sommerfeld PSF, angular harmonics), rs2d.py
                    (Rayleigh-Sommerfeld PSF / MTF of any field, 2-D FFT, RSDiffraction),
+                   gbd.py (Gaussian beamlet decomposition: PSF, MTF, through focus),
                    objects.py (native objects:
                    placement, add / remove, vary flags, solves), tolerance.py
                    (tolerancing: sensitivity analysis), tolscripts/ (criterion scripts),
@@ -1441,11 +1494,19 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
 * **Phase-space ranking is blind to "sphere-friendliness".** The best aspheric
   architecture need not be the best all-spherical one. Ranking architectures by
   their materialized (not just phase-space) merit is the obvious fix.
-* **Toward diffraction.** The FFT PSF works from the exit pupil; the
+* **Toward diffraction.** The FFT PSF works from the exit pupil. The
   Rayleigh–Sommerfeld PSFs propagate a geometric field from a plane behind the last
   surface, so diffraction at earlier apertures (and fields near caustics) is not
   modelled, and the 2-D grid grows as NA² z (fast systems with a long back focus are
-  costly). The rays already carry their local wavefront through AD, so
-  Gaussian-beamlet launching from those rays is the natural next route.
+  costly).
+  * The Gaussian beamlets (`engine.gbd`) now launch from the rays' AD-carried
+    neighbourhood. They give the field near focus, through focus and near caustics at
+    a cost independent of the back focus, and vignetting by semi-diameters.
+  * Their limits: an aperture's diffraction is approximated by removing beamlets, so
+    its edge is a beamlet width soft. The beamlets are not re-decomposed at
+    intermediate apertures, which strongly diffracting systems (a pinhole, a spatial
+    filter) would need. They stay paraxial about their base rays, so very strong
+    aberrations need many beamlets.
+  * The beamlets and the Rayleigh–Sommerfeld propagation are both scalar.
 * **Toward freeform.** Nothing in the morph is tied to rotational symmetry. Phase
   screens and the phase-to-sag hand-off extend directly to XY polynomials.

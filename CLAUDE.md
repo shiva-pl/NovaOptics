@@ -98,6 +98,10 @@ Patterns that hold across the engine:
   - `bundle` aims the chief ray at the stop (implicit `custom_jvp`) and returns image
     points, OPD and the chief rays.
   - Never produce NaN; flag rays through `ok` instead.
+  - Diffraction: the FFT PSF (`analysis.py`), Rayleigh–Sommerfeld (`rs.py`, `rs2d.py`)
+    and Gaussian beamlets (`gbd.py`: ray matrices from `jax.jacfwd` of `trace_ray`,
+    the Gouy phase unwrapped gap by gap) are the PSF / MTF algorithms of
+    `analysis.compute`.
 - **Tolerancing** (`engine/tolerance.py`, window `gui/tolerancing.py`).
   - Cases perturb the parameters of one *toleranced model* (hidden pose / return
     breaks around what moves, folds unfolded), never its structure. So all cases

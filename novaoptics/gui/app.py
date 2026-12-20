@@ -194,7 +194,9 @@ def _analysis(req):
                 psf_algorithm=o.get("algorithm", "fft"),
                 rs_options=dict(precision=o.get("rs_precision", "double"),
                                 backend=o.get("rs_backend", "auto")),
-                polarization=_polarization_setup(o.get("polarization")))
+                polarization=_polarization_setup(o.get("polarization")),
+                gbd_options=dict(zip(("n", "overlap", "defocus_um", "apertures"),
+                                     o.get("gbd", (48, 1.0, 0.0, True)))))
     if view == "overview":
         views = ("spot", "psf") if split else ("spot", "opd", "psf", "mtf")
     else:
@@ -301,6 +303,16 @@ def _analysis_summary(panels):
             r = data["rs"]["results"][0]
             parts.append(f"RS peak {data['rs']['peak']:.3f} ({data['rs']['backend']}, "
                          f"{r.n_rho} radial nodes, {2 * r.nmax + 1} harmonics)")
+        g = (data.get("psf") or data.get("mtf") or {}).get("gbd")
+        if g:
+            p_ = data.get("psf") or {}
+            text = (f"{g['beamlets']} Gaussian beamlets ({g['per_side']} across, waist "
+                    f"{g['waist_um']:.3g} µm)")
+            if g["removed"]:
+                text += f", {g['removed']} clipped or failed"
+            if "captured" in p_:
+                text += f", {p_['captured']:.1%} of the power on the grid"
+            parts.append(text)
         if len(panels) == 1 and "spot" in data:
             parts.append(f"working F/{data['spot']['fno_working']:.2f}")
         out.append((label + ": " if len(panels) > 1 else "") + " · ".join(parts))
@@ -799,7 +811,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "how the PSF and MTF are computed: FFT, the Fraunhofer transform of the exit "
             "pupil; Rayleigh-Sommerfeld, the exact scalar diffraction integral from a plane "
             "behind the last surface (2-D FFT direct integration, RSDiffraction; any field, "
-            f"slower; {RS2.backend_name() if rs_ok else 'not installed'})")
+            f"slower; {RS2.backend_name() if rs_ok else 'not installed'}); Gaussian beamlets, "
+            "a coherent sum of Gaussian beams carried by the real rays (the field on the "
+            "image or a defocused plane, no far-field assumption, vignetting by "
+            "semi-diameters)")
         self.rs_precision = QtWidgets.QComboBox()
         self.rs_precision.addItem("double", "double")
         self.rs_precision.addItem("single (faster)", "single")
@@ -810,8 +825,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rs_backend.addItem("NumPy", "numpy")
         self.rs_backend.setToolTip("Rayleigh-Sommerfeld element-wise stages: the compiled "
                                    "C++ kernels (AVX-512 where the CPU has it) or NumPy")
+        self.gbd_n = QtWidgets.QComboBox()
+        for n_ in (24, 32, 48, 64, 96):
+            self.gbd_n.addItem(f"{n_} × {n_}", n_)
+        self.gbd_n.setCurrentIndex(2)
+        self.gbd_n.setToolTip("Gaussian beamlets across the pupil (more: valid farther from "
+                              "the PSF center and for stronger aberrations; cost grows as n²)")
+        self.gbd_overlap = _spin(0.5, 3.0, 1.0, 0.1, 2, "")
+        self.gbd_overlap.setToolTip("beamlet waist / spacing (1: the sum is flat to 4e-5; "
+                                    "larger: wider beamlets, a narrower valid region in focus)")
+        self.gbd_defocus = _spin(-1e5, 1e5, 0.0, 5.0, 2, " µm")
+        self.gbd_defocus.setToolTip("the PSF on a plane this far behind the image surface "
+                                    "(along its normal): the beamlets give the field "
+                                    "anywhere, through focus and near caustics")
+        self.gbd_apertures = QtWidgets.QCheckBox("semi-diameters clip")
+        self.gbd_apertures.setChecked(True)
+        self.gbd_apertures.setToolTip("remove the beamlets whose base ray falls outside a "
+                                      "surface's mechanical semi-diameter (vignetting)")
         self._opt_widgets = {}
         self._rs_boxes = []
+        self._gbd_boxes = []
         for w_, lab, views_ in ((self.opd_tilt, "", ("overview", "opd")),
                                 (self.psf_tilt, "", ("overview", "psf")),
                                 (self.psf_log, "", ("overview", "psf", "rs")),
@@ -820,7 +853,11 @@ class MainWindow(QtWidgets.QMainWindow):
                                 (self.sampling, "pupil sampling", ("overview", "psf", "mtf")),
                                 (self.psf_algorithm, "algorithm", ("overview", "psf", "mtf")),
                                 (self.rs_precision, "precision", ("overview", "psf", "mtf")),
-                                (self.rs_backend, "kernels", ("overview", "psf", "mtf"))):
+                                (self.rs_backend, "kernels", ("overview", "psf", "mtf")),
+                                (self.gbd_n, "beamlets", ("overview", "psf", "mtf")),
+                                (self.gbd_overlap, "overlap", ("overview", "psf", "mtf")),
+                                (self.gbd_defocus, "defocus", ("overview", "psf", "mtf")),
+                                (self.gbd_apertures, "", ("overview", "psf", "mtf"))):
             box = QtWidgets.QWidget()
             hb = QtWidgets.QHBoxLayout(box)
             hb.setContentsMargins(0, 0, 0, 0)
@@ -831,6 +868,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._opt_widgets[box] = views_
             if w_ in (self.rs_precision, self.rs_backend):
                 self._rs_boxes.append(box)
+            if w_ in (self.gbd_n, self.gbd_overlap, self.gbd_defocus, self.gbd_apertures):
+                self._gbd_boxes.append(box)
         r3.addStretch(1)
         for w_ in (self.opd_tilt, self.psf_tilt):
             w_.toggled.connect(lambda _: self._refresh_analysis())
@@ -839,8 +878,11 @@ class MainWindow(QtWidgets.QMainWindow):
             w_.editingFinished.connect(self._refresh_analysis)
         self.sampling.currentIndexChanged.connect(lambda _: self._refresh_analysis())
         self.psf_algorithm.currentIndexChanged.connect(lambda _: self._analysis_controls())
-        for w_ in (self.rs_precision, self.rs_backend):
+        for w_ in (self.rs_precision, self.rs_backend, self.gbd_n):
             w_.currentIndexChanged.connect(lambda _: self._refresh_analysis())
+        for w_ in (self.gbd_overlap, self.gbd_defocus):
+            w_.editingFinished.connect(self._refresh_analysis)
+        self.gbd_apertures.toggled.connect(lambda _: self._refresh_analysis())
         lay.addWidget(self.opt_row)
         self._analysis_widgets()
         self.analysis_plot = PlotPanel((9, 7))
@@ -1225,8 +1267,10 @@ class MainWindow(QtWidgets.QMainWindow):
         split = not self.split_box.isHidden() and self.split_box.currentIndex() == 1
         self.rs_row.setVisible(view == "rs")
         rs2d = self.psf_algorithm.currentData() == "rs2d"
+        gbd = self.psf_algorithm.currentData() == "gbd"
         for box, views_ in self._opt_widgets.items():
-            box.setVisible(view in views_ and (rs2d or box not in self._rs_boxes))
+            box.setVisible(view in views_ and (rs2d or box not in self._rs_boxes)
+                           and (gbd or box not in self._gbd_boxes))
         self.field_box.setEnabled(view != "rs")
         self.wl_box.setEnabled(not split)
         self.analysis_config.setEnabled(not split)
@@ -1255,7 +1299,9 @@ class MainWindow(QtWidgets.QMainWindow):
                  ("algorithm", self.psf_algorithm.currentData()),
                  ("rs_precision", self.rs_precision.currentData()),
                  ("rs_backend", self.rs_backend.currentData()),
-                 ("polarization", _polarization_key(d))))
+                 ("polarization", _polarization_key(d)),
+                 ("gbd", (self.gbd_n.currentData(), self.gbd_overlap.value(),
+                          self.gbd_defocus.value(), self.gbd_apertures.isChecked()))))
 
     def _polarization_changed(self, d):
         """The design's polarization setup changed: the image analyses may use it."""

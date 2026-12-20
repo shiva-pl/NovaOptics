@@ -87,7 +87,9 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
     how = "FFT" if "remove_tilt" not in p else ("tilt removed" if p["remove_tilt"] else
                                                  "at the reference chief ray")
-    alg = "RS 2-D, " if p.get("algorithm") == "rs2d" else ""
+    alg = {"rs2d": "RS 2-D, ", "gbd": "beamlets, "}.get(p.get("algorithm"), "")
+    if p.get("algorithm") == "gbd" and p["gbd"].get("defocus_um"):
+        alg += f"defocus {p['gbd']['defocus_um']:g} µm, "
     if "transmission" in p:
         alg += f"polarized: {p.get('polarization', '')} T {p['transmission']:.3f}, "
     head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} µm px)"
@@ -106,8 +108,9 @@ def draw_mtf(ax, m, max_freq=None):
     ax.set_xlabel("spatial frequency [cycles/mm]", fontsize=8, color=INK)
     ax.set_ylabel("MTF", fontsize=8, color=INK)
     ax.legend(frameon=False, fontsize=7, labelcolor=INK)
-    _label(ax, "MTF (from the Rayleigh-Sommerfeld PSF)" if m.get("algorithm") == "rs2d"
-           else "MTF (from the PSF)")
+    _label(ax, {"rs2d": "MTF (from the Rayleigh-Sommerfeld PSF)",
+                "gbd": "MTF (from the Gaussian-beamlet PSF)"}.get(m.get("algorithm"),
+                                                                  "MTF (from the PSF)"))
 
 
 def draw_rs(fig, ax, r, log=True):

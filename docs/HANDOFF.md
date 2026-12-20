@@ -190,6 +190,30 @@ screen, mirror, stop, break, dummy and image.
   row; the RS ones are shown only with the RS algorithm (`_analysis_widgets`, now also
   run at start-up).
 
+**Gaussian beamlets** (`engine/gbd.py`; README *Gaussian beamlet PSF and MTF*)
+- `beamlets(params, system, spec, field, wl, n=48, overlap=1.0, apertures=True)`:
+  pupil grid of n x n cell centres inside the disc (+ the chief ray first), waist
+  w = overlap EPD / n, Q0 = i lambda / (pi w^2) (finite object: + 1/R0 on the z = 0
+  plane, the base ray started there with its path R0 added).
+- `_beamlet_fn` (compiled per (system, analysis._key(spec), apertures)): the base ray,
+  then `jax.jacfwd` of the perturbed trace -> transverse coordinates (planes
+  perpendicular to the base ray at its intercept after every surface; basis
+  `polarization.exit_basis` of the surface frame) -> [S, 4, 4]. Q and det(A + B Q0)
+  per surface; Gouy unwrapped: predicted arg + sum of principal args of
+  (1 + s lambda_i(Q)) over the gap, then snapped to {0, pi} against the direct arg
+  (the surface's real factor). Apertures: base ray outside `sd` (> 0) of any acting
+  surface (or the stop) removes the beamlet.
+- `_sum` / `field_at`: jitted coherent sum, `lax.map` over chunks of 256 points; 2 x 2
+  closed forms for Q(s) and det; det^(-1/2) as the product of principal square roots
+  of (1 + s lambda) (continuous from s = 0).
+- `psf` (psf_grid's grid, centers and I_ideal; `analysis.psf_grid` now returns
+  `centers_mm`, the tilt-removed PSF center per wavelength), `mtf_psf` (4 n_mtf pixels
+  at lambda_min F / 4), `focus_scan`, `perfect_peak` (Strehl reference), `_input_power`
+  (overlap integral of the decomposed beam).
+- `analysis.compute(psf_algorithm="gbd", gbd_options={n, overlap, defocus_um,
+  apertures})`; GUI options `gbd_n`, `gbd_overlap`, `gbd_defocus`, `gbd_apertures`
+  (`_gbd_boxes`, shown for the algorithm only; part of the analysis key).
+
 **Tolerancing** (`engine/tolerance.py`; README *Tolerancing*)
 - `Setup(tolerances, groups, criterion, script, compensator, defaults, signature,
   compensators, negligible)`;
@@ -396,6 +420,7 @@ bar above the drawing's right corner (`ax.scale_length`).
 |---|---|
 | (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
 | (branch `tolerancing`) | polarization ray tracing, coatings, transmission and Mueller field maps, Polarization tab; system-wide detector |
+| (branch `tolerancing`) | Gaussian beamlet decomposition (`engine/gbd.py`): PSF / MTF algorithm, defocused planes, through focus, vignetting by semi-diameters |
 | `5fc58f6` | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
 | `c555e7a` | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
 | `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
@@ -433,12 +458,16 @@ priority:
 2. **Stale docstrings** (§3).
 3. **Finite objects, next steps:** angle fields with a finite object, the object
    distance as a variable / configuration operand (it is static now), virtual objects.
-4. **Polarization, next steps:** a coating editor in the GUI (stacks are Python-only),
+4. **Gaussian beamlets, next steps:** re-decomposition at intermediate apertures (field
+   stops, pinholes: the beam re-sampled into new beamlets there), the vector
+   (polarization) field per beamlet, an adaptive beamlet count from the wavefront's
+   curvature variation, the beamlets in the image simulation's PSFs.
+5. **Polarization, next steps:** a coating editor in the GUI (stacks are Python-only),
    measured metal data, polarization pupil maps (ellipses, retardance and
    diattenuation per ray), Lu-Chipman decomposition of the field maps, coatings keyed
    by object instead of surface index (a structural edit can move them), the vector
    pupil in the RS PSFs and the image simulation.
-5. **Image simulation, next steps:**
+6. **Image simulation, next steps:**
    - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
      Still needed: a temperature-map input in the GUI, dense spectral sampling across
      the responsivity band instead of only the system's wavelengths, and emissivity.
@@ -446,17 +475,17 @@ priority:
    - Color pictures as true spectra (e.g. reflectance spectra) rather than reflectance
      in the sensor's own channels.
    - A detector center other than the image of field (0, 0).
-6. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+7. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-7. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+8. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
-8. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+9. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
    `Obj.before` / `Obj.after` and their negative distances after mirrors.
-9. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+10. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
    README *Performance*).
-10. **Pipeline next steps** listed in the README:
+11. **Pipeline next steps** listed in the README:
    - multi-lens growth beyond 5 elements isn't monotone;
    - architectures could be ranked by their materialized merit;
    - Gaussian beamlets.
@@ -505,6 +534,14 @@ The rule for new operands is in README *Merit functions*.
   - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
 - **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
   modelled. There is no vignetting analysis beyond `ok`, and no ghost analysis.
+- **Gaussian beamlets:**
+  - Apertures act by removing beamlets (soft edge over a beamlet width); no
+    re-decomposition at intermediate apertures. Scalar.
+  - Valid within the beamlets' focal spot, lambda F n / (pi overlap), of the base
+    rays (42 µm at F/5 with 48 beamlets per side, overlap 1): the PSF's far wings are
+    damped by that envelope.
+  - A finite object's beamlets are launched on the z = 0 plane with an obliquity
+    weight |d_z| (approximate at large object-space NA).
 - **Polarization:**
   - Metal n, k are approximate tables. No birefringence, no diffraction efficiency.
   - Coatings are stored by surface index: a structural edit can shift them (a coating
@@ -621,6 +658,13 @@ The rule for new operands is in README *Merit functions*.
   - It holds for any parameterization: tilts, global placement, solves, and Zemax
     systems whose distances after mirrors are legitimately negative.
   - Dummy surfaces and the stop don't count, so virtual reference planes still work.
+- **Gaussian beamlets ride the AD-differentiated base rays.** The ABCD matrices come
+  from `jax.jacfwd` of `trace_ray` (the same rays as every other analysis), not from a
+  separate paraxial or differential-ray trace. Rejected: complex-ray tracing (a second
+  tracer in complex arithmetic) and the principal branch of det^(-1/2) (it flips the
+  sign of some beamlets after a focus: a perfect relay lost 3 % Strehl). Defaults
+  48 beamlets per side and overlap 1, after comparing with the Airy pattern and the
+  paraxial through-focus curve (32 / 1.5 left the rings 30 % low).
 - **Polarization ray tracing reuses the scalar tracer's rays.** `trace_ray` returns
   the per-surface directions, normals and indices, and the PRT is built from them.
   Rejected: a second tracer (two sets of geometry to keep in sync). Coatings,

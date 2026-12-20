@@ -283,6 +283,8 @@ def mtf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, p=None)
     out["algorithm"] = p.get("algorithm", "fft")
     if "rs" in p:
         out["rs"] = p["rs"]
+    if "gbd" in p:
+        out["gbd"] = p["gbd"]
     return out
 
 
@@ -312,6 +314,7 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     total = ideal = None
     x = None
     offsets = []
+    centers = []  # the tilt-removed PSF center of each wavelength (image-local, mm)
     trans = []
     fd = jnp.asarray(field, float)
     rw = jnp.asarray(spec.ref_wavelength, float)
@@ -339,6 +342,8 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
             trans.append(float((a2 * q0 ** 2).sum() / a2.sum()))
         cL, cM = _dircos_fit(dirs, R_img, X, Y, mask)
         lam = w_l * 1e-3
+        centers.append(np.asarray(own, float) + np.array([cf[1] * lam / cL[1],
+                                                          cf[2] * lam / cM[2]]))
         if x is None:
             na = max(abs(cL[1]), abs(cM[2]), 1e-9)
             px = (pixel_um * 1e-3) if pixel_um else spec.ref_wavelength * 1e-3 / (2 * na) / 4
@@ -373,7 +378,7 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
     out = {"I": total / total.sum() if not outside else total, "I_ideal": ideal / ideal.sum(),
            "x_um": x * 1e3, "y_um": x * 1e3, "strehl": strehl, "dx_um": d_um, "dy_um": d_um,
            "wavelengths": list(wls), "remove_tilt": remove_tilt, "outside": outside,
-           "offsets_um": offsets}
+           "offsets_um": offsets, "centers_mm": centers}
     if polarization is not None:
         out["transmission"] = float(np.dot(wts, trans))
         out["polarization"] = polarization.input
@@ -383,7 +388,8 @@ def psf_grid(params, system: System, spec: Spec, field, wl=None, n=64, pixel_um=
 VIEWS = ("spot", "opd", "psf", "mtf", "rs")
 # PSF / MTF algorithms: Fraunhofer (matrix Fourier transform of the exit pupil), or the
 # Rayleigh-Sommerfeld integral by 2-D FFT direct integration (rs2d.py, RSDiffraction)
-PSF_ALGORITHMS = (("fft", "FFT (Fraunhofer)"), ("rs2d", "Rayleigh-Sommerfeld (2-D)"))
+PSF_ALGORITHMS = (("fft", "FFT (Fraunhofer)"), ("rs2d", "Rayleigh-Sommerfeld (2-D)"),
+                  ("gbd", "Gaussian beamlets"))
 
 
 def _pupil_amplitude(params, system, spec, X, Y):
@@ -400,7 +406,7 @@ def _pupil_amplitude(params, system, spec, X, Y):
 def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "psf", "mtf"),
             wl=None, rs_region=None, rs_view="cartesian", n=64, pad=4, opd_remove_tilt=False,
             psf_remove_tilt=True, psf_pixel_um=None, psf_size=128, mtf_sampling=64,
-            psf_algorithm="fft", rs_options=None, polarization=None):
+            psf_algorithm="fft", rs_options=None, polarization=None, gbd_options=None):
     """The requested analyses (keys of VIEWS) at one field; wl=None: polychromatic (the
     OPD map then uses the reference wavelength).  The PSF is computed on a pixel grid
     (psf_pixel_um, psf_size pixels; tilt removed by default, see psf_grid); the MTF from an FFT
@@ -412,7 +418,10 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
     plane behind the last surface, rs2d.py: any field; one propagation per wavelength,
     shared by the PSF and the MTF).  rs_options: keywords of rs2d.field (sampling,
     precision, backend, n_rays, max_n).  polarization: a polarization.Setup for the
-    FFT PSF and MTF (vector pupil; the Rayleigh-Sommerfeld algorithms stay scalar)."""
+    FFT PSF and MTF (vector pupil; the other algorithms stay scalar).
+
+    psf_algorithm "gbd": Gaussian beamlet decomposition (gbd.py), with gbd_options
+    (n: beamlets per side, overlap, defocus_um, apertures)."""
     out = {}
     if psf_algorithm not in dict(PSF_ALGORITHMS):
         raise ValueError(f"unknown PSF algorithm {psf_algorithm!r}")
@@ -437,6 +446,18 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
         if "mtf" in views:
             out["mtf"] = mtf(params, system, spec, field, p=rs2d.mtf_psf(
                 params, system, spec, field, wl, mtf_sampling, fields=flds))
+        views = tuple(v for v in views if v not in ("psf", "mtf"))
+    if psf_algorithm == "gbd" and ("psf" in views or "mtf" in views):
+        from . import gbd
+
+        kw = dict(gbd_options or {})
+        if "psf" in views:
+            out["psf"] = gbd.psf(params, system, spec, field, wl, psf_pixel_um, psf_size,
+                                 psf_remove_tilt, **kw)
+        if "mtf" in views:
+            out["mtf"] = mtf(params, system, spec, field, p=gbd.mtf_psf(
+                params, system, spec, field, wl, int(mtf_sampling), **kw))
+            out["mtf"]["gbd"] = (out.get("psf") or {}).get("gbd")
         views = tuple(v for v in views if v not in ("psf", "mtf"))
     if "spot" in views:
         out["spot"] = spot_diagram(params, system, spec, field, wl=wl)
