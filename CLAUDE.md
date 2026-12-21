@@ -137,8 +137,8 @@ Patterns that hold across the engine:
 ## Working agreements
 
 - Commit and push after every change (a stop hook checks for uncommitted work). Branch:
-  `phase-first-poc`. End commit messages with the co-author and session trailers seen in
-  `git log`.
+  `tolerancing` (it continues `phase-first-poc`, the branch of pull request #1). End
+  commit messages with the co-author and session trailers seen in `git log`.
 - Don't put model identifiers in code or commit messages.
 - Never commit user-supplied design files (`.zmx`, `.mf`, `.ZPL`, AGF catalogs, manuals)
   or `~/.novaoptics/catalogs`. Tests must not depend on them.
