@@ -199,6 +199,13 @@ class LensDataEditor(QtWidgets.QWidget):
         self.st_split.setToolTip("split image planes; off: every configuration evaluated at "
                                  "all the design's wavelengths on its image plane")
         self.st_split.setChecked(True)
+        # the panel is narrow: lists as wide as it allows (their items show in full when
+        # open)
+        for box in (self.aperture, self.apod, self.apod_script):
+            box.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            box.setMinimumContentsLength(8)
+            box.view().setMinimumWidth(box.view().sizeHintForColumn(0) + 24)
+        self.apod_script.setMinimumWidth(60)
         general = QtWidgets.QWidget()
         f = QtWidgets.QFormLayout(general)
         f.setContentsMargins(8, 0, 0, 4)
