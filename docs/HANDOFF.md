@@ -354,8 +354,25 @@ bar above the drawing's right corner (`ax.scale_length`).
   Configurations (`LensDataEditor.config_widget`: `ctable` with configurations in
   columns; rows keyed by the vertical header's UserRole: "name", (surface, key) per
   parameter, "wavelengths", "efl"), Merit, Performance, Image analysis, Image
-  simulation (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Prescription,
-  Merit function (`gui/meriteditor.py`), Log.
+  simulation (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Universal plot
+  (`gui/uniplot.py`), Prescription, Merit function (`gui/meriteditor.py`), Log.
+- **System panel, Glass / Manufacturing limits** (per design): `runner.glass_and_limits`
+  / `set_glass_and_limits` (region = `load_catalog(catalog)` when used; `Targets.mech`,
+  `None` when the values are the defaults). `merit.mech_limits(targets, cfg)` feeds
+  `_config_residuals`' constraints, so every engine operation honours them without a
+  cfg argument. `design.preferred_glasses(catalog)` / `nearest_glasses` /
+  `snap_glasses(catalog=)` (cached per catalog path; the catalog is registered).
+  JSON saves `targets.mech`; the glass map reloads from the design's catalog when the
+  file exists (was always the default catalog). `new_design` copies the Start design
+  tab's limits.
+- **Universal plot** (`engine/uniplot.py`, `gui/uniplot.py`): `X_VARS` (wavelength,
+  field, config: the operand labels they sweep / need), `Y_VARS` (operand + unit +
+  transform; `y_choices(x)` adds every fitting registered operand), `compatible`,
+  `default_params`, `fixed_labels`, `Curve`, `evaluate` (sweep → spec wavelengths /
+  fields with configurations' own lists cleared, or the row's config; one
+  `MeritFunction` of rows → `operand_values`; NaN for failed points);
+  `plots.draw_universal`. The tab keeps typed parameters when x changes
+  (`_retarget`).
 - **Merit function tab** (`gui/meriteditor.py`): *Operands…* opens `OperandViewer`
   (`operands.catalog()`: name, macro number, doc, used columns, scope, `source()`;
   filter; `add_requested` → `MeritEditor.add_operand`, a row in all configurations

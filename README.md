@@ -1438,6 +1438,46 @@ specification in foldable sections. *Apply* updates the design.
     background.
 * **Fields:** angles or object heights, their normalization, *Field sampling…*.
 * **Wavelengths:** wavelengths and weights, *Wavelength sampling…*.
+* **Glass:** the design's catalog. With *real catalog glasses*, model glasses stay
+  inside that catalog's glass map (`Targets.region`, from its preferred glasses), and
+  *Design › Snap model glasses* picks from its preferred glasses
+  (`design.snap_glasses(catalog=)`).
+* **Manufacturing limits:** the design's own minimum and maximum glass centre
+  thickness, minimum edge thickness, minimum air gap and minimum back focal distance
+  (`Targets.mech`; `merit.mech_limits`).
+  * The built-in constraints use them in every operation on the design: optimizing,
+    adding an element, cementing, materializing, snapping.
+  * The *Hidden terms…* listing reports them.
+  * Values equal to the defaults are no override, so the problem (and its compiled
+    programs) stays the same.
+
+The Start design tab keeps its own Glass and Manufacturing limits for a new design's
+run; a new empty design starts from them, and later design steps can use different
+ones. The settings are saved with the design, and the glass map is reloaded from the
+design's own catalog.
+
+The **Universal plot** tab draws y = f(x) line plots of the selected design
+(`engine/uniplot.py`).
+* **x:** wavelength (a range and a number of points; default the design's band),
+  configuration, or field height (along y or x, from 0 to the largest field).
+* **y:** one or more variables, each a row with its fixed parameters as
+  `name=value` (e.g. `surface=1, wave=2, Px=0, Py=1`).
+  * The library: centroid x / y (CENX, CENY), the real ray angle of incidence (RAIN as
+    an angle in degrees, or its cosine), real ray coordinates (REAX, REAY, RAGY,
+    RAGZ), the wavefront at a pupil point (OPDX), EFFL, WFNO, AMAG.
+  * Any other registered operand that fits can also be plotted.
+* **What fits what** follows from the operand's parameters: a wavelength-number
+  parameter for wavelength; a field number or Hx / Hy for field height; any
+  per-configuration operand for configuration (not those comparing rows or
+  configurations). A variable that does not fit the chosen x stays in the list,
+  marked.
+* **How it is evaluated:** each point is an operand row.
+  * The sweep becomes the specification's wavelength or field list (each point refers
+    to its own entry), or the row's configuration.
+  * Every point of every curve is evaluated in one compiled program
+    (`meritfn.operand_values`).
+* **Plot:** two units share the plot with a second axis (dashed curves); *one plot per
+  variable* stacks them. *Copy data* gives the table as text.
 
 The **Configurations** tab (next to Layout) has one **column per configuration** and a
 row per configurable parameter. The rows are:
@@ -1491,7 +1531,7 @@ novaoptics/
                    gui/lensdata.py system editor (specification, configurations);
                    gui/meriteditor.py merit function editor; gui/samplers.py field
                    and wavelength sampling dialogs; gui/tolerancing.py tolerancing
-                   window; gui/imagesim.py, gui/polarization.py (tabs);
+                   window; gui/imagesim.py, gui/polarization.py, gui/uniplot.py (tabs);
                    gui/detector.py (the detector editor both use)
   engine/          general sequential surface engine: system.py (surfaces, frames),
                    trace.py, qpoly.py (Forbes Q), materials.py, analysis.py (spot,
@@ -1508,6 +1548,7 @@ novaoptics/
                    objects.py (native objects:
                    placement, add / remove, vary flags, solves), tolerance.py
                    (tolerancing: sensitivity analysis), tolscripts/ (criterion scripts),
+                   uniplot.py (universal plot: variables, sweeps),
                    imagesim.py (image simulation), detector.py (the system-wide
                    detector), polarization.py (polarization ray tracing, coatings,
                    transmission and Mueller field maps)

@@ -322,6 +322,7 @@ class LensDataEditor(QtWidgets.QWidget):
             f.addRow(lab, w_)
         self.limits_section = Section("Manufacturing limits", lw)
         v.addWidget(self.limits_section)
+        self._apod_changed()  # only the chosen apodization's parameters
 
         self.apply_btn = QtWidgets.QPushButton("Apply")
         self.apply_btn.setDefault(True)
@@ -386,6 +387,7 @@ class LensDataEditor(QtWidgets.QWidget):
             self.convert_btn.show()
             self._set_enabled(False)
             self._clear_configs()
+            self._show_element(d)
             return
         self.convert_btn.hide()
         self._set_enabled(True)
@@ -428,6 +430,32 @@ class LensDataEditor(QtWidgets.QWidget):
         self.st_ilc.setChecked(bool(st.get("ignore_lateral_color", False)))
         self.st_split.setChecked(bool(st.get("split", True)))
         self._load_configs()
+
+    def _show_element(self, d):
+        """An element design's specification, read-only (as its surface model has it)."""
+        try:
+            spec = R.engine_spec(d.spec)
+        except Exception:  # noqa: BLE001 - nothing to show
+            return
+        self.obj_inf.setChecked(True)
+        self.telecentric.setChecked(False)
+        self.afocal.setChecked(False)
+        self.aperture.blockSignals(True)
+        self.aperture.setCurrentIndex(self.aperture.findData("epd"))
+        self.aperture.blockSignals(False)
+        self._ap_kind = "epd"
+        self._aperture_changed()
+        self.ap_value.setText(f"{spec.epd:.10g}")
+        self.fields.setText("; ".join(f"{x:.10g},{y:.10g}" for x, y in spec.fields))
+        self.wls.setText(" ".join(f"{w:.10g}" for w in spec.wavelengths))
+        ww = spec.wl_weights
+        self.wlw.setText("" if len(set(ww)) <= 1 else " ".join(f"{w:.8g}" for w in ww))
+        self.apod.setCurrentIndex(0)
+        self._apod_changed()
+        self.efl.setText(f"{d.spec.efl:g}")
+        self.track.setText(f"{d.spec.max_track:g}")
+        self.use_cat.setChecked(bool(d.catalog))
+        self.cat_path.setText(d.catalog or "")
 
     def _apod_changed(self, *_):
         """Show the parameters of the chosen apodization (a script: its picker and the

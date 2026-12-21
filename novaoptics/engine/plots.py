@@ -103,7 +103,7 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     if p.get("afocal"):
         alg = "far field, " + alg
     head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} {u} px)"
-    _label(ax, head + ("\n" if len(head) > 52 else "  ") + f"Strehl {p['strehl']:.3f}")
+    _label(ax, head + "\n" + f"Strehl {p['strehl']:.3f}")
 
 
 def draw_mtf(ax, m, max_freq=None):
