@@ -380,20 +380,23 @@ def cement(problem: EM.Problem, params, spec: Spec, rear, glasses=None, steps=4,
 
 # --------------------------------------------------------------------------- glasses
 
-_PREFERRED = None
+_PREFERRED: dict = {}  # catalog path -> its preferred glasses
 
 
-def preferred_glasses():
-    """(name, n_d, V_d) of the preferred glasses of the default catalog."""
-    global _PREFERRED
-    if _PREFERRED is None:
-        from ..catalog import read_agf
-        from .materials import DEFAULT_AGF
+def preferred_glasses(catalog=None):
+    """(name, n_d, V_d) of the preferred glasses of an AGF catalog (default: the
+    repository's SCHOTT catalog); the catalog is registered so its glasses trace."""
+    from ..catalog import read_agf
+    from . import materials as M
 
-        gl = [g for g in read_agf(DEFAULT_AGF) if g.status == 1
+    path = str(catalog or M.DEFAULT_AGF)
+    if path not in _PREFERRED:
+        if catalog:
+            M.register_agf(path)
+        gl = [g for g in read_agf(path) if g.status == 1
               and "augmented reality" not in g.comment.lower()]
-        _PREFERRED = [(g.name, g.nd, g.vd) for g in gl]
-    return _PREFERRED
+        _PREFERRED[path] = [(g.name, g.nd, g.vd) for g in gl]
+    return _PREFERRED[path]
 
 
 def representative_glasses(k=8):
@@ -410,23 +413,25 @@ def representative_glasses(k=8):
     return [cat[j][0] for j in sorted(pick, key=lambda j: cat[j][2])]
 
 
-def nearest_glasses(nd, vd, k=3):
-    cat = preferred_glasses()
+def nearest_glasses(nd, vd, k=3, catalog=None):
+    cat = preferred_glasses(catalog)
     d = [((n - nd) / 0.1) ** 2 + ((v - vd) / 10.0) ** 2 for _, n, v in cat]
     return [cat[j][0] for j in np.argsort(d)[:k]]
 
 
-def snap_glasses(problem: EM.Problem, params, spec: Spec, k=3, iters=60, free=None):
+def snap_glasses(problem: EM.Problem, params, spec: Spec, k=3, iters=60, free=None,
+                 catalog=None):
     """Replace every model glass by a catalog glass: the `k` nearest preferred glasses
-    per surface in the (n_d/0.1, V_d/10) glass map, every combination (up to 27, else
-    nearest plus one alternative at a time) re-optimized over `free` (default: the
-    usual variables, without the glasses); the best merit wins."""
+    of `catalog` (an AGF path; default the SCHOTT catalog) per surface in the
+    (n_d/0.1, V_d/10) glass map, every combination (up to 27, else nearest plus one
+    alternative at a time) re-optimized over `free` (default: the usual variables,
+    without the glasses); the best merit wins."""
     S = problem.system.surfaces
     model = [i for i, s in enumerate(S) if s.material == "model"]
     if not model:
         return problem, params
-    opts = [nearest_glasses(float(params["s"][i]["nd"]), float(params["s"][i]["vd"]), k)
-            for i in model]
+    opts = [nearest_glasses(float(params["s"][i]["nd"]), float(params["s"][i]["vd"]), k,
+                            catalog) for i in model]
     combos = list(itertools.product(*opts))
     if len(combos) > 27:
         near = tuple(o[0] for o in opts)

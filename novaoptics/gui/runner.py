@@ -255,6 +255,30 @@ def to_json(d: Design) -> dict:
     }
 
 
+def glass_and_limits(d):
+    """(uses a catalog's glass map, catalog path, {tmin, tmax, emin, gmin, bfd_min}) of a
+    design: its own limits, else the merit's defaults."""
+    from ..engine import merit as EM
+
+    t = getattr(getattr(d, "problem", None), "targets", None)
+    lim = EM.mech_limits(t, {k: float(v) for k, v in EM.DEFAULT_CFG.items()})
+    return (t is not None and t.region is not None), d.catalog, lim
+
+
+def set_glass_and_limits(problem, spec, use_catalog, catalog, limits):
+    """The problem with the glass map of `catalog` (or none) and the given limits."""
+    import dataclasses as dc_
+
+    from ..engine import merit as EM
+
+    region = load_catalog(catalog, spec) if use_catalog and catalog else None
+    mech = tuple((k, float(limits[k])) for k in EM.MECH_KEYS if k in limits)
+    if all(abs(v - float(EM.DEFAULT_CFG[k])) < 1e-12 for k, v in mech):
+        mech = ()  # the defaults: no override (the problem, and its programs, unchanged)
+    return dc_.replace(problem, targets=dc_.replace(problem.targets, region=region,
+                                                    mech=mech or None))
+
+
 def detector_of(d):
     """The design's detector (engine.detector.Detector; the default one if unset)."""
     from ..engine.detector import Detector
@@ -515,7 +539,8 @@ def engine_to_json(d: EngineDesign) -> dict:
         "configs": [dc.asdict(c) for c in prob.configs],
         "targets": {"efl": t.efl, "max_distortion": t.max_distortion,
                     "max_track": t.max_track, "n_rings": t.n_rings, "n_arms": t.n_arms,
-                    "region": t.region is not None},
+                    "region": t.region is not None,
+                    "mech": None if t.mech is None else [list(m) for m in t.mech]},
         "spec": dc.asdict(d.spec),
         "params": {"s": [{k: np.asarray(v).tolist() for k, v in p.items()} for p in d.params["s"]],
                    "mc": [{k: float(v) for k, v in m.items()} for m in d.params["mc"]]},
@@ -543,12 +568,12 @@ def engine_from_json(row: dict) -> EngineDesign:
                     bool(row.get("telecentric", False)), bool(row.get("afocal", False)))
     configs = tuple(EM.Config(**{k: _tuples(v) for k, v in c.items()}) for c in row["configs"])
     t = dict(row["targets"])
+    t["mech"] = _tuples(t["mech"]) if t.get("mech") else None
     region = None
-    if t.pop("region", False):
-        region = load_catalog(DEFAULT_AGF, ESpec())  # glass map of the default catalog
     spec = ESpec(**{k: _tuples(v) for k, v in row["spec"].items()})
-    if region is not None:
-        region = load_catalog(DEFAULT_AGF, spec)
+    if t.pop("region", False):  # the glass map of the design's catalog (if it is there)
+        cat = row.get("catalog")
+        region = load_catalog(cat if cat and Path(cat).exists() else DEFAULT_AGF, spec)
     from ..engine import meritfn as MF
 
     prob = EM.Problem(system, configs, EM.Targets(region=region, **t),

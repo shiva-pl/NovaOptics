@@ -677,6 +677,8 @@ def hidden_listing(problem, spec, params=None, cfg=None):
     from . import merit as EM
 
     cfg_v = {k: float(v) for k, v in (cfg or EM.make_cfg()).items()}
+    cfg_v.update({k: float(v) for k, v in EM.mech_limits(problem.targets, cfg_v).items()})
+    own = " (the design's own limits)" if problem.targets.mech else ""
     b = EM.hidden_blocks(problem)
     mf = problem.merit
     n_conf = len(problem.configs)
@@ -728,7 +730,7 @@ def hidden_listing(problem, spec, params=None, cfg=None):
     L.append("")
     L.append("3. Constraints" + ("" if b["mech"] else ": off"))
     if b["mech"]:
-        L.append(f"   weight w_constraint = {cfg_v['w_constraint']:g}; glass centre "
+        L.append(f"   weight w_constraint = {cfg_v['w_constraint']:g}{own}; glass centre "
                  f"thickness {cfg_v['tmin']:g}–{cfg_v['tmax']:g} mm, edge ≥ "
                  f"{cfg_v['emin']:g} mm; air gaps ≥ {cfg_v['gmin']:g} mm (centre and edge); "
                  f"back focal distance ≥ {cfg_v['bfd_min']:g} mm"

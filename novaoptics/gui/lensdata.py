@@ -270,6 +270,59 @@ class LensDataEditor(QtWidgets.QWidget):
         self.wl_section = Section("Wavelengths", ww)
         v.addWidget(self.wl_section)
 
+        # ---- Glass (this design's: the glass map of model glasses, the snapping)
+        self.use_cat = QtWidgets.QCheckBox("Real catalog glasses (preferred only)")
+        self.use_cat.setToolTip("model glasses stay inside this catalog's glass map (of its "
+                                "preferred glasses); Design › Snap model glasses picks from "
+                                "its preferred glasses")
+        self.cat_path = QtWidgets.QLineEdit()
+        self.cat_path.setPlaceholderText("AGF catalog file")
+        browse = QtWidgets.QToolButton()
+        browse.setText("…")
+        browse.clicked.connect(self._browse_catalog)
+        self.cat_browse = browse
+        gw = QtWidgets.QWidget()
+        f = QtWidgets.QFormLayout(gw)
+        f.setContentsMargins(8, 0, 0, 4)
+        f.addRow(self.use_cat)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(self.cat_path, 1)
+        h.addWidget(browse)
+        f.addRow(h)
+        self.glass_section = Section("Glass", gw)
+        v.addWidget(self.glass_section)
+
+        # ---- Manufacturing limits (this design's: the built-in merit's constraints)
+        def mm(lo, hi, val, tip):
+            w = QtWidgets.QDoubleSpinBox()
+            w.setRange(lo, hi)
+            w.setDecimals(2)
+            w.setSingleStep(0.5)
+            w.setSuffix(" mm")
+            w.setValue(val)
+            w.setToolTip(tip)
+            return w
+
+        self.tmin = mm(0, 100, 2.0, "minimum centre thickness of a glass")
+        self.tmax = mm(0.1, 500, 8.0, "maximum centre thickness of a glass")
+        self.emin = mm(0, 100, 1.0, "minimum edge thickness of a glass")
+        self.gmin = mm(0, 100, 1.0, "minimum air gap, at the centre and at the edge")
+        self.bfd_min = mm(0, 1000, 5.0, "minimum back focal distance")
+        lw = QtWidgets.QWidget()
+        f = QtWidgets.QFormLayout(lw)
+        f.setContentsMargins(8, 0, 0, 4)
+        note = QtWidgets.QLabel("The built-in constraints of the merit (optimizing, adding, "
+                                "cementing, materializing).")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray")
+        f.addRow(note)
+        for lab, w_ in (("min centre thickness", self.tmin), ("max centre thickness", self.tmax),
+                        ("min edge thickness", self.emin), ("min air gap", self.gmin),
+                        ("min back focal distance", self.bfd_min)):
+            f.addRow(lab, w_)
+        self.limits_section = Section("Manufacturing limits", lw)
+        v.addWidget(self.limits_section)
+
         self.apply_btn = QtWidgets.QPushButton("Apply")
         self.apply_btn.setDefault(True)
         self.apply_btn.setToolTip("update the design (the specification and the "
@@ -313,7 +366,9 @@ class LensDataEditor(QtWidgets.QWidget):
                   self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
-                  self.apod_g, self.apod_script, self.apod_browse):
+                  self.apod_g, self.apod_script, self.apod_browse, self.use_cat,
+                  self.cat_path, self.cat_browse, self.tmin, self.tmax, self.emin, self.gmin,
+                  self.bfd_min):
             w.setEnabled(on)
 
     # ------------------------------------------------------------------ load
@@ -364,6 +419,11 @@ class LensDataEditor(QtWidgets.QWidget):
         self._apod_changed()
         self.efl.setText("" if prob.targets.efl is None else f"{prob.targets.efl:g}")
         self.track.setText("" if prob.targets.max_track is None else f"{prob.targets.max_track:g}")
+        use, cat, lim = R.glass_and_limits(d)
+        self.use_cat.setChecked(use)
+        self.cat_path.setText(cat or "")
+        for k in ("tmin", "tmax", "emin", "gmin", "bfd_min"):
+            getattr(self, k).setValue(float(lim[k]))
         st = d.stats or {}
         self.st_ilc.setChecked(bool(st.get("ignore_lateral_color", False)))
         self.st_split.setChecked(bool(st.get("split", True)))
@@ -395,6 +455,29 @@ class LensDataEditor(QtWidgets.QWidget):
                                                         "Python scripts (*.py)")
         if path:
             self.apod_script.setCurrentText(path)
+
+    def _browse_catalog(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Glass catalog", "",
+                                                        "Zemax glass catalogs (*.agf *.AGF)")
+        if path:
+            self.cat_path.setText(path)
+
+    def limits(self):
+        """{tmin, tmax, emin, gmin, bfd_min} [mm] of the panel."""
+        return {k: getattr(self, k).value() for k in ("tmin", "tmax", "emin", "gmin",
+                                                      "bfd_min")}
+
+    def catalog(self):
+        """The catalog path ("" for none); it must exist when the glass map is used."""
+        import os
+
+        path = self.cat_path.text().strip()
+        if self.use_cat.isChecked():
+            if not path:
+                raise ValueError("choose the glass catalog (an .agf file)")
+            if not os.path.exists(path):
+                raise ValueError(f"glass catalog not found: {path}")
+        return path
 
     def _finite(self):
         return not self.obj_inf.isChecked()
@@ -671,6 +754,10 @@ class LensDataEditor(QtWidgets.QWidget):
             max_track=float(self.track.text()) if self.track.text().strip() else None)
         prob = dataclasses.replace(d.problem, system=system, configs=tuple(configs),
                                    targets=targets)
+        if self.limits()["tmax"] <= self.limits()["tmin"]:
+            raise ValueError("the maximum centre thickness must exceed the minimum")
+        prob = R.set_glass_and_limits(prob, spec, self.use_cat.isChecked(), self.catalog(),
+                                      self.limits())
         params = {"s": P, "mc": mc}
         if ap != "epd":  # the entrance pupil it gives now (for scales, display, export)
             from ..engine.merit import config_surfaces
@@ -692,6 +779,7 @@ class LensDataEditor(QtWidgets.QWidget):
             return
         d = self.design
         d.problem, d.params, d.spec, d.free = prob, params, spec, free
+        d.catalog = self.cat_path.text().strip() or None
         d.stats = dict(d.stats or {}, ignore_lateral_color=self.st_ilc.isChecked(),
                        split=self.st_split.isChecked())
         self.changed.emit(d)

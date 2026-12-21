@@ -79,6 +79,9 @@ class Targets:
     n_rings: int = 6
     n_arms: int = 12
     region: object = None  # catalog.GlassSpace bounding model glasses (glass map hull)
+    # the design's own manufacturing limits, ((name, value), ...) of MECH_KEYS, used by
+    # the built-in constraints instead of the run's cfg values (None: cfg's)
+    mech: tuple = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,18 @@ class Problem:
 
 
 MISS = 1e3  # residual of a ray that fails (sqrt-weighted like the image samples)
+# manufacturing limits [mm]: min / max glass centre thickness, min glass edge, min air
+# gap (centre and edge), min back focal distance
+MECH_KEYS = ("tmin", "tmax", "emin", "gmin", "bfd_min")
+
+
+def mech_limits(targets, cfg):
+    """{tmin, tmax, emin, gmin, bfd_min}: the design's own limits (Targets.mech) over
+    the run's cfg values."""
+    out = {k: cfg[k] for k in MECH_KEYS}
+    if targets is not None and targets.mech:
+        out.update({k: float(v) for k, v in targets.mech if k in MECH_KEYS})
+    return out
 
 
 def key_name(i, k):
@@ -344,6 +359,7 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
         return jnp.concatenate([jnp.atleast_1d(o).ravel() for o in out]) if out else \
             jnp.zeros(0)
     # mechanics: clear semi-diameters from all rays of this configuration
+    lim = mech_limits(targets, cfg)
     sd = jnp.sqrt(jnp.max(jnp.sum(ev["local"][..., :2] ** 2, -1), axis=(0, 1, 2)) + 1e-12)
     cons = []
     S = system.surfaces
@@ -353,10 +369,10 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
         edge = t + sag(S[b], surfs[b], 0.0, h) - sag(S[a], surfs[a], 0.0, h)
         if S[a].material not in ("air", "", "vacuum"):
             ramp = cfg["s"] if any(a == f for f, _ in problem.morphing) else 1.0
-            cons += [_hinge(ramp * cfg["tmin"] - t), _hinge(t - cfg["tmax"]),
-                     _hinge(ramp * cfg["emin"] - edge)]
+            cons += [_hinge(ramp * lim["tmin"] - t), _hinge(t - lim["tmax"]),
+                     _hinge(ramp * lim["emin"] - edge)]
         else:
-            cons += [_hinge(cfg["gmin"] - t), _hinge(cfg["gmin"] - edge)]
+            cons += [_hinge(lim["gmin"] - t), _hinge(lim["gmin"] - edge)]
             # a stop / dummy surface in this air space must stay in air: neither lens
             # surface may cross its plane within its semi-diameter
             d1 = surfs[a]["t"]
@@ -369,7 +385,7 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
             cons.append(_hinge(jnp.abs(surfs[k]["c"]) * sd[k] - 0.8))
     last = max(k for k, s in enumerate(S) if s.interact == "refract" or s.interact == "reflect")
     bfd = sum((surfs[k]["t"] for k in range(last, len(S) - 1)), 0.0)
-    cons.append(_hinge(cfg["bfd_min"] - jnp.abs(bfd)))
+    cons.append(_hinge(lim["bfd_min"] - jnp.abs(bfd)))
     if targets.max_track is not None:
         track = sum((surfs[k]["t"] for k in range(len(S) - 1)), 0.0)
         cons.append(_hinge(track - targets.max_track))

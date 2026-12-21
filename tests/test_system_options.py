@@ -191,3 +191,51 @@ def test_system_panel_configurations_tab_and_start_design():
     assert ed.build()[0].system.afocal
     w.close()
     app.processEvents()
+
+
+def test_glass_and_limits_of_a_design(tmp_path):
+    """The System panel's Glass and Manufacturing limits are the design's own: they set
+    the built-in constraints and the glass map, are saved with the design, and a new
+    empty design starts from the Start design tab's."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import merit as EM
+    from novaoptics.gui import runner as R
+    from novaoptics.gui.app import MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    w = MainWindow()
+    prob, P = cooke()
+    d = R.EngineDesign("cooke", prob, EM.make_params(P["s"], prob), SPEC)
+    R.evaluate_engine(d)
+    w.add_design(d)
+    ed = w.lensdata
+    assert [s.toggle.text() for s in (ed.glass_section, ed.limits_section)] == [
+        "Glass", "Manufacturing limits"]
+    assert ed.tmin.value() == 2.0 and ed.bfd_min.value() == 5.0 and not ed.use_cat.isChecked()
+    assert ed.build()[0].targets.mech is None  # the defaults: no override
+    ed.tmin.setValue(2.5)
+    ed.use_cat.setChecked(True)
+    ed.cat_path.setText(str(tmp_path / "missing.agf"))
+    with pytest.raises(ValueError, match="not found"):
+        ed.build()
+    ed.cat_path.setText(str(R.DEFAULT_AGF))
+    prob2, params, spec, _ = ed.build()
+    assert dict(prob2.targets.mech)["tmin"] == 2.5 and prob2.targets.region is not None
+    rows = {t: v for _, t, v in EM.hidden_terms(params, prob2, spec)[0]}
+    assert rows["glass 4–5 (model): centre thickness ≥ tmin"] == pytest.approx(
+        10 * (2.5 - 1.9997), rel=1e-9)  # L2 (1.9997 mm) under the design's own minimum
+    ed.apply()
+    assert d.catalog == str(R.DEFAULT_AGF)
+    e = R.engine_from_json(json.loads(json.dumps(R.engine_to_json(d))))
+    assert e.problem.targets.mech == prob2.targets.mech and e.problem.targets.region is not None
+    # the Start design tab keeps its own limits, which a new empty design starts from
+    assert w.tmin.value() == 2.0
+    w.tmin.setValue(3.0)
+    n = w.new_design()
+    assert dict(n.problem.targets.mech)["tmin"] == 3.0
+    assert ed.design is n and ed.tmin.value() == 3.0
+    w.close()
+    app.processEvents()

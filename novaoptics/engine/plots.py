@@ -653,3 +653,55 @@ def draw_mueller_map(fig, r, normalize=True, title=""):
             f"axes: {what} x, y [{r['unit']}]")
     fig.suptitle(((title + "\n") if title else "") + head, fontsize=8.5, color=INK, x=0.01,
                  ha="left")
+
+
+# --------------------------------------------------------------------- universal plot
+def draw_universal(fig, r, separate=False):
+    """Line plots of uniplot.evaluate: every curve against x on one axes (a second
+    y axis when there are exactly two units), or one axes per curve."""
+    fig.clear()
+    curves = r["curves"]
+    xs = np.asarray(r["x"])
+    discrete = r.get("x_key") == "config"
+    style = dict(marker="o", ms=4, lw=1.5) if discrete or len(xs) < 12 else dict(lw=2)
+
+    def ylab(c):
+        return f"{c['label']}" + (f" [{c['unit']}]" if c["unit"] else "")
+
+    if separate and len(curves) > 1:
+        axes = fig.subplots(len(curves), 1, sharex=True, squeeze=False)[:, 0]
+        for k, (ax, c) in enumerate(zip(axes, curves)):
+            _style(ax)
+            ax.plot(xs, c["y"], color=SERIES[k % len(SERIES)], **style)
+            ax.set_ylabel(c["unit"] or "value", fontsize=8, color=INK)
+            ax.set_title(c["label"], fontsize=8.5, color=INK, loc="left")
+            ax.grid(color=GRID, lw=0.5)
+        axes[-1].set_xlabel(r["x_label"], fontsize=8, color=INK)
+    else:
+        ax = fig.add_subplot(111)
+        _style(ax)
+        units = []
+        for c in curves:
+            if c["unit"] not in units:
+                units.append(c["unit"])
+        twin = ax.twinx() if len(units) == 2 else None
+        if twin is not None:
+            _style(twin)
+            twin.spines["right"].set_visible(True)
+        lines = []
+        for k, c in enumerate(curves):
+            a = twin if twin is not None and c["unit"] == units[1] else ax
+            lines += a.plot(xs, c["y"], color=SERIES[k % len(SERIES)], label=ylab(c),
+                            ls="--" if a is twin else "-", **style)
+        ax.set_ylabel(units[0] or "value", fontsize=8, color=INK)
+        if twin is not None:
+            twin.set_ylabel((units[1] or "value") + "  (dashed)", fontsize=8, color=INK)
+        ax.set_xlabel(r["x_label"], fontsize=8, color=INK)
+        ax.grid(color=GRID, lw=0.5)
+        ax.legend(lines, [ln.get_label() for ln in lines], frameon=False, fontsize=7.5,
+                  labelcolor=INK, loc="best")
+        if r.get("design"):
+            ax.set_title(r["design"], fontsize=8.5, color=INK, loc="left")
+    if discrete:
+        for a in fig.axes:
+            a.set_xticks(xs)

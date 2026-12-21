@@ -38,6 +38,7 @@ from ..continuation import PATTERNS  # noqa: E402
 from . import runner as R  # noqa: E402
 from .imagesim import ImageSimPanel  # noqa: E402
 from .polarization import PolarizationPanel  # noqa: E402
+from .uniplot import UniversalPlotPanel  # noqa: E402
 from .lensdata import LensDataEditor  # noqa: E402
 from .objects import ObjectEditor  # noqa: E402
 from .meriteditor import MeritEditor  # noqa: E402
@@ -905,6 +906,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.imagesim, "Image simulation")
         self.polarization = PolarizationPanel(_engine_model)
         self.tabs.addTab(self.polarization, "Polarization")
+        self.uniplot = UniversalPlotPanel(_engine_model)
+        self.tabs.addTab(self.uniplot, "Universal plot")
         # the detector is system-wide: an edit in one tab shows in the other
         self.imagesim.detector_box.changed.connect(
             lambda _: self.polarization.refresh_detector())
@@ -1180,7 +1183,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._selection_changed()
         else:
             for ed in (self.lensdata, self.objecteditor, self.meriteditor, self.imagesim,
-                       self.polarization):
+                       self.polarization, self.uniplot):
                 ed.show_design(None)
             for panel, text in ((self.perf_plot, "Image quality of the selected designs "
                                                  "appears here."),
@@ -1218,6 +1221,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.meriteditor.show_design(d)
         self.imagesim.show_design(d)
         self.polarization.show_design(d)
+        self.uniplot.show_design(d)
         tw = getattr(self, "tolerancing", None)
         if tw is not None and not tw.isHidden() and isinstance(d, R.EngineDesign):
             tw.show_design(d)
@@ -1792,7 +1796,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def fn():
             t = time.time()
-            prob, p = ED.snap_glasses(d.problem, d.params, d.spec)
+            cat = d.catalog if d.catalog and os.path.exists(d.catalog) else None
+            prob, p = ED.snap_glasses(d.problem, d.params, d.spec, catalog=cat)
             return self._derived(d, prob, p, "catalog glasses", time.time() - t)
 
         self._action(f"snapping the model glasses of {d.name}", fn)
@@ -1878,6 +1883,11 @@ class MainWindow(QtWidgets.QMainWindow):
         n = 1 + sum(1 for d in self.designs if d.note == "new empty design")
         d = R.engine_empty(R.engine_spec(opts.spec()), name=f"new design {n}")
         d.catalog = opts.catalog
+        # the Start design's glass and limits become the design's own (then edited in the
+        # System panel)
+        d.problem = R.set_glass_and_limits(
+            d.problem, d.spec, False, opts.catalog,
+            {"tmin": opts.tmin, "tmax": opts.tmax, "emin": opts.emin, "gmin": opts.gmin})
         try:
             R.evaluate_engine(d)
         except Exception as e:  # noqa: BLE001
