@@ -114,7 +114,10 @@ def test_system_and_object_editors():
     w.show_design(d)
     w.add_config()
     w.add_operand((2, "t"))
-    assert w.ctable.horizontalHeaderItem(1).text() == "L1 gap after"
+    # configurations in columns, parameters in rows: row 1 is the parameter, column 1
+    # the second configuration
+    assert w.ctable.verticalHeaderItem(1).text() == "L1 gap after"
+    assert w.ctable.horizontalHeaderItem(1).text() == "config 2"
     w.ctable.item(1, 1).setText("41")
     w.apod.setCurrentIndex(1)
     prob2, params, spec, free = w.build()

@@ -511,6 +511,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "surfaces": [dc.asdict(s) for s in prob.system.surfaces],
         "z_launch": prob.system.z_launch,
         "object_distance": prob.system.object_distance,
+        "telecentric": prob.system.telecentric, "afocal": prob.system.afocal,
         "configs": [dc.asdict(c) for c in prob.configs],
         "targets": {"efl": t.efl, "max_distortion": t.max_distortion,
                     "max_track": t.max_track, "n_rings": t.n_rings, "n_arms": t.n_arms,
@@ -538,7 +539,8 @@ def engine_from_json(row: dict) -> EngineDesign:
     from ..engine.system import KEYS, Surface, System
 
     S = tuple(Surface(**{k: v for k, v in s.items() if k != "medium"}) for s in row["surfaces"])
-    system = System(S, row.get("z_launch", -20.0), row.get("object_distance"))
+    system = System(S, row.get("z_launch", -20.0), row.get("object_distance"),
+                    bool(row.get("telecentric", False)), bool(row.get("afocal", False)))
     configs = tuple(EM.Config(**{k: _tuples(v) for k, v in c.items()}) for c in row["configs"])
     t = dict(row["targets"])
     region = None

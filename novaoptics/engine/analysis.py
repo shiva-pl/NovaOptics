@@ -41,7 +41,19 @@ def _key(spec: Spec):
     reference wavelength is an argument, so configurations with their own wavelengths
     share the compiled programs."""
     return Spec(epd=spec.epd, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,),
-                aperture=getattr(spec, "aperture", "epd"), na=getattr(spec, "na", 0.1))
+                aperture=getattr(spec, "aperture", "epd"), na=getattr(spec, "na", 0.1),
+                fno=getattr(spec, "fno", 4.0))
+
+
+def _pupil_dirs(b, system):
+    """What the PSF's image sampling is fitted on: the image-space directions, or for an
+    afocal image space the rays' positions on the last interacting surface (the exit
+    beam; the 'image' coordinates are then angles)."""
+    if system.afocal:
+        from .trace import _last_interacting
+
+        return b["pts"][:, _last_interacting(system)]
+    return b["dir"]
 
 
 def _grid_fn(system: System, spec: Spec, n: int):
@@ -57,7 +69,7 @@ def _grid_fn_k(system: System, spec: Spec, n: int):
 
     def f(params, field, wl, ref):
         b = bundle(params, system, spec, field, wl, px, py, ref_wl=ref)
-        return b["opd"], b["img"], b["dir"], b["ok"], b["chief_ref_img"]
+        return b["opd"], b["img"], _pupil_dirs(b, system), b["ok"], b["chief_ref_img"]
 
     return jax.jit(f)
 
@@ -152,11 +164,15 @@ def _dircos_fit(dirs, R_img, X, Y, mask):
 
 
 def working_fnumber(params, system: System, spec: Spec, field):
-    """1 / (2 sin U'): half-angle of the image-space cone, from the pupil-edge rays."""
+    """1 / (2 sin U'): half-angle of the image-space cone, from the pupil-edge rays.  An
+    afocal image space: 1 / D, the exit beam's diameter D [mm] (image lengths read as
+    angles, so 1.22 lambda F is the Airy radius in rad)."""
     px, py = hexapolar(1)
     f = _dirs_fn(system, spec, px.size)
     d = np.asarray(f(params, jnp.asarray(field, float), jnp.asarray(spec.ref_wavelength, float),
                      jnp.asarray(px), jnp.asarray(py)))
+    if system.afocal:  # positions on the last surface: the exit beam's radius
+        return float(1.0 / (2.0 * np.mean(np.linalg.norm(d[1:] - d[0], axis=1))))
     sinU = np.sqrt(1.0 - np.clip(d[1:] @ d[0], -1.0, 1.0) ** 2)
     return float(1.0 / (2.0 * np.mean(sinU)))
 
@@ -168,8 +184,8 @@ def _dirs_fn(system: System, spec: Spec, n_pts: int):
 
 @lru_cache(maxsize=32)
 def _dirs_fn_k(system: System, spec: Spec, n_pts: int):
-    return jax.jit(lambda params, field, wl, px, py: bundle(params, system, spec, field, wl,
-                                                            px, py, ref_wl=wl)["dir"])
+    return jax.jit(lambda params, field, wl, px, py: _pupil_dirs(
+        bundle(params, system, spec, field, wl, px, py, ref_wl=wl), system))
 
 
 def _pol_pupils(params, system, spec, field, wl, n, polarization):
@@ -425,6 +441,10 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
     out = {}
     if psf_algorithm not in dict(PSF_ALGORITHMS):
         raise ValueError(f"unknown PSF algorithm {psf_algorithm!r}")
+    if system.afocal and (psf_algorithm != "fft" and ("psf" in views or "mtf" in views)
+                          or "rs" in views):
+        raise ValueError("an afocal image space has no focus to propagate to: use the FFT "
+                         "PSF (the far field, in angles)")
     if psf_algorithm == "rs2d" and ("psf" in views or "mtf" in views):
         from . import rs2d
 
@@ -470,6 +490,9 @@ def compute(params, system: System, spec: Spec, field, views=("spot", "opd", "ps
         p = psf(params, system, spec, field, wl, int(mtf_sampling), pad,
                 polarization=polarization)
         out["mtf"] = mtf(params, system, spec, field, p=p)
+    for key in ("spot", "psf", "mtf"):  # lengths read as angles (mm as rad)
+        if key in out:
+            out[key]["afocal"] = system.afocal
     if "rs" in views:
         kind, phi = rs_view, (0.0, 2 * np.pi)
         if isinstance(rs_view, (tuple, list)):  # ("polar", first, last azimuth [deg])

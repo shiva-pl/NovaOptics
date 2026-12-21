@@ -59,7 +59,20 @@ documentation*).
 
 **Aperture and fields** (`Spec`)
 - Aperture: entrance pupil diameter (`aperture="epd"`), stop size (`"stop"`, through
-  `trace.pupil_diameter`) or, for a finite object, object-space NA (`"na"`, `Spec.na`).
+  `trace.pupil_diameter`), for a finite object object-space NA (`"na"`, `Spec.na`), or
+  image-space F-number (`"fno"`, `Spec.fno`: EPD = |EFL| / F#, `trace._fno_epd`; part
+  of `analysis._key`; .zmx FNUM read as this aperture and written).
+- `System.telecentric` (finite objects; `aim_chief` returns the object height, so the
+  chief ray leaves parallel to the axis; `_check_aperture` refuses epd / fno) and
+  `System.afocal` (`bundle` → `_afocal_bundle`: plane-wave reference through the chief
+  ray's intercept with the last interacting surface, `img` / `chief_img` = exit-angle
+  tangents in the image frame (`trace.angles`), `R_ref` inf; `analysis._pupil_dirs`
+  fits exit positions for the PSF sampling; `working_fnumber` = 1 / D_exit;
+  `ideal_image_height` via `angular_magnification`; merit ray-error scale 8 λ / EPD;
+  results carry "afocal" and plots relabel µm → mrad, cycles/mm → cycles/mrad; RS,
+  beamlets and imagesim refuse). Both are System fields (static: they recompile), saved
+  in the design JSON; `Builder(telecentric=, afocal=)`; `at_infinity` clears
+  telecentric.
 - Object distance: `System.object_distance` (None: infinity; static, so changing it
   recompiles). Finite: fields are object heights [mm]; `trace.launch` starts each ray at
   its object point (hx, hy, −D) and aims it through the z = 0 plane, so the `epd`
@@ -332,10 +345,17 @@ bar above the drawing's right corner (`ax.scale_length`).
 
 - **Tolerancing window** (`gui/tolerancing.py`, a separate window): see *Tolerancing*
   above.
-- **Tabs** (`app.py`): Start design, Layout (object editor under the drawing,
-  `gui/objects.py`), Merit, Performance, Image analysis, Image simulation
-  (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Prescription, System
-  (`gui/lensdata.py`), Merit function (`gui/meriteditor.py`), Log.
+- **Window** (`app.py`): the System panel on the left (`gui/lensdata.LensDataEditor`
+  in a scroll area, `MainWindow.system_panel`; foldable `Section`s General / Fields /
+  Wavelengths; Apply), the tabs and the design table on the right.
+- **Tabs**: Start design (the pipeline's specification, workflow, architectures,
+  catalog, manufacturing limits, advanced, Run / Stop: `_build_options` fills
+  `start_panel`), Layout (object editor under the drawing, `gui/objects.py`),
+  Configurations (`LensDataEditor.config_widget`: `ctable` with configurations in
+  columns; rows keyed by the vertical header's UserRole: "name", (surface, key) per
+  parameter, "wavelengths", "efl"), Merit, Performance, Image analysis, Image
+  simulation (`gui/imagesim.py`), Polarization (`gui/polarization.py`), Prescription,
+  Merit function (`gui/meriteditor.py`), Log.
 - **Merit function tab** (`gui/meriteditor.py`): *Operands…* opens `OperandViewer`
   (`operands.catalog()`: name, macro number, doc, used columns, scope, `source()`;
   filter; `add_requested` → `MeritEditor.add_operand`, a row in all configurations
@@ -518,6 +538,10 @@ corrected):
 - `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
   the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
   docstrings are current.
+- The README's GUI screenshots `docs/gui_live_morph.png`, `gui_performance.png` and
+  `gui_analysis.png` predate the window layout with the System panel on the left and
+  the specification in Start design (`gui_tolerancing.png` and `gui_polarization.png`
+  are separate windows / tabs and current).
 
 Operand rows that trace rays (REAY, CENY, WFNO, CWPV, DMLT, RING, ...) charge MISS
 for their failed rays too (`operands.Context` records them; one extra residual holds

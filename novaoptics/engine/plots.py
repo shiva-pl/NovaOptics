@@ -13,8 +13,15 @@ def _label(ax, title):
     ax.set_title(title, fontsize=8.5, color=INK, loc="left")
 
 
+def _unit(d):
+    """Image-space length unit of an analysis result: µm, or mrad for an afocal image
+    space (whose image coordinates are ray angles: mm read as rad)."""
+    return "mrad" if d.get("afocal") else "µm"
+
+
 def draw_spots(ax, sp):
     _style(ax)
+    u = _unit(sp)
     for j, (s, wl) in enumerate(zip(sp["spots"], sp["wavelengths"])):
         ax.scatter(s[:, 0] - sp["centroid"][0], s[:, 1] - sp["centroid"][1], s=3, lw=0,
                    color=WL_COLORS[j % len(WL_COLORS)], label=f"{wl * 1e3:.0f} nm")
@@ -26,11 +33,11 @@ def draw_spots(ax, sp):
     ax.set_ylim(-lim, lim)
     ax.set_aspect("equal")
     ax.grid(color=GRID, lw=0.5)
-    ax.set_xlabel("x [µm] (about centroid)", fontsize=8, color=INK)
-    ax.set_ylabel("y [µm]", fontsize=8, color=INK)
+    ax.set_xlabel(f"x [{u}] (about centroid)", fontsize=8, color=INK)
+    ax.set_ylabel(f"y [{u}]", fontsize=8, color=INK)
     ax.legend(frameon=False, fontsize=7, labelcolor=INK, loc="upper right", markerscale=3)
-    _label(ax, f"spot  RMS {sp['rms_um']:.2f} µm  GEO {sp['geo_um']:.2f} µm  "
-               f"Airy {a:.2f} µm")
+    _label(ax, f"spot{' (angles)' if sp.get('afocal') else ''}  RMS {sp['rms_um']:.3g} {u}  "
+               f"GEO {sp['geo_um']:.3g} {u}  Airy {a:.3g} {u}")
 
 
 def draw_opd(fig, ax, o):
@@ -81,8 +88,9 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
     cb.set_label("log10 (relative to perfect peak)" if log else "relative to perfect peak",
                  fontsize=7)
     ax.tick_params(labelsize=7, colors=MUTED, labelcolor=INK)
-    ax.set_xlabel("x [µm]", fontsize=8, color=INK)
-    ax.set_ylabel("y [µm]", fontsize=8, color=INK)
+    u = _unit(p)
+    ax.set_xlabel(f"x [{u}]", fontsize=8, color=INK)
+    ax.set_ylabel(f"y [{u}]", fontsize=8, color=INK)
     wls = p.get("wavelengths", [])
     kind = f"{wls[0] * 1e3:.0f} nm" if len(wls) == 1 else "polychromatic"
     how = "FFT" if "remove_tilt" not in p else ("tilt removed" if p["remove_tilt"] else
@@ -92,20 +100,26 @@ def draw_psf(fig, ax, p, half_width_um=None, log=True):
         alg += f"defocus {p['gbd']['defocus_um']:g} µm, "
     if "transmission" in p:
         alg += f"polarized: {p.get('polarization', '')} T {p['transmission']:.3f}, "
-    head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} µm px)"
+    if p.get("afocal"):
+        alg = "far field, " + alg
+    head = f"PSF ({alg}{kind}, {how}, {p['dx_um']:.3g} {u} px)"
     _label(ax, head + ("\n" if len(head) > 52 else "  ") + f"Strehl {p['strehl']:.3f}")
 
 
 def draw_mtf(ax, m, max_freq=None):
     _style(ax)
-    cut = max_freq or max(m["fx"][m["ideal_x"] > 1e-2][-1], m["fy"][m["ideal_y"] > 1e-2][-1])
-    ax.plot(m["fx"], m["ideal_x"], color=MUTED, lw=1, label="diffraction limit")
-    ax.plot(m["fx"], m["mtf_x"], color=SERIES[0], lw=2, label="sagittal (x)")
-    ax.plot(m["fy"], m["mtf_y"], color=SERIES[1], lw=2, ls="--", label="tangential (y)")
+    # an afocal image space: frequencies per rad of angle, shown per mrad
+    k = 1e-3 if m.get("afocal") else 1.0
+    fx, fy = np.asarray(m["fx"]) * k, np.asarray(m["fy"]) * k
+    cut = max_freq or max(fx[m["ideal_x"] > 1e-2][-1], fy[m["ideal_y"] > 1e-2][-1])
+    ax.plot(fx, m["ideal_x"], color=MUTED, lw=1, label="diffraction limit")
+    ax.plot(fx, m["mtf_x"], color=SERIES[0], lw=2, label="sagittal (x)")
+    ax.plot(fy, m["mtf_y"], color=SERIES[1], lw=2, ls="--", label="tangential (y)")
     ax.set_xlim(0, cut)
     ax.set_ylim(0, 1.02)
     ax.grid(color=GRID, lw=0.5)
-    ax.set_xlabel("spatial frequency [cycles/mm]", fontsize=8, color=INK)
+    ax.set_xlabel("angular frequency [cycles/mrad]" if m.get("afocal") else
+                  "spatial frequency [cycles/mm]", fontsize=8, color=INK)
     ax.set_ylabel("MTF", fontsize=8, color=INK)
     ax.legend(frameon=False, fontsize=7, labelcolor=INK)
     _label(ax, {"rs2d": "MTF (from the Rayleigh-Sommerfeld PSF)",

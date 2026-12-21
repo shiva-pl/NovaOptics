@@ -210,6 +210,8 @@ def beamlets(params, system: System, spec: Spec, field, wl, n=48, overlap=1.0,
     """Trace the beamlets of one field and wavelength (Beamlets).  n: beamlets per side
     of the pupil; overlap: waist / spacing; apertures: remove beamlets whose base ray
     falls outside a surface's mechanical semi-diameter (`sd` > 0)."""
+    if system.afocal:
+        raise ValueError("an afocal image space has no focus: Gaussian beamlets need one")
     n = int(n)
     if not 2 <= n <= MAX_BEAMLETS:
         raise ValueError(f"beamlets per side must be 2 .. {MAX_BEAMLETS}")

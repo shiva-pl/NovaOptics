@@ -393,7 +393,8 @@ def from_text(text):
 
         p1 = apply_pickups(p1, tuple(pickups))
         f = abs(float(focal_length(p1, system, spec)))
-        spec = dataclasses.replace(spec, epd=f / g["fnum"])
+        # an image-space F-number aperture (the entrance pupil follows the focal length)
+        spec = dataclasses.replace(spec, epd=f / g["fnum"], aperture="fno", fno=g["fnum"])
     return system, params, spec, info
 
 
@@ -412,7 +413,8 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
     finite = system.finite
     ap = getattr(spec, "aperture", "epd")
     aperture = ("FLOA" if ap == "stop" else
-                f"OBNA {spec.na:.10g} 0" if ap == "na" else f"ENPD {spec.epd:.10g}")
+                f"OBNA {spec.na:.10g} 0" if ap == "na" else
+                f"FNUM {spec.fno:.10g} 0" if ap == "fno" else f"ENPD {spec.epd:.10g}")
     L = ["VERS 190513 80 123457 L123457", "MODE SEQ", f"NAME {name}", "PFIL 0 0 0",
          "UNIT MM X W X CM MR CPMM",
          aperture,

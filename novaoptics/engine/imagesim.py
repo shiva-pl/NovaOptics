@@ -795,6 +795,8 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
         if cancelled is not None and cancelled():
             raise progress.Cancelled()
 
+    if system.afocal:
+        raise ValueError("an afocal image space forms no image on a detector")
     rows, cols = (int(v) for v in fpa)
     if rows < 1 or cols < 1 or not pixel_um > 0:
         raise ValueError("the detector needs at least one pixel of positive size")

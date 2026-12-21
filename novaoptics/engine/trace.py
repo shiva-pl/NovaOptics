@@ -273,6 +273,10 @@ def aim_chief(params, system: System, field_deg, wl_um, iters=8):
     """Launch (x, y) of the ray through the stop's aiming point (sx, sy): on the launch
     plane z_launch for an object at infinity, on the z = 0 plane for a finite object."""
     fd = jnp.asarray(field_deg, float)
+    if system.finite and system.telecentric:
+        # telecentric object space: the chief ray leaves the object point parallel to
+        # the axis, so it crosses the z = 0 plane at the object height
+        return fd
     fr = frames(params, system)
     O, _ = fr[system.stop]
     # straight-line start through the stop position (ignores the optics in front)
@@ -339,26 +343,45 @@ def _pupil_scale(params, system, wl):
 
 def _aperture(spec):
     ap = getattr(spec, "aperture", "epd")
-    if ap not in ("epd", "stop", "na"):
+    if ap not in ("epd", "stop", "na", "fno"):
         raise ValueError(f"unknown aperture type {ap!r}")
     return ap
+
+
+def _check_aperture(system, ap):
+    """Aperture types the object and image spaces allow."""
+    if system.telecentric and ap in ("epd", "fno"):
+        raise ValueError("a telecentric object space has its entrance pupil at infinity: "
+                         "set the aperture as an object-space NA or the stop size")
+    if system.afocal and ap == "fno":
+        raise ValueError("an afocal image space has no image-space F-number: set the "
+                         "aperture as an entrance pupil diameter, the stop size or an NA")
+
+
+def _fno_epd(params, system, spec, wl):
+    """Entrance pupil diameter of an image-space F-number: |EFL| / F# (paraxial,
+    infinite conjugates, as Zemax defines it)."""
+    return jnp.abs(focal_length(params, system, Spec(wavelengths=(wl,), wl_weights=(1.0,)))) / \
+        spec.fno
 
 
 def beam_diameter(params, system: System, spec, wl_um=None):
     """The `epd` argument of launch [mm]: the entrance pupil diameter for an object at
     infinity, the beam diameter on the z = 0 plane for a finite object."""
     ap = _aperture(spec)
+    _check_aperture(system, ap)
     wl = spec.ref_wavelength if wl_um is None else wl_um
     if ap == "stop":
         return _stop_beam(params, system, wl)
+    epd = _fno_epd(params, system, spec, wl) if ap == "fno" else spec.epd
     if not system.finite:
         if ap == "na":
             raise ValueError("a numerical-aperture aperture needs a finite object distance")
-        return spec.epd
+        return epd
     if ap == "na":
         u = jnp.arcsin(jnp.clip(spec.na, 0.0, 0.999999))
         return 2.0 * system.object_distance * jnp.tan(u)
-    return spec.epd * _pupil_scale(params, system, wl)
+    return epd * _pupil_scale(params, system, wl)
 
 
 def pupil_diameter(params, system: System, spec, wl_um=None):
@@ -367,8 +390,12 @@ def pupil_diameter(params, system: System, spec, wl_um=None):
     magnification of the on-axis bundle (differentiable: lenses in front of the stop may
     change it); with "na" (finite object) the one of the object-space NA."""
     ap = _aperture(spec)
+    _check_aperture(system, ap)
     if ap == "epd":
         return spec.epd
+    if ap == "fno":
+        wl = spec.ref_wavelength if wl_um is None else wl_um
+        return _fno_epd(params, system, spec, wl)
     b = beam_diameter(params, system, spec, wl_um)
     if not system.finite:
         return b
@@ -398,6 +425,8 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
     chief_ref = one(0.0, 0.0, ref_wl)
     chief = one(0.0, 0.0, wl_um)
     r = jax.vmap(lambda a, b: one(a, b, wl_um))(px, py)
+    if system.afocal:
+        return _afocal_bundle(system, fr, r, chief, chief_ref, xy_chief)
     P = chief_ref["pts"][-1]
     last = _last_interacting(system)
     Rs = _exit_pupil_distance(params, system, spec, field_deg, ref_wl, last, P)
@@ -415,6 +444,36 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
             "local": r["local"],
             "dir": r["dir"], "pts": r["pts"], "chief_img": chief["local"][-1, :2],
             "chief_ref_img": chief_ref["local"][-1, :2], "xy_chief": xy_chief, "R_ref": Rs}
+
+
+def angles(d, R_img):
+    """Afocal image space: the 'image point' of a ray, the tangents of its direction in
+    the image surface's frame [rad, small-angle]."""
+    dl = d @ R_img  # rows: R^T d
+    return dl[..., :2] / dl[..., 2:3]
+
+
+def _afocal_bundle(system, fr, r, chief, chief_ref, xy_chief):
+    """bundle() of an afocal image space: the wavefront about a plane wave perpendicular
+    to the chief ray (through its intercept with the last interacting surface), image
+    'points' as ray angles (see `angles`)."""
+    last = _last_interacting(system)
+    R_img = fr[-1][1]
+    P = chief["pts"][last]
+    k0 = chief["dir"]
+
+    def to_plane(pos, d, opl, n):
+        t = jnp.dot(P - pos, k0) / jnp.dot(d, k0)
+        return opl + n * t
+
+    opl = jax.vmap(to_plane, in_axes=(0, 0, 0, None))(r["pts"][:, last], r["dir"],
+                                                        r["opl"][:, last], chief["n_img"])
+    opl_c = to_plane(chief["pts"][last], k0, chief["opl"][last], chief["n_img"])
+    return {"img": angles(r["dir"], R_img), "opd": -(opl - opl_c), "ok": r["ok"],
+            "local": r["local"], "dir": r["dir"], "pts": r["pts"],
+            "chief_img": angles(chief["dir"], R_img),
+            "chief_ref_img": angles(chief_ref["dir"], R_img), "xy_chief": xy_chief,
+            "R_ref": jnp.asarray(jnp.inf)}
 
 
 def _exit_pupil_distance(params, system, spec, field_deg, wl, last, P, r_max=1e5):
@@ -493,11 +552,33 @@ def ideal_image_height(params, system: System, fields, wl_um, efl=None):
     object at infinity (f: `efl`, or the focal length), |m| h for a finite object
     (paraxial magnification m, object height h)."""
     r = jnp.linalg.norm(jnp.asarray(fields, float), axis=-1)
+    if system.afocal:  # the angular magnification times the field's tangent (or height)
+        return jnp.abs(angular_magnification(params, system, wl_um)) * (
+            r if system.finite else jnp.tan(jnp.deg2rad(r)))
     if system.finite:
         return jnp.abs(magnification(params, system, wl_um)) * r
     if efl is None:
         efl = focal_length(params, system, Spec(wavelengths=(wl_um,), wl_weights=(1.0,)))
     return jnp.abs(efl * jnp.tan(jnp.deg2rad(r)))
+
+
+def angular_magnification(params, system: System, wl_um, axis=1):
+    """Afocal image space: d(exit-angle tangent) / d(field tangent) of the chief ray at
+    zero field (a finite object: per mm of object height)."""
+    from .system import frames
+
+    R_img = frames(params, system)[-1][1]
+
+    def out(h):
+        f = jnp.zeros(2).at[axis].set(h)
+        xy = aim_chief(params, system, f, wl_um)
+        o, d = launch(xy, f, 0.0, 0.0, 0.0, system)
+        return angles(trace_ray(params, system, wl_um, o, d)["dir"], R_img)[axis]
+
+    _, m = jax.jvp(out, (jnp.asarray(0.0),), (jnp.asarray(1.0),))
+    if system.finite:
+        return m
+    return m * 180.0 / jnp.pi  # per unit tangent (fields are in degrees)
 
 
 def at_infinity(system: System):
@@ -506,7 +587,7 @@ def at_infinity(system: System):
         return system
     import dataclasses
 
-    return dataclasses.replace(system, object_distance=None)
+    return dataclasses.replace(system, object_distance=None, telecentric=False)
 
 
 def _converging(params, system, xy, wl, axis):

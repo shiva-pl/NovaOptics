@@ -316,8 +316,11 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     opd = ev["opd"] / wl_mm  # waves
     opd = opd - jnp.sum(opd * ev["wt"], -1, keepdims=True)  # piston
     r_wfe = (w * opd).ravel()
-    fno = jnp.where(data["use_efl"] > 0, data["efl"] / spec.epd, 4.0)
-    scale = 8.0 * fno * wl_mm[..., None]
+    if system.afocal:  # ray errors are angles: in units of 8 lambda / D
+        scale = 8.0 * wl_mm[..., None] / spec.epd
+    else:
+        fno = jnp.where(data["use_efl"] > 0, data["efl"] / spec.epd, 4.0)
+        scale = 8.0 * fno * wl_mm[..., None]
     eps = (ev["img"] - ev["ref_img"][:, None, None, :]) / scale
     r_spot = (jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps).ravel()
     out = [r_wfe, r_spot] if image else []

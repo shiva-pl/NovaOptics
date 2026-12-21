@@ -320,7 +320,8 @@ def _block_data(problem, spec, dm, c):
     wls = np.asarray([spec.wavelengths[k] for k in waves], float)
     efl = conf.efl if conf.efl else (problem.targets.efl or 50.0)
     return {"wls": wls, "ref": np.asarray(wls[len(wls) // 2]), "w": dm.weight * wf,
-            "scale": 8.0 * efl / spec.epd * wls * 1e-3}
+            "scale": (8.0 / spec.epd if problem.system.afocal else 8.0 * efl / spec.epd)
+            * wls * 1e-3}
 
 
 def default_residuals(params, problem, spec, cfg, spot=True):

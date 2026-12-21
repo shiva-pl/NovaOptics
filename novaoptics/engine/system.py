@@ -104,9 +104,12 @@ class Spec:
     # system aperture: "epd" (entrance pupil diameter `epd`) or "stop" (float by stop
     # size: the stop surface's semi-diameter `sd` sets the beam; the entrance pupil
     # follows from the paraxial pupil magnification, see trace.pupil_diameter) or "na"
-    # (finite objects only: the object-space numerical aperture `na`, object in air)
+    # (finite objects only: the object-space numerical aperture `na`, object in air) or
+    # "fno" (the image-space F-number `fno`, paraxial at infinite conjugates as Zemax
+    # defines it: entrance pupil diameter = EFL / fno)
     aperture: str = "epd"
     na: float = 0.1
+    fno: float = 4.0
     # normalized field coordinates (operands, Hx / Hy): "radial" (by the largest field
     # radius) or "rectangular" (x by the largest |x|, y by the largest |y|), as in Zemax
     field_norm: str = "radial"
@@ -182,11 +185,22 @@ class System:
     # object heights [mm] and every ray starts at its object point (trace.launch).  It is
     # static: changing it recompiles.
     object_distance: float = None
+    # telecentric object space (finite objects): every chief ray leaves its object point
+    # parallel to the axis (no ray aiming at the stop; the entrance pupil is at
+    # infinity, so the aperture is an object-space NA or the stop size)
+    telecentric: bool = False
+    # afocal image space: the wavefront is referenced to a plane wave (no reference
+    # sphere) and image-space positions become ray angles: the tangents of the exit
+    # directions in the image surface's frame, so lengths [mm] read as angles [rad]
+    # (um as mrad, cycles/mm as cycles/rad) in the spot, PSF and MTF
+    afocal: bool = False
 
     def __post_init__(self):
         stops = [i for i, s in enumerate(self.surfaces) if s.stop]
         if len(stops) != 1:
             raise ValueError("exactly one surface must be the stop")
+        if self.telecentric and self.object_distance is None:
+            raise ValueError("a telecentric object space needs a finite object distance")
         if self.object_distance is not None:
             D = float(self.object_distance)
             if not D > 0.0 or D == float("inf"):
@@ -311,6 +325,8 @@ class Builder:
     params: list = field(default_factory=list)
     z_launch: float = -20.0
     object_distance: float = None
+    telecentric: bool = False
+    afocal: bool = False
 
     def add(self, shape="conic", n_terms=None, r_norm=10.0, interact="refract",
             material=None, phase="", n_phase=None, order=1, stop=False, label="",
@@ -359,5 +375,5 @@ class Builder:
         return self.add(interact="none", label=kw.pop("label", "image"), **kw)
 
     def build(self):
-        return (System(tuple(self.surfaces), self.z_launch, self.object_distance),
-                list(self.params))
+        return (System(tuple(self.surfaces), self.z_launch, self.object_distance,
+                       self.telecentric, self.afocal), list(self.params))

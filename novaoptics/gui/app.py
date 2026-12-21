@@ -387,14 +387,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._analysis_drawn = None  # (panels, view, title) of the analysis on screen
 
         self._build_menu()
+        self._build_options()  # the Start design tab's content
         split = QtWidgets.QSplitter(Qt.Horizontal)
-        split.addWidget(self._build_options())
+        split.addWidget(self._build_system())
         right = QtWidgets.QSplitter(Qt.Vertical)
         right.addWidget(self._build_tabs())
         right.addWidget(self._build_table())
         right.setSizes([650, 220])
         split.addWidget(right)
-        split.setSizes([340, 1060])
+        split.setSizes([360, 1040])
         self.setCentralWidget(split)
         self._build_status()
 
@@ -450,12 +451,30 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.menuBar().addMenu("&Help")
         m.addAction("&About", self.about)
 
-    def _build_options(self):
-        o = R.RunOptions()
-        panel = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout(panel)
+    def _build_system(self):
+        """The left-hand side: the selected design's system (lensdata.LensDataEditor; its
+        configurations are a tab of their own)."""
+        self.lensdata = LensDataEditor()
+        self.lensdata.changed.connect(self._lensdata_changed)
+        self.lensdata.convert_requested.connect(self.edit_as_surfaces)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.lensdata)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(330)
+        self.system_panel = scroll
+        return scroll
 
-        g = QtWidgets.QGroupBox("Specification")
+    def _build_options(self):
+        """The Start design tab: the specification of a new design and how it is started
+        (the phase-first pipeline or a conventional multi-start)."""
+        o = R.RunOptions()
+        # the start-design procedure: its own tab
+        self.start_panel = QtWidgets.QWidget()
+        sv = QtWidgets.QVBoxLayout(self.start_panel)
+        v = sv
+
+        g = QtWidgets.QGroupBox("Specification (of a new design)")
         f = QtWidgets.QFormLayout(g)
         self.efl = _spin(1, 10000, o.efl, 1, 2, " mm")
         self.fnum = _spin(0.5, 64, o.fnum, 0.1, 2)
@@ -470,12 +489,10 @@ class MainWindow(QtWidgets.QMainWindow):
         wl = QtWidgets.QLabel("F, d, C (486.1, 587.6, 656.3 nm), object at infinity")
         wl.setWordWrap(True)
         f.addRow("Spectrum", wl)
-        v.addWidget(g)
+        g.setMaximumWidth(560)
+        spec_box = g
 
-        # the start-design procedure: its own tab
-        self.start_panel = QtWidgets.QWidget()
-        sv = QtWidgets.QVBoxLayout(self.start_panel)
-        note = QtWidgets.QLabel("How a new design is started from the specification (left): "
+        note = QtWidgets.QLabel("How a new design is started from the specification (above): "
                                 "phase-first (ideal phase screens morphed into glass) or a "
                                 "conventional multi-start.  Run with Run (Ctrl+R).  Or start "
                                 "from scratch: an empty design (object at infinity, stop, "
@@ -483,6 +500,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                 "designs are opened or imported from the File menu.")
         note.setWordWrap(True)
         sv.addWidget(note)
+        sv.addWidget(spec_box)
         row = QtWidgets.QHBoxLayout()
         self.new_btn = QtWidgets.QPushButton("New empty design (Ctrl+N)")
         self.new_btn.clicked.connect(lambda: self.new_design())
@@ -575,8 +593,6 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Glass pull during morph", self.glass_pull)
         f.addRow("Threads", self.threads)
         sv.addWidget(g)
-        sv.addStretch(1)
-        v.addStretch(1)
 
         row = QtWidgets.QHBoxLayout()
         self.btn_run = QtWidgets.QPushButton("Run")
@@ -586,13 +602,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_stop.clicked.connect(self.stop_run)
         row.addWidget(self.btn_run, 1)
         row.addWidget(self.btn_stop)
-        v.addLayout(row)
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(panel)
-        scroll.setMinimumWidth(320)
-        return scroll
+        sv.addLayout(row)
+        sv.addStretch(1)
 
     def _build_tabs(self):
         self.tabs = QtWidgets.QTabWidget()
@@ -664,6 +675,7 @@ class MainWindow(QtWidgets.QMainWindow):
         split.setSizes([500, 400])
         self.layout_tab = split
         self.tabs.addTab(split, "Layout")
+        self.tabs.addTab(self.lensdata.config_widget, "Configurations")
 
         self.merit_plot = PlotPanel((9, 4))
         self.tabs.addTab(self.merit_plot, "Merit")
@@ -903,10 +915,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rx.setFont(mono)
         self.rx.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
         self.tabs.addTab(self.rx, "Prescription")
-        self.lensdata = LensDataEditor()
-        self.lensdata.changed.connect(self._lensdata_changed)
-        self.lensdata.convert_requested.connect(self.edit_as_surfaces)
-        self.tabs.addTab(self.lensdata, "System")
         self.meriteditor = MeritEditor()
         self.meriteditor.applied.connect(lambda d: self.status.setText(
             f"merit function of {d.name} applied"))

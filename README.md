@@ -707,7 +707,7 @@ Int1 = macro number) can be ported as functions registered with `@macro(n)`.
 
 **Quadratures** (`engine/quadrature.py`): the pupil (Gauss–Legendre in r² times
 equally spaced arms, as Zemax's default merit function), equal-area field heights, and
-wavelengths over a band (*Wavelength sampling…* in the System tab, which also offers
+wavelengths over a band (*Wavelength sampling…* in the System panel, which also offers
 equal spacing with equal weights): the
 prolate-spheroidal (band-limited) Gaussian quadrature used for wavelength sampling,
 computed for any number of wavelengths. The published tables (2–12 wavelengths) are the
@@ -810,8 +810,32 @@ tracers agree to 1e-14 mm on all four example designs.
   (`trace.pupil_diameter`), differentiably, so lenses in front of the stop may change
   it during optimization. .zmx FLOA is read and written. The phase-first start keeps
   its F-number / entrance-pupil definition, so the stop size is offered for surface
-  designs only (the System tab). A finite object may also be given an object-space
+  designs only (the System panel). A finite object may also be given an object-space
   numerical aperture (`aperture="na"`, `Spec.na`; .zmx OBNA).
+* **Image-space F-number** (`aperture="fno"`, `Spec.fno`; .zmx FNUM, read and written):
+  the paraxial F-number at infinite conjugates, as Zemax defines it. The entrance
+  pupil diameter is EFL / F#, differentiably, so it follows the focal length during
+  optimization.
+* **Telecentric object space** (`System.telecentric`, finite objects): every chief ray
+  leaves its object point parallel to the axis, with no ray aiming at the stop. The
+  entrance pupil is at infinity, so the aperture must be an object-space NA or the
+  stop size. A 4f relay with its stop at the common focus aims identically either way.
+* **Afocal image space** (`System.afocal`): telescopes, beam expanders.
+  * The wavefront is referenced to a plane wave perpendicular to the chief ray (no
+    reference sphere).
+  * Image-space positions become ray angles, the tangents of the exit directions in
+    the image surface's frame. Lengths therefore read as angles throughout: spot
+    diagrams and PSFs in mrad, the MTF in cycles/mrad, the Airy radius 1.22 λ / D of
+    the exit beam.
+  * The PSF is the far field. Its sampling comes from the exit beam's positions
+    instead of the image-space direction cosines.
+  * `ideal_image_height` uses the angular magnification
+    (`trace.angular_magnification`). The merit's ray errors are angles in units of
+    8 λ / EPD.
+  * The Rayleigh–Sommerfeld and Gaussian-beamlet PSFs and the image simulation need a
+    focus and refuse it.
+  * A perfect ×4 Keplerian telescope gives angular magnification −4, a plane wave on
+    axis, Strehl 1 and the Airy radius of its 2.5 mm exit beam.
 * **Object distance** (`System.object_distance`, None: infinity): a finite object
   plane lies that far in front of the first surface's z = 0 plane, the fields are
   object heights [mm], and every ray starts at its object point as a spherical wave
@@ -1331,9 +1355,11 @@ novaoptics-gui                                   # or: python -m novaoptics.gui
 novaoptics-gui examples/output/results.json      # open saved designs
 ```
 
-A PySide6 front end for the pipeline. Set the specification, catalog and
-manufacturing limits (left) and, in the **Start design** tab, the workflow
-(phase-first or conventional multi-start), architectures and threads, then **Run**. The run happens in a background thread, and every
+A PySide6 front end for the pipeline. The **System** panel on the left holds the
+selected design's system (see below). A new design starts in the **Start design** tab:
+its specification (focal length, F-number, half field, distortion, track), the workflow
+(phase-first or conventional multi-start), architectures, catalog, manufacturing limits
+and threads, then **Run**. The run happens in a background thread, and every
 recorded pipeline step streams into the **Layout** tab while it runs: the phase
 screens turn into glass live (dashed magenta = ideal phase that remains). After the
 run, the slider scrubs through every step of a design's path. Below it, *Rays*
@@ -1351,8 +1377,8 @@ effect within one optimizer step.
 A design starts in one of three ways: the **phase-first** run above (ideal phase
 screens morphed into glass, or the conventional multi-start), **from scratch** (*File ›
 New empty design*, Ctrl+N, also a button in the Start design tab: the object at
-infinity (the System tab can move it to a finite distance), the aperture stop and the
-image surface, with the specification panel's
+infinity (the System panel can move it to a finite distance), the aperture stop and the
+image surface, with the Start design specification's
 aperture, fields and spectrum; you add the elements in the Layout tab), or by opening
 a saved design or importing a .zmx file.
 
@@ -1392,18 +1418,35 @@ a lens (glass, catalog or n_d/V_d, and thickness), a mirror or a single surface 
 or after the selected object, also in front of the stop (a lens or a surface splits
 the space, a mirror folds the beam; a surface is a dummy until it gets a curvature
 and a medium after it, which makes it a refracting surface); *Remove* takes one
-out; references to surfaces (configuration operands, solves, merit rows) follow. The
-**System** tab holds the specification (the object at infinity or at a distance;
-aperture: entrance pupil, stop size or, for a finite object, object-space NA, chosen
-in a list with one value field for the chosen type, each type keeping its value; fields,
-angles or object heights, and their normalization, wavelengths and weights, apodization
-(cosine, Gaussian or a script, picked from the built-ins or a file), targets), the options of the design statistics
-(ignore lateral color: each wavelength about its own chief ray / centroid, for
-dispersing designs; configurations at their own wavelengths or all wavelengths on each
-image plane; the Performance tab adds the field scan: radial, or across the fields' x
-or y range, e.g. along a slit, and shows all configurations or one, polychromatic or
-at one wavelength, computed in the background) and the configurations, whose operands
-are object parameters.
+out; references to surfaces (configuration operands, solves, merit rows) follow.
+
+The **System** panel (the left side of the window) holds the selected design's
+specification in foldable sections. *Apply* updates the design.
+* **General:**
+  * the object at infinity or at a distance; **telecentric object space** (finite
+    objects); **afocal image space**;
+  * the aperture: entrance pupil, stop size, object-space NA (finite object) or
+    **image-space F-number**, chosen in a list with one value field for the chosen
+    type, each type keeping its value;
+  * apodization (cosine, Gaussian or a script, picked from the built-ins or a file);
+  * the focal-length and track targets;
+  * the options of the design statistics: ignore lateral color (each wavelength about
+    its own chief ray / centroid, for dispersing designs), and configurations at their
+    own wavelengths or all wavelengths on each image plane. The Performance tab adds the
+    field scan (radial, or across the fields' x or y range, e.g. along a slit) and shows
+    all configurations or one, polychromatic or at one wavelength, computed in the
+    background.
+* **Fields:** angles or object heights, their normalization, *Field sampling…*.
+* **Wavelengths:** wavelengths and weights, *Wavelength sampling…*.
+
+The **Configurations** tab (next to Layout) has one **column per configuration** and a
+row per configurable parameter. The rows are:
+* the name;
+* the object parameters the configurations override (*Add parameter*, *Remove
+  parameter*, e.g. "L1 gap after");
+* each configuration's own wavelengths and focal length (optional).
+
+*Add configuration* copies the current last column.
 Two generators fill the specification, each in a dialog with a preview: *Field
 sampling…* places field points along y, along x or on an x-y grid, linear or equal-area
 (radii ∝ √k: equal areas of the field between them), from 0 or from −max to +max,
