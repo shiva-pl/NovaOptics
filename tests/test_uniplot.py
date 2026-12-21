@@ -55,14 +55,17 @@ def test_sweeps_agree_with_direct_evaluations():
     assert list(rw["x"]) == pytest.approx([0.5, 0.55, 0.6, 0.65])
     for wl, f in zip(rw["x"], rw["curves"][0]["y"]):
         assert f == pytest.approx(float(T.focal_length(p, s, SPEC, wl_um=wl)), rel=1e-9)
-    # configuration: two back-focus settings, the total track follows
+    # configuration: two back-focus settings, the image surface moves with them (the
+    # axial ray's global z on it; RAGZ rather than TOTR, which an example operand file
+    # loaded by other tests redefines)
     prob2 = dataclasses.replace(prob, configs=(EM.Config("a", ((6, "t"),)),
                                                EM.Config("b", ((6, "t"),))))
     P2 = EM.make_params(P["s"], prob2, {(0, 6, "t"): 38.0, (1, 6, "t"): 39.5})
-    rc = U.evaluate(P2, prob2, SPEC, "config", [U.Curve("TOTR", {})])
+    rc = U.evaluate(P2, prob2, SPEC, "config", [U.Curve("RAGZ", {
+        "surface": 8, "wave": 2, "Hx": 0, "Hy": 0, "Px": 0, "Py": 0})])
     assert list(rc["x"]) == [1.0, 2.0]
     t = rc["curves"][0]["y"]
-    assert t[1] - t[0] == pytest.approx(1.5)
+    assert t[1] - t[0] == pytest.approx(1.5, rel=1e-9)
     with pytest.raises(ValueError, match="cannot be plotted"):
         U.evaluate(P, prob, SPEC, "field", [U.Curve("EFFL", {})])
 
