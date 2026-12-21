@@ -19,7 +19,7 @@
 * `equal_spacing(l_min, l_max, n)`: n equally spaced wavelengths, equal weights.
 * `field_points(...)`: field angles along y, along x, or on an x-y grid, spaced
   linearly or by equal area, for radial or rectangular field normalization (the
-  field sampling generator of the System tab).
+  field sampling generator of the System panel).
 """
 
 from __future__ import annotations

@@ -93,12 +93,6 @@ def group(system, params=None):
     return tuple(out)
 
 
-def is_thin_slab(comp, params):
-    p = params[comp.start]
-    return comp.kind == "screen" and comp.end == comp.start + 1 and abs(float(p["t"])) < 1e-9 \
-        and abs(float(p["c"])) < 1e-12
-
-
 def paraxial_matrix(comp, system, params, wl=0.5875618):
     """Reduced paraxial matrix [[A, B], [C, D]] of a lens from its front to its rear
     vertex, acting on (y, n u)."""

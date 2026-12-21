@@ -1,4 +1,4 @@
-"""Sampling generators of the System tab: field points and wavelengths, in dialogs with a
+"""Sampling generators of the System panel: field points and wavelengths, in dialogs with a
 preview.  The numbers come from engine/quadrature.py (field_points, spectral,
 equal_spacing); these dialogs only collect the settings and show the result.
 """

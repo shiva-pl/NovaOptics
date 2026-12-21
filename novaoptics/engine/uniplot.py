@@ -36,7 +36,6 @@ import numpy as np
 
 from . import operands as OPS
 
-PARAM_COLS = ("Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5", "Data6")
 PEGGED = -1  # wave: each configuration's own (primary) wavelength
 
 

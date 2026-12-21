@@ -3,7 +3,6 @@
 import novaoptics  # noqa: F401  (CPU + x64)
 
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 from novaoptics import analysis as A

@@ -60,12 +60,26 @@ def test_plano_convex_chromatic_focal_shift_sign():
 
 def test_focus_shifts_agree_with_finite_rays():
     """AD-based tangential focus equals where two nearby real rays cross."""
+    from novaoptics.trace import aim_chief, launch, trace_ray
+
     p = ideal_phase_params()
     s_t, _ = A.focus_shifts(p, LAY1, SPEC, (0.7,))
-    ev = A.evaluate(p, LAY1, SPEC, fracs=(0.7,))
     assert np.isfinite(float(s_t[0]))
     # astigmatic phase screen: tangential focus is in front of the image plane
     assert float(s_t[0]) < 0
+    # the chief ray and a neighbour 1e-4 of the pupil away in y cross there
+    th = A.field_angles(SPEC, (0.7,))[0]
+    wl = SPEC.ref_wavelength
+    y0 = aim_chief(p, LAY1, th, wl, 1.0)
+
+    def ray(py):
+        o, d = launch(th, y0, 0.0, py, SPEC.epd / 2, LAY1)
+        r = trace_ray(p, LAY1, wl, 1.0, o, d)
+        return float(r["img"][1]), float(r["dir"][1] / r["dir"][2])
+
+    (yc, mc), (y1, m1) = ray(0.0), ray(1e-4)
+    z = -(y1 - yc) / (m1 - mc)  # where they cross, from the image plane [mm]
+    assert z == pytest.approx(float(s_t[0]), rel=1e-3)
 
 
 def test_gradients_match_finite_differences():

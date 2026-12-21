@@ -970,7 +970,7 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
     col = (sigma * Sx - q_c[0]) / ps + (Nc - 1) / 2 + 1
     row = (Nr - 1) / 2 - (sigma * Sy - q_c[1]) / ps + 1
 
-    def sample(plane):
+    def sample(plane, row=row, col=col):  # (bound now: row and col are freed below)
         src = plane
         if ps_img < d:  # many picture pixels per sample: average them first
             src = ndimage.uniform_filter(plane, size=max(1, int(round(d / ps_img))),
@@ -1018,9 +1018,11 @@ def simulate(params, system: System, spec: Spec, picture="mandelbrot", fpa=(512,
             check()
         return out
 
+    shape = obj.shape  # (obj itself is freed after the convolutions)
+
     def illum(vals):  # the relative illumination at each sample (bilinear on the grid)
         if n_f == 1:
-            return np.full_like(obj, vals[0])
+            return np.full(shape, vals[0], np.float32)
         return ndimage.map_coordinates(np.asarray(vals, float).reshape(n_f, n_f), [V, U],
                                        order=1, mode="nearest").astype(np.float32)
 

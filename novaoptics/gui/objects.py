@@ -11,7 +11,7 @@ column.  A value cell carries its vary check box; right-click it for a solve (an
 equation of other parameters).
 Elements (a lens, a mirror or a single surface) are added before or after the selected
 object with *Add element*, also to an empty design (stop and image only).  The object
-is at infinity or at a finite distance (the System tab sets it).
+is at infinity or at a finite distance (the System panel sets it).
 """
 
 from __future__ import annotations

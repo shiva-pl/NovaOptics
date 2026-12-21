@@ -125,7 +125,6 @@ def test_built_in_merit_penalizes_failed_rays():
     """Without a performance block (no merit function, or operands only) a ray that
     misses a surface still costs MISS, so the optimizer rejects steps that break the
     system."""
-    import dataclasses
 
     from novaoptics.engine import Spec
 
@@ -199,7 +198,7 @@ def test_equation_solves_gratings_and_clear_semi_diameters():
     S = EM.apply_pickups([dict(p) for p in P["s"]], q.pickups)
     assert 1 / float(S[2]["c"]) == pytest.approx(-2 * 40.0 + 10)
     assert (2, "c") in EM.solved_keys(q.pickups)
-    with pytest.raises(Exception):
+    with pytest.raises(SyntaxError):
         OB.set_pickup(prob, 2, "t", "R(2) +")  # a broken equation
     # renumbered when an object is inserted before
     q2, Q2, _ = OB.add_object(q, P, None, 0, "lens")

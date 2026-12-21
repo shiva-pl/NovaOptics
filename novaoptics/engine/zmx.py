@@ -4,8 +4,9 @@ export from it.
 Supported:
 
 * encodings: UTF-16 (with BOM, as OpticStudio writes them), UTF-8, Latin-1
-* UNIT (lens units; everything is converted to mm), ENPD, FNUM (image-space F/#),
-  FLOA (float by stop size) or OBNA (object-space NA, finite objects), WAVM / WAVL +
+* UNIT (lens units; everything is converted to mm), ENPD, FNUM (image-space F/#, as
+  the "fno" aperture), FLOA (float by stop size) or OBNA (object-space NA, finite
+  objects), WAVM / WAVL +
   WWGT (wavelengths, weights), PWAV, fields (XFLN, YFLN, FWGN; radial or rectangular
   normalization): angles (FTYP 0) for an object at infinity, object heights (FTYP 1)
   for a finite one
@@ -20,9 +21,12 @@ Supported:
 * object at infinity, or at a finite distance (object DISZ) in air
 
 Anything else (other surface types, an object not in air, other field types,
-multi-configuration data) raises `ZmxError` naming it, instead of being silently
-dropped.  Tilt signs follow the engine's right-handed convention; check fold mirrors
-of imported systems.
+multi-configuration operands other than THIC / CRVT / CONN) raises `ZmxError` naming
+it, instead of being silently dropped.  Tilt signs follow the engine's right-handed
+convention; check fold mirrors of imported systems.
+
+Export (`to_text`, `save`) writes one configuration, with the aperture (ENPD, FLOA,
+OBNA or FNUM).  Telecentric object space and afocal image space are not written.
 """
 
 from __future__ import annotations

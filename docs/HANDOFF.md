@@ -1,13 +1,14 @@
 # NovaOptics — handoff
 
-State of branch `phase-first-poc` after the merit fixes (edited merit scripts
-recompile; the built-in merit and operand rows penalize failed rays) and the
-design-from-scratch / sampling GUI work (§1 GUI), with a clean working tree. The
-pull request is https://github.com/shiva-pl/NovaOptics/pull/1.
+State of branch `tolerancing`, which continues `phase-first-poc` (pull request
+https://github.com/shiva-pl/NovaOptics/pull/1) with tolerancing, polarization, the
+Gaussian beamlets, the System panel / Configurations tab, the system options (afocal,
+telecentric, image-space F-number), the per-design glass and limits and the Universal
+plot (§1 *Recent changes*). The working tree is clean, the full suite passes and `ruff
+check --select F,E9` (pyflakes) reports nothing.
 
 Everything below was checked against the code at that commit. Where this file and
-`README.md` disagree, this file is the more recent check (see *Open bugs → stale
-documentation*).
+`README.md` disagree, this file is the more recent check.
 
 ---
 
@@ -445,7 +446,7 @@ bar above the drawing's right corner (`ax.scale_length`).
   `plot.layout_geometry(wavelengths=...)` trace wavelength-major
   [wavelength × field] fans; all fields are always traced so surface sizes don't
   change; `plot.ray_color` filters / colors.
-- **Sampling dialogs** (`gui/samplers.py`, System tab): field points
+- **Sampling dialogs** (`gui/samplers.py`, System panel): field points
   (`quadrature.field_points`: y / x / grid, linear / equal-area, radial /
   rectangular normalization, which sets `Spec.field_norm`) and wavelengths
   (`quadrature.spectral` or `equal_spacing`).
@@ -453,9 +454,10 @@ bar above the drawing's right corner (`ax.scale_length`).
   choices. One wavelength or another configuration's field curves are computed by
   `runner.engine_performance` on a `Renderer` thread and cached per design in
   `app._PERF` (keyed by the design's `perf` object, so an edit invalidates them).
-- **System tab aperture:** one value field (`LensDataEditor.ap_value`) for the type in
-  the aperture list (EPD [mm], stop semi-diameter [mm] or object-space NA); the other
-  types' values are kept in `_ap_values` (`aperture_values()`).
+- **System panel aperture:** one value field (`LensDataEditor.ap_value`) for the type
+  in the aperture list (EPD [mm], stop semi-diameter [mm], object-space NA or
+  image-space F-number); the other types' values are kept in `_ap_values`
+  (`aperture_values()`).
 - **Removing designs:** `MainWindow.remove_designs` (File menu, Delete, context menu).
   Refused while `self.running`; the layout paths ("design k: name") are renumbered,
   editors get `show_design(None)`, and `_refresh_design` ignores removed designs.
@@ -470,6 +472,10 @@ bar above the drawing's right corner (`ax.scale_length`).
 | (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
 | (branch `tolerancing`) | polarization ray tracing, coatings, transmission and Mueller field maps, Polarization tab; system-wide detector |
 | (branch `tolerancing`) | Gaussian beamlet decomposition (`engine/gbd.py`): PSF / MTF algorithm, defocused planes, through focus, vignetting by semi-diameters |
+| (branch `tolerancing`) | merit editor: operand viewer, hidden merit terms |
+| (branch `tolerancing`) | System panel (left, foldable), Configurations tab (configurations in columns), specification in Start design; afocal image space, telecentric object space, image-space F-number |
+| (branch `tolerancing`) | the design's own glass and manufacturing limits; Universal plot (wave=-1: the configuration's own wavelength) |
+| (branch `tolerancing`) | cleanup: pyflakes-clean, dead helpers removed, stale docstrings fixed, a focus test that checks what it claims |
 | `5fc58f6` | PSF / MTF algorithm choice: Rayleigh–Sommerfeld 2-D FFT direct integration (`engine/rs2d.py`, RSDiffraction, C++ AVX-512) for any field |
 | `c555e7a` | object editor: property grid with a column per surface, merged glass / thickness and object rows, more surface properties behind a button, solves on right-click |
 | `abf8de7` | image simulation: sensor files (size, pixel, mono or R/G/B responsivity, Bayer), color images, test-image options |
@@ -504,19 +510,18 @@ priority:
      extra Zernike sag set the model can perturb).
    - Inverse sensitivity, index / Abbe tolerances, radius / glass compensators,
      a tilt pivot choice.
-2. **Stale docstrings** (§3).
-3. **Finite objects, next steps:** angle fields with a finite object, the object
+2. **Finite objects, next steps:** angle fields with a finite object, the object
    distance as a variable / configuration operand (it is static now), virtual objects.
-4. **Gaussian beamlets, next steps:** re-decomposition at intermediate apertures (field
+3. **Gaussian beamlets, next steps:** re-decomposition at intermediate apertures (field
    stops, pinholes: the beam re-sampled into new beamlets there), the vector
    (polarization) field per beamlet, an adaptive beamlet count from the wavefront's
    curvature variation, the beamlets in the image simulation's PSFs.
-5. **Polarization, next steps:** a coating editor in the GUI (stacks are Python-only),
+4. **Polarization, next steps:** a coating editor in the GUI (stacks are Python-only),
    measured metal data, polarization pupil maps (ellipses, retardance and
    diattenuation per ray), Lu-Chipman decomposition of the field maps, coatings keyed
    by object instead of surface index (a structural edit can move them), the vector
    pupil in the RS PSFs and the image simulation.
-6. **Image simulation, next steps:**
+5. **Image simulation, next steps:**
    - Thermal scenes. The hook is there: `simulate(radiance=...)` and `imagesim.planck`.
      Still needed: a temperature-map input in the GUI, dense spectral sampling across
      the responsivity band instead of only the system's wavelengths, and emissivity.
@@ -524,17 +529,17 @@ priority:
    - Color pictures as true spectra (e.g. reflectance spectra) rather than reflectance
      in the sensor's own channels.
    - A detector center other than the image of field (0, 0).
-7. **Korsch / Offner design examples** (tracked as a pending task, not started). The
+6. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-8. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+7. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
-9. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+8. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
    `Obj.before` / `Obj.after` and their negative distances after mirrors.
-10. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+9. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
    README *Performance*).
-11. **Pipeline next steps** listed in the README:
+10. **Pipeline next steps** listed in the README:
    - multi-lens growth beyond 5 elements isn't monotone;
    - architectures could be ranked by their materialized merit;
    - Gaussian beamlets.
@@ -551,13 +556,8 @@ the old code:
 - *The built-in merit ignored failed rays* (only a performance block read `ok`):
   `tests/test_objects.py::test_built_in_merit_penalizes_failed_rays`.
 
-Remaining: **stale docstrings** (text only; the stale `README.md` passages are
-corrected):
-- The `engine/zmx.py` module docstring says multi-configuration data raises an
-  error. THIC, CRVT and CONN are imported.
-- `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
-  the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
-  docstrings are current.
+The stale `engine/zmx.py` and `engine/analysis.py` module docstrings listed here
+before are corrected. No open bugs are known.
 
 Operand rows that trace rays (REAY, CENY, WFNO, CWPV, DMLT, RING, ...) charge MISS
 for their failed rays too (`operands.Context` records them; one extra residual holds
@@ -685,7 +685,7 @@ The rule for new operands is in README *Merit functions*.
   the incoming light. The side follows the central ray's arriving direction.
 - **Solves can be equations** (`R = -2 * R(5) + 3`) alongside Zemax-style
   scale/offset. Surfaces are numbered as in Zemax, so the numbers mean the same thing.
-- **Stop-size aperture is offered for surface designs only**, in the System tab
+- **Stop-size aperture is offered for surface designs only**, in the System panel
   (`gui/lensdata.py`). The phase-first start keeps its EPD / F-number definition, and
   its specification panel doesn't offer the option.
 - **Spectrum-from-defocus split** (one wavelength per configuration) is an option, not

@@ -295,11 +295,6 @@ def comp_label(c: Compensator, problem, params):
     return f"{c.kind} {c.target}"
 
 
-def excluded_objects(problem, params):
-    """First surfaces of the objects left out of tolerancing (objects.set_toleranced)."""
-    return {o.first for o in _objects(problem, params) if not OB.toleranced(problem, o)}
-
-
 def tolerance_object(tol: Tolerance, problem, params):
     """The object a tolerance belongs to (None for a sub-assembly)."""
     objs = _objects(problem, params)

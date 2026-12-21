@@ -634,10 +634,6 @@ def merit_value(params, problem, spec):
     return value, _per_row(problem, ve), contrib * scale, sq_d * scale
 
 
-def with_operands(mf: MeritFunction, ops):
-    return dataclasses.replace(mf, operands=tuple(ops))
-
-
 # --------------------------------------------------------------------------- files
 
 def to_dict(mf: MeritFunction):

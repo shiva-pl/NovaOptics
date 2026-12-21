@@ -416,7 +416,6 @@ def test_operand_viewer_and_hidden_merit_terms(tmp_path):
     from PySide6 import QtWidgets
 
     from novaoptics.engine import merit as EM
-    from novaoptics.engine import meritfn as MF
     from novaoptics.gui import meriteditor as ME
 
     sys.path.insert(0, str(Path(__file__).parent))

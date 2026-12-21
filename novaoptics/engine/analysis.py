@@ -6,12 +6,22 @@
 * **Spot diagram**: image-surface intercepts of a hexapolar pupil sample per
   wavelength, relative to the reference chief image point; RMS radius about the
   polychromatic centroid, geometric (max) radius, and the Airy radius for comparison.
-* **PSF** (Fraunhofer, FFT): pupil function A exp(2 pi i W) zero-padded `pad` times.
-  The image-plane sampling comes from the real rays: the image-space direction cosines
-  across the pupil (in the image surface's frame) are fitted linearly, and
-  dx = lambda / (N dL), so tilted / anamorphic image space is handled to first order.
-  Polychromatic PSFs are resampled onto the reference-wavelength grid and summed with
-  the spectral weights.  Strehl ratio = peak / peak of the same pupil without aberration.
+* **PSF** (Fraunhofer): pupil function A exp(2 pi i W), each wavelength's wavefront
+  taken about its *own* chief ray (a reference sphere centered far from that
+  wavelength's focus would add more than tilt).  The image-plane sampling comes from
+  the real rays: the image-space direction cosines across the pupil (in the image
+  surface's frame) are fitted linearly, so tilted / anamorphic image space is handled
+  to first order.
+  * `psf_grid` (the PSF view): a matrix Fourier transform onto any pixel grid.  Each
+    wavelength's tilt is removed (centered on its own image point, `centers_mm`) or kept
+    (placed where it lands around the reference chief ray: lateral color shows).
+  * `psf` (for the MTF): zero-padded FFT, dx = lambda / (N dL); each wavelength
+    resampled onto the reference grid and shifted to where its chief ray lands.
+  Polychromatic PSFs add with the spectral weights.  Strehl ratio = peak / peak of the
+  same pupil without aberration.  Other algorithms: Rayleigh-Sommerfeld (rs2d.py) and
+  Gaussian beamlets (gbd.py), chosen in `compute`.
+* **Afocal image space** (System.afocal): image coordinates are ray angles (mm read as
+  rad); the PSF is the far field, sampled from the exit beam's positions.
 * **MTF**: modulus of the Fourier transform of the (polychromatic) PSF, sagittal (x)
   and tangential (y) cuts, with the diffraction-limited MTF of the same pupil.
 * **Polarization** (`polarization`: a polarization.Setup): the PSF and MTF use the
@@ -244,7 +254,7 @@ def psf(params, system: System, spec: Spec, field, wl=None, n=64, pad=4, polariz
     """
     wls, wts = _wl_list(spec, wl)
     ref_wl = spec.ref_wavelength if wl is None else wl
-    I_ref, dx0, dy0, chief0 = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
+    _, dx0, dy0, chief0 = _psf_one(params, system, spec, field, ref_wl, n, pad, False)
     N = n * pad
     total = np.zeros((N, N))
     ideal = np.zeros((N, N))
