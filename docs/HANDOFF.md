@@ -372,7 +372,10 @@ bar above the drawing's right corner (`ax.scale_length`).
   fields with configurations' own lists cleared, or the row's config; one
   `MeritFunction` of rows → `operand_values`; NaN for failed points);
   `plots.draw_universal`. The tab keeps typed parameters when x changes
-  (`_retarget`).
+  (`_retarget`). wave=-1 (`PEGGED`) becomes the rows' wave 0 (`Context.wavelength`:
+  the configuration's own primary); `configured_wavelengths(problem)` makes it the
+  configuration sweep's default and adds the wavelengths to the ticks (`x_names`). A
+  field sweep clears only the configurations' own fields (their wavelengths stay).
 - **Merit function tab** (`gui/meriteditor.py`): *Operands…* opens `OperandViewer`
   (`operands.catalog()`: name, macro number, doc, used columns, scope, `source()`;
   filter; `add_requested` → `MeritEditor.add_operand`, a row in all configurations

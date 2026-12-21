@@ -70,6 +70,32 @@ def test_sweeps_agree_with_direct_evaluations():
         U.evaluate(P, prob, SPEC, "field", [U.Curve("EFFL", {})])
 
 
+def test_wavelength_pegged_to_the_configuration():
+    """wave=-1: each configuration at its own wavelength (one configuration per
+    wavelength, as per-wavelength focus makes them)."""
+    from novaoptics.engine import design as ED
+
+    prob, P = cooke()
+    prob2, P2 = ED.per_wavelength_focus(prob, P, SPEC)
+    assert U.configured_wavelengths(prob2) and not U.configured_wavelengths(prob)
+    assert U.default_params(U.y_var("CENY"), "config", prob2, SPEC)["wave"] == U.PEGGED
+    assert U.default_params(U.y_var("CENY"), "config", prob, SPEC)["wave"] == 2
+    pegged = U.evaluate(P2, prob2, SPEC, "config", [
+        U.Curve("CENY", {"surface": 0, "wave": -1, "field": 3})])
+    y = pegged["curves"][0]["y"]
+    assert "wave=configuration's" in pegged["curves"][0]["label"]
+    for k in range(3):  # configuration k at wavelength k: the diagonal
+        e = U.evaluate(P2, prob2, SPEC, "config", [
+            U.Curve("CENY", {"surface": 0, "wave": k + 1, "field": 3})])["curves"][0]["y"]
+        assert y[k] == pytest.approx(e[k], rel=1e-12)
+    assert len(set(np.round(y, 9))) == 3  # lateral color: three different values
+    assert pegged["x_names"] == ["486 nm", "588 nm", "656 nm"]  # named after them
+    # a field sweep keeps the configuration's own wavelength for wave=-1
+    f = U.evaluate(P2, prob2, SPEC, "field", [U.Curve("CENY", {"surface": 0, "wave": -1})],
+                   n=3, config=2)
+    assert f["curves"][0]["y"][-1] == pytest.approx(y[2], rel=1e-12)
+
+
 def test_universal_plot_tab():
     pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

@@ -265,7 +265,9 @@ class UniversalPlotPanel(QtWidgets.QWidget):
         labs = U.fixed_labels(yv, self.x.currentData())
         self.doc.setText(f"{yv.label}: operand {yv.operand}, {OPS.DOCS.get(yv.operand, '')}"
                          + (f"; parameters: {', '.join(labs)}" if labs else "")
-                         + (f" [{yv.unit}]" if yv.unit else ""))
+                         + (f" [{yv.unit}]" if yv.unit else "")
+                         + ("; wave=-1: each configuration's own wavelength (pegged to the "
+                            "configuration)" if "wave" in labs else ""))
 
     def curves(self):
         out = []

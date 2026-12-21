@@ -705,3 +705,5 @@ def draw_universal(fig, r, separate=False):
     if discrete:
         for a in fig.axes:
             a.set_xticks(xs)
+            if r.get("x_names"):
+                a.set_xticklabels(r["x_names"], fontsize=7.5)

@@ -1466,6 +1466,13 @@ The **Universal plot** tab draws y = f(x) line plots of the selected design
     an angle in degrees, or its cosine), real ray coordinates (REAX, REAY, RAGY,
     RAGZ), the wavefront at a pupil point (OPDX), EFFL, WFNO, AMAG.
   * Any other registered operand that fits can also be plotted.
+  * **wave=-1** pegs the wavelength to the configuration: each configuration's own
+    primary wavelength, when the Configurations editor gives the configurations their
+    own wavelengths (e.g. per-wavelength focus, one configuration per wavelength).
+    Against the configuration, every point is then at its configuration's wavelength;
+    this is the default there when the configurations have different wavelengths, and
+    the ticks name each configuration's wavelength. (Operand rows read wave=0 the same
+    way.)
 * **What fits what** follows from the operand's parameters: a wavelength-number
   parameter for wavelength; a field number or Hx / Hy for field height; any
   per-configuration operand for configuration (not those comparing rows or

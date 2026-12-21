@@ -18,6 +18,13 @@ or fields use the sweep instead) or the row's configuration, and every point of 
 curve is evaluated at once (meritfn.operand_values: one compiled program per plot).
 The other parameters are fixed per curve, by the labels the operand gives them
 (e.g. surface=3, wave=2, Hx=0, Hy=1, Px=0, Py=1).
+
+**The wavelength pegged to the configuration:** wave=-1 (as wave=0 in operand rows)
+is each configuration's own primary wavelength, the one it evaluates when the
+Configurations editor gives it its own wavelengths (e.g. per-wavelength focus: one
+configuration per wavelength).  Plotted against the configuration, every point is then
+at its configuration's wavelength; it is the default there when the configurations
+have their own wavelengths.
 """
 
 from __future__ import annotations
@@ -30,6 +37,21 @@ import numpy as np
 from . import operands as OPS
 
 PARAM_COLS = ("Int1", "Int2", "Data1", "Data2", "Data3", "Data4", "Data5", "Data6")
+PEGGED = -1  # wave: each configuration's own (primary) wavelength
+
+
+def configured_wavelengths(problem):
+    """True when the configurations have their own wavelengths (set per configuration
+    in the Configurations editor) that differ between them."""
+    own = [tuple(c.wavelengths) if c.wavelengths else None for c in problem.configs]
+    return any(o is not None for o in own) and len(set(own)) > 1
+
+
+def config_wavelength(problem, spec, c):
+    """The primary wavelength [um] configuration c evaluates."""
+    from .merit import config_spec
+
+    return float(config_spec(spec, problem.configs[c]).ref_wavelength)
 
 
 @dataclass(frozen=True)
@@ -118,8 +140,9 @@ def fixed_labels(yv: YVar, x):
 
 def default_params(yv: YVar, x, problem, spec):
     """{label: value} defaults of a curve's fixed parameters: the image surface for
-    centroids, surface 1 otherwise; the reference wavelength; the last field; the
-    chief ray at full field (Hy = 1)."""
+    centroids, surface 1 otherwise; the reference wavelength (against the
+    configuration, when the configurations have their own wavelengths: each one's own,
+    wave=-1); the last field; the chief ray at full field (Hy = 1)."""
     out = {}
     n_s = len(problem.system.surfaces)
     for lab in fixed_labels(yv, x):
@@ -127,7 +150,8 @@ def default_params(yv: YVar, x, problem, spec):
         if low == "surface":
             out[lab] = 0 if yv.operand in ("CENX", "CENY") else 1
         elif low == "wave":
-            out[lab] = spec.iref + 1
+            out[lab] = PEGGED if x == "config" and configured_wavelengths(problem) \
+                else spec.iref + 1
         elif low == "field":
             out[lab] = len(spec.fields)
         elif lab == "Hy":
@@ -194,7 +218,10 @@ def evaluate(params, problem, spec, x, curves, n=21, lo=None, hi=None, config=0,
     rows, index = [], []
     prob, sp = problem, spec
     if x in ("wavelength", "field"):  # the sweep is the specification's list
+        # configurations with their own list use the sweep instead (a field sweep keeps
+        # their own wavelengths, so wave=-1 is still the configuration's)
         configs = tuple(dataclasses.replace(c, wavelengths=None, wl_weights=None, fields=None)
+                        if x == "wavelength" else dataclasses.replace(c, fields=None)
                         for c in problem.configs)
         if x == "wavelength":
             ref = int(np.argmin(np.abs(xs - spec.ref_wavelength)))
@@ -221,6 +248,8 @@ def evaluate(params, problem, spec, x, curves, n=21, lo=None, hi=None, config=0,
                 vals["field"] = k + 1
                 h = xv / hmax  # normalized by the sweep's largest field (radial)
                 vals["Hx"], vals["Hy"] = (0.0, h) if direction == "y" else (h, 0.0)
+            if vals.get("wave", 1) < 0:  # pegged: operand rows' wave 0, the
+                vals["wave"] = 0  # configuration's own primary wavelength
             cols = [float(vals.get(lab, 0.0)) if lab else 0.0 for lab in labs]
             conf = int(xv) - 1 if x == "config" else int(config)
             rows.append(MF.Operand(yv.operand, conf, int(cols[0]), int(cols[1]),
@@ -239,10 +268,19 @@ def evaluate(params, problem, spec, x, curves, n=21, lo=None, hi=None, config=0,
                 y[k] = v
         if yv.transform == "acos_deg":
             y = np.degrees(np.arccos(np.clip(y, -1.0, 1.0)))
-        out.append({"label": cv.label or f"{yv.label} ({format_params(cv.params)})"
-                    if cv.params else (cv.label or yv.label),
+        shown = format_params(cv.params).replace(f"wave={PEGGED}", "wave=configuration's")
+        out.append({"label": cv.label or (f"{yv.label} ({shown})" if cv.params else yv.label),
                     "unit": yv.unit, "y": y, "key": yv.key})
     unit = "mm" if problem.system.finite else "°"
     xl = {"wavelength": "wavelength [µm]", "config": "configuration",
           "field": f"field height {direction} [{unit}]"}[x]
-    return {"x": xs, "x_label": xl, "curves": out, "x_key": x}
+    res = {"x": xs, "x_label": xl, "curves": out, "x_key": x}
+    if x == "config":  # tick labels: the configuration and, if its own, its wavelength
+        own = configured_wavelengths(problem)
+        names = []
+        for c, conf in enumerate(problem.configs):
+            name = conf.name or f"{c + 1}"
+            wl = f"{config_wavelength(problem, spec, c) * 1e3:.0f} nm"
+            names.append(name + (f"\n{wl}" if own and wl not in name else ""))
+        res["x_names"] = names
+    return res
