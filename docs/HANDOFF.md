@@ -555,10 +555,6 @@ corrected):
 - `engine/analysis.py` module docstring: the OPD/PSF reference descriptions predate
   the per-wavelength chief-ray reference used by `psf` and `psf_grid`. The function
   docstrings are current.
-- The README's GUI screenshots `docs/gui_live_morph.png`, `gui_performance.png` and
-  `gui_analysis.png` predate the window layout with the System panel on the left and
-  the specification in Start design (`gui_tolerancing.png` and `gui_polarization.png`
-  are separate windows / tabs and current).
 
 Operand rows that trace rays (REAY, CENY, WFNO, CWPV, DMLT, RING, ...) charge MISS
 for their failed rays too (`operands.Context` records them; one extra residual holds

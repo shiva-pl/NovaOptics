@@ -58,9 +58,10 @@ def nice_length(span, frac=0.2):
 
 
 def scale_bar(ax, unit="mm"):
-    """A size bar in data units (an equal-aspect drawing) in the axes' lower right
-    corner (clear of the title, however long): a 1/2/5 x 10^k length about a fifth of
-    the drawing's width, labelled with its length.  Sets `ax.scale_length`."""
+    """A size bar in data units (an equal-aspect drawing) in the axes' upper left
+    corner (clear of the title above and the legend below): a 1/2/5 x 10^k length
+    about a fifth of the drawing's width, labelled with its length.  Sets
+    `ax.scale_length`."""
     from matplotlib.offsetbox import AnchoredOffsetbox, AuxTransformBox, HPacker, TextArea
     from matplotlib.patches import Rectangle
 
@@ -74,8 +75,8 @@ def scale_bar(ax, unit="mm"):
         bar.add_artist(Rectangle((x - h / 2, -3 * h), h, 6 * h, fc=INK, ec="none"))
     text = TextArea(f"{L:g} {unit}", textprops=dict(color=INK, fontsize=7.5))
     box = HPacker(children=[text, bar], align="center", pad=0, sep=5)
-    art = AnchoredOffsetbox(loc="lower right", child=box, pad=0.3, borderpad=0.2,
-                            frameon=False, bbox_to_anchor=(1.0, 0.0),
+    art = AnchoredOffsetbox(loc="upper left", child=box, pad=0.3, borderpad=0.2,
+                            frameon=False, bbox_to_anchor=(0.0, 1.0),
                             bbox_transform=ax.transAxes)
     art.set_gid("scale_bar")
     ax.add_artist(art)
