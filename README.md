@@ -862,6 +862,9 @@ tracers agree to 1e-14 mm on all four example designs.
   * The layout ends vignetted rays at the surface that stops them and draws the
     apertures (blades beyond the clear aperture, obscurations across).
   * .zmx: CLAP / OBSC, SQAP / SQOB, ELAP / ELOB, FLAP and OBDC are read and written.
+    SQAP and OBDC are checked against a Zemax 13 spectrometer file (decentered
+    rectangular apertures on the mirrors of a TMA + Offner); the other records follow
+    the same two-number layout but are not checked against a file yet.
 * **Real ray aiming** (`System.ray_aiming`, System panel *real ray aiming*; .zmx RAIM,
   paraxial or real, read as real; written as real):
   * Without it, a field's beam is a disk of the entrance pupil's diameter around the

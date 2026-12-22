@@ -399,8 +399,18 @@ bar above the drawing's right corner (`ax.scale_length`).
   - pickup solves CURV, PZUP, PPAR;
   - multi-configuration rows THIC, CRVT, CONN (unused MOFF rows are skipped);
   - surface apertures CLAP, OBSC, SQAP, SQOB, ELAP, ELOB, FLAP, OBDC, and RAIM (1 or 2
-    -> `ray_aiming`). The record layout (two numbers: min / max radius, or x / y half
-    widths) is from memory of the format, not checked against an OpticStudio file.
+    -> `ray_aiming`).
+    - **Verified** against the user's `Spectro_2.ZMX` (legacy Zemax 13, grating
+      spectrometer: TMA + Offner, not in the repo): `SQAP <x half width> <y half
+      width> 0` and `OBDC <x> <y>` (the aperture's center in the surface's local
+      coordinates) on five mirrors. The file imports; at all 3 fields x 4 wavelengths
+      no ray fails, and 1 of 1253 pupil rays of the two ±11.7° fields is vignetted on
+      TMA_1, whose x half width (15.492 mm) is just inside Zemax's own DIAM (15.515):
+      consistent. `tests/test_apertures.py::test_zemax13_rectangular_aperture_records`
+      reproduces the layout inline.
+    - **Not verified** (no sample yet): CLAP / OBSC / ELAP / ELOB / SQOB / FLAP (same
+      two-number layout assumed), and which RAIM field is the ray-aiming mode: the
+      Zemax 13 file has `RAIM 0 1 1 1 0 0 0 0 0` and we read the first number (0: off).
 - **Export** (`to_text`): a single configuration only (object distance, FTYP 0/1 and
   the field normalization, ENPD / FLOA / OBNA, the surface apertures, RAIM).
 
@@ -596,10 +606,16 @@ priority:
 6. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-7. **Freeform `.zmx` I/O** (BICONICX, TOROIDAL, Zernike sag/phase, extended
-   polynomial): not implemented because their PARM / XDAT layouts could not be
-   checked against a real OpticStudio file; export raises ZmxError for them, import
-   raises for the unknown types. Needs a sample file per type.
+7. **Freeform `.zmx` I/O — verification pending.** (BICONICX, TOROIDAL, Zernike
+   sag/phase, extended polynomial): not implemented because their PARM / XDAT layouts
+   could not be checked against a real file; export raises ZmxError for them, import
+   raises for the unknown types. **The user will upload a .zmx or .zos file with
+   freeform surfaces**: implement import (and export) from it, with a test that
+   reproduces its records inline (the file itself is not committed). Note that `.zos`
+   is OpticStudio's binary / archive format, which `zmx.py` does not read: a .zmx
+   export of the same design is what the parser needs; inspect a .zos first if that
+   is what arrives. The same file may settle the unverified aperture records and RAIM
+   (§1 *Zemax files*).
 8. **Phase-first freeform:** the pipeline's screens are radial; XY / Zernike screens
    and their hand-off to freeform sag are the next step there.
 9. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
@@ -651,6 +667,9 @@ The rule for new operands is in README *Merit functions*.
   - SWIR spectrum-from-defocus lens: OPDX RMS 1–4% below Zemax (pupil sampling / ray
     aiming), total merit 0.00433 vs 0.00449;
   - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
+  - `Spectro_2.ZMX` (Zemax 13, TMA + Offner, rectangular decentered apertures on the
+    mirrors): imports, no failed rays, the apertures vignette 1 of 1253 rays at the
+    corner fields, where Zemax's DIAM is 0.02 mm beyond the aperture's half width.
 - **Pupil:** without ray aiming the grid is a circle on the incoming beam (pupil
   aberrations change how off-axis beams fill the stop); with it, uniform on the stop.
   The pupil amplitude is uniform in pupil coordinates either way (pupil distortion's
@@ -800,8 +819,9 @@ The rule for new operands is in README *Merit functions*.
   zone's annulus (nearest such intercept); a riser hit is vignetting (lost light), not
   a failure, so the merit is not penalized for the steps' shadowing.
 - **Freeform .zmx not written from memory:** export refuses rather than guessing the
-  PARM / XDAT layout (the aperture records added before were written from memory and
-  are flagged as such).
+  PARM / XDAT layout until a sample file arrives (§2). The aperture records were
+  written from memory first; SQAP / OBDC are now confirmed by a Zemax 13 file, the
+  others are still unverified (§1 *Zemax files*).
 - **Gaussian beamlets ride the AD-differentiated base rays.** The ABCD matrices come
   from `jax.jacfwd` of `trace_ray` (the same rays as every other analysis), not from a
   separate paraxial or differential-ray trace. Rejected: complex-ray tracing (a second

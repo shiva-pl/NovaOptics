@@ -369,3 +369,29 @@ def test_merit_and_optimization_step_with_aiming_and_apertures():
         dict(P, s=[dict(p, c=c) if i == 0 else p for i, p in enumerate(P["s"])]),
         prob, SPEC, cfg))(P["s"][0]["c"])
     assert np.all(np.isfinite(np.asarray(J))) and np.any(np.asarray(J) != 0)
+
+
+def test_zemax13_rectangular_aperture_records():
+    """SQAP (x, y half widths, then a flag) and OBDC (x, y decenter) as a legacy Zemax 13
+    file writes them (layout checked against a user's spectrometer file, not in the
+    repository): an off-axis mirror section."""
+    text = "\n".join([
+        "VERS 140124 998 35146", "MODE SEQ", "UNIT MM X W X CM MR CPMM", "ENPD 10",
+        "RAIM 0 1 1 1 0 0 0 0 0", "FTYP 0 0 1 1 0 0 0", "XFLN 0", "YFLN 0", "FWGN 1",
+        "WAVM 1 5.5E-1 1", "PWAV 1",
+        "SURF 0", "  TYPE STANDARD", '  CURV 0.0 0 0 0 0 ""', "  DISZ INFINITY",
+        "SURF 1", "  STOP", "  TYPE STANDARD", '  CURV 0.0 0 0 0 0 ""', "  DISZ 50",
+        "SURF 2", "  TYPE STANDARD", '  CURV -1.0E-2 0 0 0 0 ""', "  MIRR 1 5.0",
+        "  DISZ -50", "  GLAS MIRROR 0 0 1.5 4.0E+1 0 0 0 0 0 0 ",
+        '  DIAM 1.551489145189E+1 0 0 0 1 ""', "  SQAP 1.54921744036E+1 6.0 0",
+        "  OBDC 0.000000000000E+000 5.500000000000E+000",
+        "SURF 3", "  TYPE STANDARD", '  CURV 0.0 0 0 0 0 ""', "  DISZ 0"])
+    system, params, spec, _ = zmx.from_text(text)
+    s, p = system.surfaces[1], params[1]
+    assert (s.aperture, s.obscure) == ("rect", False) and s.interact == "reflect"
+    assert (float(p["ax"]), float(p["ay"]), float(p["adx"]), float(p["ady"])) == \
+        (15.4921744036, 6.0, 0.0, 5.5)
+    assert not system.ray_aiming
+    # the aperture spans y = -0.5 .. 11.5: the lower rim of the 10 mm beam is cut
+    b = bundle(params, system, spec, jnp.zeros(2), WL, jnp.zeros(3), jnp.array([-1.0, 0.0, 1.0]))
+    assert list(np.asarray(b["vig"])) == [True, False, False]
