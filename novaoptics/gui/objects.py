@@ -3,9 +3,10 @@
 The design is edited as objects, never as surfaces (surfaces are only the exchange
 format of .zmx files).  The left table lists the objects; the right one is a grid of
 the selected object's parameters with a column per surface: the glass and thickness
-rows span the two surfaces they lie between, surface type, radius, conic and
-semi-diameter have a cell per surface (norm. radius, aspheric terms, grating and the
-clear semi-diameter behind a *more* button), and the object's own rows (gap after,
+rows span the two surfaces they lie between, surface type, radius, conic,
+semi-diameter and the clear aperture (kind, extent, decenter) have a cell per surface
+(norm. radius, aspheric terms, grating and the clear semi-diameter behind a *more*
+button), and the object's own rows (gap after,
 placement: along the beam axis or global, coordinate breaks, mirror blank) span every
 column.  A value cell carries its vary check box; right-click it for a solve (an
 equation of other parameters).
@@ -360,7 +361,31 @@ class ObjectEditor(QtWidgets.QWidget):
             for c, i in enumerate(cols_):
                 put(t, c, "num", (i, "sd"), f"{float(P[i]['sd']):.10g}",
                     tip="" if csd is None else f"clear semi-diameter {csd[i]:.6g} mm")
+            aperture_rows(cols_)
             return t
+
+        def aperture_rows(cols_):
+            """The clear aperture: kind, then its extent and decenter (rays outside it,
+            or inside an obscuration, are vignetted)."""
+            t = row_("aperture", "rays outside the clear aperture (or inside an "
+                     "obscuration) are vignetted: they leave the merit and the analyses")
+            for c, i in enumerate(cols_):
+                cur = f"{S[i].aperture}{'!' if S[i].obscure else ''}"
+                combo(t, c, [(lab, f"{k}{'!' if ob else ''}") for lab, k, ob in OB.APERTURE_KINDS],
+                      cur, lambda key, i=i: self._set_aperture(i, key))
+            rows = (("aperture radius / half width x [mm]", "ax",
+                     ("circle", "rect", "ellipse")),
+                    ("aperture half width y [mm]", "ay", ("rect", "ellipse")),
+                    ("aperture inner radius [mm]", "amin", ("circle",)),
+                    ("aperture decenter x [mm]", "adx", ("circle", "rect", "ellipse")),
+                    ("aperture decenter y [mm]", "ady", ("circle", "rect", "ellipse")))
+            for label, key, kinds in rows:
+                if not any(S[i].aperture in kinds for i in cols_):
+                    continue
+                t = row_(label)
+                for c, i in enumerate(cols_):
+                    if S[i].aperture in kinds:
+                        put(t, c, "num", (i, key), f"{float(P[i][key]):.10g}")
 
         def surface_rows(cols_):
             t = row_("surface type")
@@ -584,6 +609,28 @@ class ObjectEditor(QtWidgets.QWidget):
         d = self.design
         s = dataclasses.replace(d.problem.system.surfaces[i], **changes)
         return replace_surface(d.problem, d.params, i, s)
+
+    def _set_aperture(self, i, key):
+        d = self.design
+        s = d.problem.system.surfaces[i]
+        kind, obscure = key.rstrip("!"), key.endswith("!")
+        if (kind, obscure) == (s.aperture, s.obscure):
+            return
+        size = float(d.params["s"][i]["sd"]) or None  # a fixed semi-diameter first
+        if not size:
+            csd = self._clear_sd()
+            if csd is None:  # not evaluated yet: trace the rim rays now
+                try:
+                    csd = OB.clear_semi_diameters(d.problem, d.params, d.spec)
+                except Exception:  # noqa: BLE001 - e.g. rays that do not reach it
+                    csd = None
+            size = float(csd[i]) if csd is not None and i < len(csd) else None
+        try:
+            prob, prm = OB.set_aperture(d.problem, d.params, i, kind, obscure, size)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Objects", str(e))
+            return self.show_design(d)
+        self._commit(prob, prm)
 
     def _set_shape(self, i, shape):
         d = self.design

@@ -88,6 +88,8 @@ Patterns that hold across the engine:
     travelling backwards between acting surfaces, see `trace.trace_ray`) cost
     `merit.MISS` each, exactly once: in the performance block if there is one, else
     in `merit._config_residuals` (built-in merit, or operand rows only).
+  - Rays stopped by a surface aperture are *vignetted* (`vig`), not failed: zero
+    weight, no MISS. Usable: `ok & ~vig`; penalized: `~(ok | vig)`.
     Operand rows also charge MISS for the rays they trace: use the `Context` tracing
     helpers, `ctx.vmap` (never `jax.vmap`) around them, and `ctx.note_failures(ok)`
     for rays traced with `trace_ray` / `bundle` directly.
@@ -97,6 +99,8 @@ Patterns that hold across the engine:
   - `trace.trace_ray` uses one interface law for refraction, reflection and phase.
   - `bundle` aims the chief ray at the stop (implicit `custom_jvp`) and returns image
     points, OPD and the chief rays.
+  - Pupil rays are launched through `trace.pupil_launcher` (real ray aiming when
+    `System.ray_aiming`), never `launch` directly.
   - Never produce NaN; flag rays through `ok` instead.
   - Diffraction: the FFT PSF (`analysis.py`), Rayleigh–Sommerfeld (`rs.py`, `rs2d.py`)
     and Gaussian beamlets (`gbd.py`: ray matrices from `jax.jacfwd` of `trace_ray`,

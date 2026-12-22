@@ -245,7 +245,7 @@ def test_mirror_blanks_behind_the_mirrors():
     b.image()
     system, P = b.build()
     spec = Spec(epd=8.0, fields=((0.0, 0.0),), wavelengths=(0.55,), wl_weights=(1.0,))
-    pts, sd, curves, O, R, backs = system_geometry(P, system, spec)
+    pts, sd, curves, O, R, backs, *_ = system_geometry(P, system, spec)
     k = pts.shape[1] // 2
     for i in (1, 2):
         d_in = pts[0, k, i] - pts[0, k, i - 1]

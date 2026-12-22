@@ -23,9 +23,11 @@ pupil samples (a Gaussian quadrature):
     opd [F, P]      wavefront error [waves], piston (and tilt for the centroid
                     reference) removed
     ok [F, P]       the ray reached the image (failed rays are penalized already)
-    px, py, wt [P]  pupil coordinates and quadrature weights (apodized)
+    vig [F, P]      the ray was stopped by an aperture (vignetted: w is 0 there)
+    px, py, wt [P]  pupil coordinates and quadrature weights (apodized; vignetting
+                    not included: use w, or zero wt where vig)
     w [F, P]        sqrt of the sample weights: field x wavelength x configuration x
-                    pupil weight; multiply residuals by it
+                    pupil weight, 0 for vignetted rays; multiply residuals by it
     wl              wavelength [um];  field [F, 2]: field angles (or heights)
     bundle          everything the tracer returns for the bundle (vmapped over the
                     fields): "pts", "dir", "local" (every surface), "R_ref", ...
@@ -62,6 +64,7 @@ class Rays:
     wl: object
     field: object
     bundle: dict
+    vig: object = None  # [F, P] rays stopped by an aperture (their w is 0)
 
 
 def builtins():

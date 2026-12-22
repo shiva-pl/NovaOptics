@@ -127,7 +127,9 @@ def clear_semi_diameters(problem, params, spec):
         for c, conf in enumerate(problem.configs):
             ev = EM.evaluate_config(EM.config_surfaces(p, problem, c), problem.system,
                                     EM.config_spec(spec, conf), problem.targets)
-            h = jnp.sqrt(jnp.max(jnp.sum(ev["local"][..., :2] ** 2, -1), axis=(0, 1, 2)))
+            h2 = jnp.sum(ev["local"][..., :2] ** 2, -1)  # [F, W, P, S]
+            reach = jnp.arange(h2.shape[-1]) <= ev["vig_at"][..., None]  # (vignetted rays)
+            h = jnp.sqrt(jnp.max(jnp.where(reach, h2, 0.0), axis=(0, 1, 2)))
             sd = h if sd is None else jnp.maximum(sd, h)
         return sd
 

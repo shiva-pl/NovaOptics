@@ -639,3 +639,57 @@ def test_rs_cartesian_and_polar_views():
     assert phi[0] == 0.0 and phi[-1] == pytest.approx(np.pi) and img.shape == (201, len(phi))
     w.close()
     app.processEvents()
+
+
+def test_object_editor_apertures_and_ray_aiming():
+    """The aperture combo per surface (with rows for its size and decenter), and the
+    System panel's real ray aiming check box."""
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6 import QtWidgets
+
+    from novaoptics.engine import Builder
+    from novaoptics.engine import Spec as ESpec
+    from novaoptics.engine import merit as EM
+    from novaoptics.gui.lensdata import LensDataEditor
+    from novaoptics.gui.objects import ObjectEditor
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    b = Builder()
+    b.stop(t=5.0, sd=4.0)
+    b.add(c=1 / 50.0, t=4.0, material="N-BK7")
+    b.add(c=-1 / 50.0, t=60.0)
+    b.image()
+    system, prm = b.build()
+    prob = EM.Problem(system, (EM.Config(),))
+    d = R.EngineDesign("singlet", prob, EM.make_params(prm, prob),
+                       ESpec(epd=8.0, fields=((0.0, 0.0), (0.0, 2.0)), wavelengths=(0.55,),
+                             wl_weights=(1.0,)))
+    ed = ObjectEditor()
+    ed.show_design(d)
+    ed.table.setCurrentCell(0, 0)  # the stop
+    p = ed.props
+    box = p.cellWidget(ed.prop_row("aperture"), 0)
+    assert box.currentData() == "" and "aperture inner radius [mm]" not in ed.row_labels
+    box.setCurrentIndex(box.findData("circle!"))  # a circular obscuration
+    s = d.problem.system.surfaces[0]
+    assert (s.aperture, s.obscure) == ("circle", True)
+    assert float(d.params["s"][0]["ax"]) == pytest.approx(4.0 / 3.0)  # a third of sd
+    ed.prop_item("aperture radius / half width x [mm]", 0).setText("1.5")
+    assert float(d.params["s"][0]["ax"]) == 1.5
+    assert "aperture inner radius [mm]" in ed.row_labels
+    ed.table.setCurrentCell(1, 0)  # the lens: a rectangular aperture on its rear surface
+    box = ed.props.cellWidget(ed.prop_row("aperture"), 1)
+    box.setCurrentIndex(box.findData("rect"))
+    assert d.problem.system.surfaces[2].aperture == "rect"
+    assert float(d.params["s"][2]["ay"]) > 0
+    # the System panel
+    panel = LensDataEditor()
+    panel.show_design(d)
+    assert not panel.ray_aiming.isChecked()
+    panel.ray_aiming.setChecked(True)
+    panel.apply()
+    assert d.problem.system.ray_aiming
+    panel.show_design(d)
+    assert panel.ray_aiming.isChecked()
+    app.processEvents()

@@ -292,32 +292,32 @@ def _plane_rays(surfs, system, spec, wl, n_u, n_phi):
     phi = np.arange(n_phi) * 2 * np.pi / n_phi
     U, PH = np.meshgrid(u, phi, indexing="ij")
     key = (system, float(spec.epd), getattr(spec, "aperture", "epd"),
-           float(getattr(spec, "na", 0.0)), n_u, n_phi)
+           float(getattr(spec, "na", 0.0)), float(getattr(spec, "fno", 0.0)), n_u, n_phi)
     if key not in _PLANE:
         from .system import frames
-        from .trace import _last_interacting, aim_chief, launch, trace_ray
+        from .trace import _last_interacting, aim_chief, pupil_launcher, trace_ray
 
         last = _last_interacting(system)
         px, py = jnp.asarray((U * np.cos(PH)).ravel()), jnp.asarray((U * np.sin(PH)).ravel())
 
         def run(surfs, wl):
-            from .trace import beam_diameter
-
             fr = frames(surfs, system)
-            epd = beam_diameter(surfs, system, spec)
             O_img, R_img = fr[-1]
             z0 = -(R_img.T @ (fr[last][0] - O_img))[2]  # vertex of the last surface
             f0 = jnp.zeros(2)
             xy = aim_chief(surfs, system, f0, wl)
+            ray = pupil_launcher(surfs, system, spec, f0, xy, wl)
 
             def one(a, b):
-                o, d = launch(xy, f0, a, b, epd, system)
+                o, d, aimed = ray(a, b)
                 r = trace_ray(surfs, system, wl, o, d, fr)
                 X = R_img.T @ (r["pts"][last] - O_img)
                 D = R_img.T @ r["dir"]
                 t = (-z0 - X[2]) / D[2]
                 Q = X + t * D
-                return Q[0], Q[1], r["opl"][last] + r["n_img"] * t, r["ok"], r["n_img"]
+                # vignetted rays count as failed: the region is what passes
+                return (Q[0], Q[1], r["opl"][last] + r["n_img"] * t,
+                        r["ok"] & aimed & ~r["vig"], r["n_img"])
 
             return jax.vmap(one)(px, py) + (z0,)
 

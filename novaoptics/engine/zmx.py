@@ -19,6 +19,11 @@ Supported:
   PARAXIAL (PARM 1 focal length, as a quadratic ideal phase); CURV, DISZ, CONI, GLAS
   (catalog name, MIRROR, or a model glass with n_d, V_d), STOP, DIAM, COMM
 * object at infinity, or at a finite distance (object DISZ) in air
+* surface apertures: CLAP / OBSC (circular aperture / obscuration: min, max radius),
+  SQAP / SQOB (rectangular: x, y half widths), ELAP / ELOB (elliptical: x, y
+  semi-axes), FLAP (floating: clips at the semi-diameter DIAM), OBDC (aperture
+  decenter x, y); RAIM (ray aiming: paraxial or real both become the engine's real
+  ray aiming)
 
 Anything else (other surface types, an object not in air, other field types,
 multi-configuration operands other than THIC / CRVT / CONN) raises `ZmxError` naming
@@ -26,7 +31,8 @@ it, instead of being silently dropped.  Tilt signs follow the engine's right-han
 convention; check fold mirrors of imported systems.
 
 Export (`to_text`, `save`) writes one configuration, with the aperture (ENPD, FLOA,
-OBNA or FNUM).  Telecentric object space and afocal image space are not written.
+OBNA or FNUM), the surface apertures and ray aiming.  Telecentric object space and
+afocal image space are not written.
 """
 
 from __future__ import annotations
@@ -91,6 +97,16 @@ class _Surf:
     diam_fixed: bool = False  # the semi-diameter is user-defined (not automatic)
     stop: bool = False
     comment: str = ""
+    aperture: tuple = None  # (kind, obscure, a, b): see APERTURE_KEYS
+    ap_decenter: tuple = (0.0, 0.0)  # OBDC
+
+
+# surface aperture records: kind, obscuration; their two numbers are (min, max radius)
+# for the circular ones, (x, y) half widths / semi-axes for the others
+APERTURE_KEYS = {"CLAP": ("circle", False), "OBSC": ("circle", True),
+                 "SQAP": ("rect", False), "SQOB": ("rect", True),
+                 "ELAP": ("ellipse", False), "ELOB": ("ellipse", True),
+                 "FLAP": ("float", False)}
 
 
 def parse(text: str):
@@ -168,6 +184,11 @@ def parse(text: str):
                 cur.diam_fixed = len(args) > 1 and int(float(args[1])) == 1
             elif key == "STOP":
                 cur.stop = True
+            elif key in APERTURE_KEYS:
+                vals = [_f(a) for a in args[:2]] + [0.0, 0.0]
+                cur.aperture = (*APERTURE_KEYS[key], vals[0], vals[1])
+            elif key == "OBDC" and len(args) >= 2:
+                cur.ap_decenter = (_f(args[0]), _f(args[1]))
             elif key == "COMM":
                 cur.comment = " ".join(args)
             continue
@@ -182,6 +203,8 @@ def parse(text: str):
             g["fnum"] = float(args[0])
         elif key == "FLOA":
             g["floa"] = True
+        elif key == "RAIM" and args:  # ray aiming: 0 off, 1 paraxial, 2 real
+            g["raim"] = int(float(args[0]))
         elif key == "OBNA":  # object-space numerical aperture (finite objects)
             g["obna"] = float(args[0])
         elif key == "WAVM":
@@ -255,7 +278,8 @@ def from_text(text):
     fs = scale if finite else 1.0
     fields = tuple((float(x) * fs, float(y) * fs) for x, y in zip(xs, ys))
 
-    b = Builder(object_distance=obj.disz * scale if finite else None)
+    b = Builder(object_distance=obj.disz * scale if finite else None,
+                ray_aiming=bool(g.get("raim", 0)))
     medium = "air"
     stop_seen = False
     for s in surfs[1:]:
@@ -293,7 +317,20 @@ def from_text(text):
         values = dict(common, c=c, k=s.conic, **sub)
         if (s.diam_fixed or (s.stop and g.get("floa"))) and s.diam:
             values["sd"] = s.diam * scale  # fixed, or the stop size of a floating aperture
-        kw = {}
+        apk = {}
+        if s.aperture:
+            kind_, obsc, a_, b_ = s.aperture
+            apk = {"aperture": kind_, "obscure": obsc}
+            if kind_ == "float":  # clips at the semi-diameter, which it keeps
+                if s.diam:
+                    values["sd"] = s.diam * scale
+            elif kind_ == "circle":
+                values.update(amin=a_ * scale, ax=b_ * scale)
+            else:
+                values.update(ax=a_ * scale, ay=b_ * scale)
+            if kind_ != "float":
+                values.update(adx=s.ap_decenter[0] * scale, ady=s.ap_decenter[1] * scale)
+        kw = dict(apk)
         if material == "model":
             values.update(nd=s.nd or 1.5, vd=s.vd or 50.0)
         if s.type in ("STANDARD", ""):
@@ -324,11 +361,13 @@ def from_text(text):
             values["pcoef"] = [-(rn**2) / (2 * f) if f else 0.0]
         else:
             raise ZmxError(f"surface {s.index}: type {s.type} is not supported")
+        ap_vals = {k: v for k, v in values.items() if k in ("ax", "ay", "amin", "adx", "ady")}
         if last:
-            b.image(**{k: v for k, v in values.items() if k in ("c", "k", "t", "label", "sd")})
+            b.image(**apk, **ap_vals, **{k: v for k, v in values.items()
+                                         if k in ("c", "k", "t", "label", "sd")})
         elif s.stop and interact == "refract" and material == "air" and c == 0.0 and \
                 s.type in ("STANDARD", "") and medium == "air":
-            b.stop(t=t, label=values["label"], sd=values.get("sd", 0.0))
+            b.stop(t=t, label=values["label"], sd=values.get("sd", 0.0), **apk, **ap_vals)
         else:
             b.add(interact=interact, material=material, stop=s.stop, **kw, **values)
         medium = material
@@ -412,6 +451,17 @@ def _euler_xyz(R):
     return np.degrees([a, b, c])
 
 
+def _aperture_lines(s, p):
+    key = next(k for k, v in APERTURE_KEYS.items() if v == (s.aperture, s.obscure))
+    if s.aperture == "float":
+        return [f"  {key} 0 {float(p['sd']):.12g} 0"]
+    a, b = ((p["amin"], p["ax"]) if s.aperture == "circle" else (p["ax"], p["ay"]))
+    out = [f"  {key} {float(a):.12g} {float(b):.12g} 0"]
+    if float(p["adx"]) or float(p["ady"]):
+        out.append(f"  OBDC {float(p['adx']):.12g} {float(p['ady']):.12g}")
+    return out
+
+
 def to_text(system, params, spec: Spec, name="NovaOptics design"):
     """Sequential .zmx text (lens units mm) for a single-configuration engine system."""
     finite = system.finite
@@ -422,7 +472,7 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
     L = ["VERS 190513 80 123457 L123457", "MODE SEQ", f"NAME {name}", "PFIL 0 0 0",
          "UNIT MM X W X CM MR CPMM",
          aperture,
-         "GCAT SCHOTT", "RAIM 0 0 1 1 0 0 0 0 0",
+         "GCAT SCHOTT", f"RAIM {2 if system.ray_aiming else 0} 0 1 1 0 0 0 0 0",
          f"FTYP {1 if finite else 0} 0 {len(spec.fields)} {len(spec.wavelengths)} "
          f"{1 if getattr(spec, 'field_norm', 'radial') == 'rectangular' else 0} 0 0",
          "XFLN " + " ".join(f"{f[0]:.10g}" for f in spec.fields),
@@ -469,6 +519,8 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
             L.append("  STOP")
         if float(p["sd"]) > 0:  # a fixed semi-diameter (the stop size of a floating aperture)
             L.append(f"  DIAM {float(p['sd']):.12g} 1 0 0 1 \"\"")
+        if s.aperture:
+            L += _aperture_lines(s, p)
         if s.shape == "cb":
             L.append("  TYPE COORDBRK")
             for k, key in enumerate(("dx", "dy", "tx", "ty", "tz"), start=1):

@@ -700,23 +700,24 @@ def _quality(p, prob, spec):
         sp = EM.config_spec(spec, conf)
         ev = EM.evaluate_config(EM.config_surfaces(p, prob, c), prob.system, sp, prob.targets,
                                 data["fields"], data["wls"], data["ref"])
-        wt = ev["wt"] / jnp.sum(ev["wt"])
+        # the rays that pass the apertures, normalized per field and wavelength
+        wt = ev["wv"] / jnp.maximum(jnp.sum(ev["wv"], -1, keepdims=True), 1e-300)  # [F, W, P]
         lw, fw = data["lw"], data["fw"]
         w = float(conf.weight)
         opd = ev["opd"] / (data["wls"][None, :, None] * 1e-3)
         opd = opd - jnp.sum(opd * wt, -1, keepdims=True)
-        sw = fw[:, None, None] * lw[None, :, None] * wt[None, None, :] * (w / W)  # [F, W, P]
+        sw = fw[:, None, None] * lw[None, :, None] * wt * (w / W)  # [F, W, P]
         ms_opd = jnp.sum(jnp.sum(opd**2 * wt, -1) * lw[None, :], -1)  # [F]
         r_opd.append((jnp.sqrt(sw) * opd).ravel())
         img = ev["img"] * 1e3  # um
-        wgt = lw[None, :, None] * wt[None, None, :]
+        wgt = lw[None, :, None] * wt
         cen = jnp.sum(img * wgt[..., None], axis=(1, 2), keepdims=True)
         dev = img - cen
         ms_spot = jnp.sum(jnp.sum(dev**2, -1) * wgt, axis=(1, 2))  # [F]
         r_spot.append((jnp.sqrt(sw)[..., None] * dev).ravel())
         opd_c = opd_c + w * jnp.sqrt(jnp.sum(fw * ms_opd))
         spot_c = spot_c + w * jnp.sqrt(jnp.sum(fw * ms_spot))
-        nf = nf + jnp.sum(~ev["ok"])
+        nf = nf + jnp.sum(~(ev["ok"] | ev["vig"]))
         wsum += w
     return {"opd": opd_c / wsum, "spot": spot_c / wsum, "nf": nf,
             "r_opd": jnp.concatenate(r_opd), "r_spot": jnp.concatenate(r_spot)}

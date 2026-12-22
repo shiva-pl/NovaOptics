@@ -12,7 +12,8 @@ and the optical path picks up W.  Intersections: closed form for the conic base
 surface (the root that stays finite as c -> 0), then Newton iterations on the full
 sag for aspheres and Q-type surfaces; normals from autodiff of the sag.  Rays that
 miss, or meet total internal reflection / evanescent orders, are clamped and flagged
-(`ok`), never NaN.
+(`ok`), never NaN.  Rays stopped by a surface's aperture are flagged apart (`vig`):
+vignetting is not a failure.
 """
 
 from __future__ import annotations
@@ -127,6 +128,34 @@ def phase(s, p, x, y, wl_um):
     return w
 
 
+# Rays this close to an aperture's edge [mm, and relative] pass: an aimed rim ray lands
+# on the stop's rim to rounding, and must not be vignetted by it.
+_EDGE = 1e-9
+
+
+def blocked(s, p, q):
+    """True where the local intercept q (x, y, ...) is stopped by the clear aperture of
+    surface `s` (Surface.aperture; outside it, or inside an obscuration)."""
+    if s.aperture == "float":
+        sd = p["sd"]
+        lim = sd * (1.0 + _EDGE) + _EDGE
+        return (sd > 0.0) & (q[0] * q[0] + q[1] * q[1] > lim * lim)
+    x, y = q[0] - p["adx"], q[1] - p["ady"]
+    # an aperture is grown by the margin, an obscuration shrunk: edge rays pass
+    m = -1.0 if s.obscure else 1.0
+    ax = p["ax"] * (1.0 + m * _EDGE) + m * _EDGE
+    ay = p["ay"] * (1.0 + m * _EDGE) + m * _EDGE
+    if s.aperture == "circle":
+        r2 = x * x + y * y
+        amin = p["amin"] * (1.0 - m * _EDGE) - m * _EDGE
+        inside = (r2 <= ax * ax) & ((p["amin"] <= 0.0) | (r2 >= amin * amin))
+    elif s.aperture == "rect":
+        inside = (jnp.abs(x) <= ax) & (jnp.abs(y) <= ay)
+    else:  # ellipse
+        inside = x * x * ay * ay + y * y * ax * ax <= ax * ax * ay * ay
+    return inside if s.obscure else ~inside
+
+
 # --------------------------------------------------------------------------- tracing
 
 def media(params, system: System, wl_um):
@@ -139,7 +168,12 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
 
     Returns the global intercept at every surface `pts` [S, 3], the final direction,
     the optical path to every surface `opl` [S], the local intercepts `local` [S, 3],
-    and `ok` (no miss / TIR / evanescent order anywhere).  For the polarization ray
+    and `ok` (no miss / TIR / evanescent order anywhere: apertures are ignored).  `vig`:
+    the ray is stopped by an aperture before anything failed, `vig_at` the index of
+    that surface (the number of surfaces if none).  A ray is usable where
+    `ok & ~vig`, and a failure (penalized in the merit) where `~(ok | vig)`: a ray
+    stopped first fails nothing after.  The chief ray, a reference, ignores `vig`.
+    For the polarization ray
     trace (polarization.py) also, per surface: the global direction after it `dirs`
     [S, 3], the global unit normal `normals` [S, 3] (zero where the surface does not
     act on the ray: breaks, dummies, the stop) and the index after it `n` [S] (unused
@@ -152,6 +186,8 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
     opl = jnp.asarray(0.0) if system.finite else jnp.dot(origin, direction)
     n1 = jnp.asarray(1.0)
     ok = jnp.asarray(True)
+    vig = jnp.asarray(False)
+    vig_at = jnp.asarray(len(system.surfaces))
     pts, opls, locs, dirs, normals, idx = [], [], [], [], [], []
     zero3 = jnp.zeros(3)
     medium = ("air", None)  # material and parameters of the medium the ray is in
@@ -183,6 +219,10 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
                 ok = ok & (path > -1e-9)
         if acts:
             path = jnp.asarray(0.0)
+        if s.aperture:
+            stopped = blocked(s, p, q) & ok & ~vig
+            vig = vig | stopped
+            vig_at = jnp.where(stopped, k_s, vig_at)
         n2 = M.index(s.material, wl_um, p)
         Ng = zero3
         if s.interact != "none":
@@ -221,8 +261,8 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
         normals.append(Ng)
         idx.append(n1)
     return {"pts": jnp.stack(pts), "dir": d, "opl": jnp.stack(opls), "local": jnp.stack(locs),
-            "ok": ok, "n_img": n1, "dirs": jnp.stack(dirs), "normals": jnp.stack(normals),
-            "n": jnp.stack(idx)}
+            "ok": ok, "vig": vig, "vig_at": vig_at, "n_img": n1, "dirs": jnp.stack(dirs),
+            "normals": jnp.stack(normals), "n": jnp.stack(idx)}
 
 
 def field_direction(field_deg):
@@ -312,6 +352,103 @@ def launch(xy_chief, field_deg, px, py, epd, system: System):
     e1, e2 = pupil_basis(d)
     o = jnp.array([xy_chief[0], xy_chief[1], system.z_launch]) + 0.5 * epd * (px * e1 + py * e2)
     return o, d
+
+
+# ------------------------------------------------------------------ real ray aiming
+
+AIM_ITERS = 5  # Newton steps per aimed ray (from the chief ray's linear pupil map)
+
+
+def _pupil_hit(q, params, system, fd, wl, xy_chief):
+    """Stop intercept (local x, y) of the ray launched at offset q [mm] from the chief
+    ray (launch with epd 2: (px, py) = q)."""
+    o, d = launch(xy_chief, fd, q[0], q[1], 2.0, system)
+    return trace_ray(params, system, wl, o, d)["local"][system.stop, :2]
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(6, 7))
+def _aim_ray(params, fd, wl, xy_chief, target, q_init, system, iters):
+    """Launch offset q of the ray through the stop point `target`, and the stop miss
+    before the last Newton step (convergence check: the last step squares it)."""
+    def body(_, carry):
+        q, _ = carry
+        f = _pupil_hit(q, params, system, fd, wl, xy_chief) - target
+        J = jax.jacfwd(_pupil_hit)(q, params, system, fd, wl, xy_chief) + 1e-12 * jnp.eye(2)
+        return q - jnp.linalg.solve(J, f), jnp.linalg.norm(f)
+
+    return jax.lax.fori_loop(0, iters, body, (q_init, jnp.asarray(0.0)))
+
+
+@_aim_ray.defjvp
+def _aim_ray_jvp(system, iters, primals, tangents):
+    """Implicit differentiation of hit(q, theta) = target(theta)."""
+    params, fd, wl, xy, target, q_init = primals
+    dparams, dfd, dwl, dxy, dtarget, _ = tangents
+    q, err = _aim_ray(params, fd, wl, xy, target, q_init, system, iters)
+    J = jax.jacfwd(_pupil_hit)(q, params, system, fd, wl, xy) + 1e-12 * jnp.eye(2)
+    _, ft = jax.jvp(lambda p_, f_, w_, x_: _pupil_hit(q, p_, system, f_, w_, x_),
+                    (params, fd, wl, xy), (dparams, dfd, dwl, dxy))
+    return (q, err), (-jnp.linalg.solve(J, ft - dtarget), jnp.zeros_like(err))
+
+
+def stop_footprint(params, system: System, spec, wl_um):
+    """2 x 2 matrix A: the stop intercept of the on-axis beam's rays at pupil (1, 0) and
+    (0, 1), relative to its chief ray (columns; local stop x, y [mm]).  Real ray aiming
+    maps pupil (px, py) to the chief ray's stop point + A (px, py), so the on-axis rim
+    rays are those of the entrance pupil, and every field fills the same stop area.
+    With the "stop" aperture A is scaled to the stop's semi-diameter sd."""
+    i = system.stop
+    f0 = jnp.zeros(2)
+    xy = aim_chief(params, system, f0, wl_um)
+    epd = beam_diameter(params, system, spec, wl_um)
+
+    def hit(px, py):
+        o, d = launch(xy, f0, px, py, epd, system)
+        return trace_ray(params, system, wl_um, o, d)["local"][i, :2]
+
+    c = hit(0.0, 0.0)
+    A = jnp.stack([hit(1.0, 0.0) - c, hit(0.0, 1.0) - c], axis=1)
+    if _aperture(spec) == "stop":
+        det = jnp.abs(jnp.linalg.det(A))
+        A = A * params[i]["sd"] / jnp.sqrt(jnp.where(det > 1e-30, det, 1e-30))
+    return A
+
+
+def pupil_launcher(params, system: System, spec, field_deg, xy_chief, wl_aim=None,
+                   iters=AIM_ITERS):
+    """ray(px, py) -> (origin, direction, ok) of the pupil ray (px, py) of a field whose
+    chief ray starts at xy_chief (aim_chief).  Without ray aiming: trace.launch with the
+    beam diameter (a disk of the entrance pupil's diameter around the chief ray).  With
+    `system.ray_aiming`: the ray through the stop point chief + A (px, py) (see
+    stop_footprint), aimed at wl_aim (the reference wavelength: every wavelength is
+    launched from the same points); ok is False where the aiming did not converge.
+    Everything that does not depend on (px, py) is computed here, once per field."""
+    fd = jnp.asarray(field_deg, float)
+    if not system.ray_aiming:
+        epd = beam_diameter(params, system, spec)
+
+        def ray(px, py):
+            o, d = launch(xy_chief, fd, px, py, epd, system)
+            return o, d, jnp.asarray(True)
+
+        return ray
+    wl = jnp.asarray(spec.ref_wavelength if wl_aim is None else wl_aim, float)
+    xy_chief = jnp.asarray(xy_chief, float)
+    A = stop_footprint(params, system, spec, wl)
+    q0 = jnp.zeros(2)
+    c = _pupil_hit(q0, params, system, fd, wl, xy_chief)
+    J = jax.jacfwd(_pupil_hit)(q0, params, system, fd, wl, xy_chief) + 1e-12 * jnp.eye(2)
+    size = jnp.linalg.norm(A)
+
+    def ray(px, py):
+        dt = A @ jnp.stack([jnp.asarray(px, float), jnp.asarray(py, float)])
+        q, err = _aim_ray(params, fd, wl, xy_chief, c + dt, jnp.linalg.solve(J, dt),
+                          system, iters)
+        o, d = launch(xy_chief, fd, q[0], q[1], 2.0, system)
+        # the miss before the last step: Newton squares it (1e-4 of the stop -> 1e-8)
+        return o, d, jax.lax.stop_gradient(err) <= 1e-4 * (size + 1e-3)
+
+    return ray
 
 
 def _stop_beam(params, system, wl):
@@ -409,22 +546,28 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
 
     Returns image-surface local (x, y) [P, 2], wavefront OPD [P] in mm relative to the
     chief ray on the reference sphere (centered on the reference-wavelength chief image
-    point, through the exit pupil), validity flags, and the chief-ray data.  OPD > 0
-    means the wavefront leads (the usual sign).
+    point, through the exit pupil), validity flags (`ok`: no failure, ray aiming
+    included; `vig`: stopped by an aperture first, see trace_ray), and the chief-ray
+    data.  OPD > 0 means the wavefront leads (the usual sign).
     """
     ref_wl = spec.ref_wavelength if ref_wl is None else ref_wl
     if xy_chief is None:
         xy_chief = aim_chief(params, system, field_deg, ref_wl)
     fr = frames(params, system)
-    epd = beam_diameter(params, system, spec)
+    ray = pupil_launcher(params, system, spec, field_deg, xy_chief, ref_wl)
 
-    def one(a, b, wl):
-        o, d = launch(xy_chief, field_deg, a, b, epd, system)
+    def chief_ray(wl):
+        o, d = launch(xy_chief, field_deg, 0.0, 0.0, 0.0, system)
         return trace_ray(params, system, wl, o, d, fr)
 
-    chief_ref = one(0.0, 0.0, ref_wl)
-    chief = one(0.0, 0.0, wl_um)
-    r = jax.vmap(lambda a, b: one(a, b, wl_um))(px, py)
+    def one(a, b):
+        o, d, aimed = ray(a, b)
+        r = trace_ray(params, system, wl_um, o, d, fr)
+        return dict(r, ok=r["ok"] & aimed)
+
+    chief_ref = chief_ray(ref_wl)
+    chief = chief_ray(wl_um)
+    r = jax.vmap(one)(px, py)
     if system.afocal:
         return _afocal_bundle(system, fr, r, chief, chief_ref, xy_chief)
     P = chief_ref["pts"][-1]
@@ -441,7 +584,7 @@ def bundle(params, system: System, spec: Spec, field_deg, wl_um, px, py, xy_chie
                                                         r["opl"][:, last], chief["n_img"])
     opl_c = to_sphere(chief["pts"][last], chief["dir"], chief["opl"][last], chief["n_img"])
     return {"img": r["local"][:, -1, :2], "opd": -(opl - opl_c), "ok": r["ok"],
-            "local": r["local"],
+            "vig": r["vig"], "vig_at": r["vig_at"], "local": r["local"],
             "dir": r["dir"], "pts": r["pts"], "chief_img": chief["local"][-1, :2],
             "chief_ref_img": chief_ref["local"][-1, :2], "xy_chief": xy_chief, "R_ref": Rs}
 
@@ -470,7 +613,7 @@ def _afocal_bundle(system, fr, r, chief, chief_ref, xy_chief):
                                                         r["opl"][:, last], chief["n_img"])
     opl_c = to_plane(chief["pts"][last], k0, chief["opl"][last], chief["n_img"])
     return {"img": angles(r["dir"], R_img), "opd": -(opl - opl_c), "ok": r["ok"],
-            "local": r["local"], "dir": r["dir"], "pts": r["pts"],
+            "vig": r["vig"], "vig_at": r["vig_at"], "local": r["local"], "dir": r["dir"], "pts": r["pts"],
             "chief_img": angles(chief["dir"], R_img),
             "chief_ref_img": angles(chief_ref["dir"], R_img), "xy_chief": xy_chief,
             "R_ref": jnp.asarray(jnp.inf)}

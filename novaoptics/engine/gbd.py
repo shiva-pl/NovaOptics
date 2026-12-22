@@ -171,7 +171,8 @@ def _beamlet_fn(system: System, spec: Spec, apertures: bool):
             Qc = (C + D @ Q0) @ _inv2(Pm)
             prev, pdir, pn = P0[i], D0[i], nn[i]
         ok = base["ok"]
-        if apertures:
+        if apertures:  # surface apertures (vignetting) and mechanical semi-diameters
+            ok = ok & ~base["vig"]
             for i, sf in enumerate(system.surfaces):
                 sd = params[i]["sd"]
                 r_i = jnp.linalg.norm(base["local"][i, :2])
@@ -209,7 +210,9 @@ def beamlets(params, system: System, spec: Spec, field, wl, n=48, overlap=1.0,
              apertures=True):
     """Trace the beamlets of one field and wavelength (Beamlets).  n: beamlets per side
     of the pupil; overlap: waist / spacing; apertures: remove beamlets whose base ray
-    falls outside a surface's mechanical semi-diameter (`sd` > 0)."""
+    an aperture stops (Surface.aperture) or that falls outside a surface's mechanical
+    semi-diameter (`sd` > 0).  The beamlets decompose the beam on the entrance pupil, so
+    ray aiming does not apply: the pupil's aberrations act through the beamlets."""
     if system.afocal:
         raise ValueError("an afocal image space has no focus: Gaussian beamlets need one")
     n = int(n)

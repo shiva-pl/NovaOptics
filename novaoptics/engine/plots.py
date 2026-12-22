@@ -312,12 +312,16 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61, wavelengths=None):
     compiled once per (system, spec, wavelengths).  The paths are [wavelength x field,
     ray, surface, 3] (wavelength-major) at `wavelengths` (default: the reference
     wavelength alone, so [field, ray, surface, 3]); every field is traced, so the drawn
-    surfaces do not depend on which rays are shown."""
+    surfaces do not depend on which rays are shown.  Returns (paths, semi-diameters,
+    curves, image origin, image rotation, mirror blanks, vig_at [like the paths without
+    the last two axes: the surface that stops each ray, n if none], aperture blades
+    [surface, 3 pieces, points, 3]: the meridional sections an aperture blocks, NaN
+    where there is none)."""
     import jax
     import jax.numpy as jnp
 
     from .system import frames
-    from .trace import aim_chief, launch, sag, trace_ray
+    from .trace import aim_chief, pupil_launcher, sag, trace_ray
 
     wls = tuple(float(w) for w in wavelengths) if wavelengths else (spec.ref_wavelength,)
     key = (system, spec, n_rays, n_pts, wls)
@@ -334,20 +338,25 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61, wavelengths=None):
         fields = jnp.asarray(spec.fields, float)
 
         def geom(surfs):
-            from .trace import beam_diameter
-
             fr = frames(surfs, system)
-            epd = beam_diameter(surfs, system, spec)
 
             def per_field(f, wl):
                 xy = aim_chief(surfs, system, f, wl)
-                one = lambda b: trace_ray(surfs, system, wl,
-                                          *launch(xy, f, 0.0, b, epd, system), fr)
-                r = jax.vmap(one)(py)
-                return r["pts"], r["local"]
+                ray = pupil_launcher(surfs, system, spec, f, xy, spec.ref_wavelength)
 
-            pts, loc = zip(*[jax.vmap(per_field, (0, None))(fields, wl) for wl in wls])
+                def one(b):
+                    o, d, _ = ray(0.0, b)
+                    return trace_ray(surfs, system, wl, o, d, fr)
+
+                r = jax.vmap(one)(py)
+                return r["pts"], r["local"], r["vig_at"]
+
+            pts, loc, vig_at = zip(*[jax.vmap(per_field, (0, None))(fields, wl) for wl in wls])
             pts, loc = jnp.concatenate(pts, 0), jnp.concatenate(loc, 0)
+            vig_at = jnp.concatenate(vig_at, 0)
+            # a vignetted ray counts up to the surface that stops it
+            reach = jnp.arange(system.n)[None, None, :] <= vig_at[..., None]
+            loc = jnp.where(reach[..., None], loc, 0.0)
             sd = jnp.sqrt(jnp.max(loc[..., 0] ** 2 + loc[..., 1] ** 2, axis=(0, 1))) * 1.02
             # surfaces whose used part contains the vertex are drawn whole (symmetric);
             # others are off-axis sections (e.g. of a paraboloid) and drawn as used
@@ -386,11 +395,51 @@ def system_geometry(surfs, system, spec, n_rays=7, n_pts=61, wavelengths=None):
                 zb = side * bt + cb * y * y / (1 + jnp.sqrt(jnp.maximum(
                     1 - (1 + kb) * cb * cb * y * y, 1e-12)))
                 backs.append(O[None, :] + jnp.stack([jnp.zeros_like(y), y, zb], 1) @ R.T)
-            return (pts, sd, jnp.stack(curves), fr[-1][0], fr[-1][1], jnp.stack(backs))
+            blades = []
+            for i, s in enumerate(system.surfaces):
+                blades.append(_blades(s, surfs[i], fr[i], half[i], n_pts) if s.aperture
+                              else jnp.full((3, n_pts, 3), jnp.nan))
+            return (pts, sd, jnp.stack(curves), fr[-1][0], fr[-1][1], jnp.stack(backs),
+                    vig_at, jnp.stack(blades))
 
         _GEOM[key] = jax.jit(geom)
     out = _GEOM[key](surfs)
     return tuple(np.asarray(a) for a in out)
+
+
+def _blades(s, p, frame, half, n_pts):
+    """Meridional (x = 0) sections an aperture blocks, as up to three pieces of the
+    surface curve [3, n_pts, 3] (global; NaN pieces are absent): outside an aperture
+    (two blades, a fifth of the drawn semi-diameter long beyond its edge), its central
+    hole (an annulus), or across an obscuration."""
+    import jax
+    import jax.numpy as jnp
+
+    from .trace import sag
+
+    O, R = frame
+    nan = jnp.nan
+    if s.aperture == "float":
+        c, a, a0, use = 0.0, p["sd"], 0.0, p["sd"] > 0
+    else:
+        c = p["ady"]
+        a = p["ax"] if s.aperture == "circle" else p["ay"]
+        a0 = p["amin"] if s.aperture == "circle" else 0.0
+        use = a > 0
+    L = 0.2 * jnp.maximum(jnp.maximum(half, a), 1e-3)
+    if s.obscure:
+        pieces = [(c - a, c + a), (nan, nan), (nan, nan)]
+    else:
+        hole = jnp.where(a0 > 0, 1.0, nan)
+        pieces = [(c + a, c + a + L), (c - a - L, c - a), (c - a0 * hole, c + a0 * hole)]
+    out = []
+    t = jnp.linspace(0.0, 1.0, n_pts)
+    for y0, y1 in pieces:
+        y = y0 + (y1 - y0) * t
+        z = jax.vmap(lambda yy: sag(s, p, 0.0, yy))(y)
+        g = O[None, :] + jnp.stack([jnp.zeros_like(y), y, z], 1) @ R.T
+        out.append(jnp.where(use, g, nan))
+    return jnp.stack(out)
 
 
 HIGHLIGHT = "#e8590c"
@@ -422,7 +471,7 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
         spec = config_spec(spec, problem.configs[c])
     else:
         surfs = params
-    pts, sd, curves, O_img, R_img, backs = geometry or system_geometry(
+    pts, sd, curves, O_img, R_img, backs, vig_at, blades = geometry or system_geometry(
         surfs, system, spec, n_rays, wavelengths=wavelengths)
     from ..plot import ray_color
 
@@ -439,7 +488,8 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
         if col is None:
             continue
         for k in range(pts.shape[1]):
-            z, y = pts[j, k, :, 2], pts[j, k, :, 1]
+            end = int(vig_at[j, k]) + 1  # a vignetted ray ends where it is stopped
+            z, y = pts[j, k, :end, 2], pts[j, k, :end, 1]
             if obj is not None:
                 z, y = np.r_[obj, z], np.r_[spec.fields[j % nf][1], y]
             ax.plot(z, y, color=col, lw=0.6, alpha=0.85)
@@ -483,6 +533,12 @@ def draw_system(ax, params, system, spec, n_rays=7, title=None, config=None, pro
             ax.plot(c[:, 2], c[:, 1], color=col, lw=2.0)
         if s.phase and np.any(np.abs(np.asarray(surfs[i]["pcoef"])) > 1e-9):
             ax.plot(c[:, 2], c[:, 1], color=PHASE, lw=1.8, ls=(0, (2, 1.5)))
+    for i, s in enumerate(S):  # apertures: blades beyond the clear aperture, obscurations
+        if s.aperture:
+            for b in blades[i]:
+                if np.all(np.isfinite(b)):
+                    ax.plot(b[:, 2], b[:, 1], color=HIGHLIGHT if hl(i) else INK, lw=2.6,
+                            solid_capstyle="butt")
     hi = np.max(np.abs((pts[:, :, -1, :] - O_img) @ R_img[:, 1])) * 1.15 + 1e-3  # along the image
     yy = np.array([-hi, hi])
     on = hl(len(S) - 1)

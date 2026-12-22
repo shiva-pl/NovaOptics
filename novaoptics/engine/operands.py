@@ -28,7 +28,7 @@ residual to the row.  Two rules follow:
 * vmap the helpers with `ctx.vmap(fn, *args)`, not `jax.vmap` (which would leak the
   record out of its trace: an UnexpectedTracerError);
 * rays traced without the helpers (`trace_ray`, `bundle`) are reported with
-  `ctx.note_failures(ok)`.
+  `ctx.note_failures(ok, vig)` (rays an aperture stops, `vig`, are not failures).
 
 Rows whose operand has no definition stay in the merit function, inactive, so that a
 Zemax merit function can be imported first and its operands defined later.  `OPDX`
@@ -173,10 +173,15 @@ class Context:
         self._fails = [] if fails is None else fails
 
     # ---------------------------------------------------------------- failed rays
-    def note_failures(self, ok):
-        """Record the rays `ok` flags as failed (False); returns `ok`.  The tracing
-        helpers call it; call it for rays you trace yourself (trace_ray, bundle)."""
-        self._fails.append(jnp.sum(~jnp.asarray(ok, bool)).astype(float))
+    def note_failures(self, ok, vig=None):
+        """Record the rays `ok` flags as failed (False), except those an aperture
+        stopped first (`vig`, trace_ray's flag: vignetting is not a failure); returns
+        `ok`.  The tracing helpers call it; call it for rays you trace yourself
+        (trace_ray, bundle) with their "ok" and "vig"."""
+        failed = ~jnp.asarray(ok, bool)
+        if vig is not None:
+            failed = failed & ~jnp.asarray(vig, bool)
+        self._fails.append(jnp.sum(failed).astype(float))
         return ok
 
     def failures(self):
@@ -265,37 +270,49 @@ class Context:
         return f[jnp.clip(jnp.asarray(k).astype(int) - 1, 0, len(f) - 1)]
 
     # ---------------------------------------------------------------- tracing
-    def ray(self, field_deg, wl, px, py):
-        """Real ray: dict of the engine tracer (local intercepts, directions, ...)."""
-        from .trace import aim_chief, launch, trace_ray
+    def launcher(self, field_deg, wl):
+        """(px, py) -> (origin, direction, ok) of the pupil rays of a field
+        (trace.pupil_launcher: ray aiming when the system has it), aimed at wl."""
+        from .trace import aim_chief, pupil_launcher
 
         xy = aim_chief(self.surfs, self.system, field_deg, wl)
-        o, d = launch(xy, field_deg, px, py, self.epd(), self.system)
+        return pupil_launcher(self.surfs, self.system, self.spec, field_deg, xy, wl)
+
+    def ray(self, field_deg, wl, px, py):
+        """Real ray: dict of the engine tracer (local intercepts, directions, ...).  Its
+        "vig" says whether an aperture stops it (its values are those of the ray traced
+        on: single-ray operands report it; a vignetted ray is not a failure)."""
+        from .trace import trace_ray
+
+        o, d, aimed = self.launcher(field_deg, wl)(px, py)
         r = trace_ray(self.surfs, self.system, wl, o, d)
-        self.note_failures(r["ok"])
+        r = dict(r, ok=r["ok"] & aimed)
+        self.note_failures(r["ok"], r["vig"])
         return r
 
     def image_xy(self, field_deg, wl, px, py, surface=-1):
         return self.ray(field_deg, wl, px, py)["local"][surface, :2]
 
     def centroid(self, field_deg, wl, surface=-1, rings=6, arms=12):
-        """Centroid of the ray intercepts on `surface` over the pupil."""
+        """Centroid of the ray intercepts on `surface` over the pupil (the rays that
+        pass the apertures)."""
         from .merit import pupil_quadrature
         from .system import frames
-        from .trace import aim_chief, launch, trace_ray
+        from .trace import trace_ray
 
         px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(rings, arms))
-        xy = aim_chief(self.surfs, self.system, field_deg, wl)
+        ray = self.launcher(field_deg, wl)
         fr = frames(self.surfs, self.system)
 
         def one(a, b):
-            o, d = launch(xy, field_deg, a, b, self.epd(), self.system)
+            o, d, aimed = ray(a, b)
             r = trace_ray(self.surfs, self.system, wl, o, d, fr)
-            return r["local"][surface, :2], r["ok"]
+            return r["local"][surface, :2], r["ok"] & aimed, r["vig"]
 
-        pts, ok = jax.vmap(one)(px, py)
-        self.note_failures(ok)
-        return jnp.sum(pts * wt[:, None], 0) / jnp.sum(wt)
+        pts, ok, vig = jax.vmap(one)(px, py)
+        self.note_failures(ok, vig)
+        wt = jnp.where(vig, 0.0, wt)
+        return jnp.sum(pts * wt[:, None], 0) / jnp.maximum(jnp.sum(wt), 1e-300)
 
     def surface(self, k):
         """Zemax surface number k -> engine surface index (no object surface); a Python
@@ -312,23 +329,27 @@ class Context:
 
     def clear_semi_diameters(self, wl=None):
         """Semi-diameters of all surfaces: the fixed one where set, else the largest
-        height of the marginal rays (pupil edge, four azimuths) of every field."""
+        height of the marginal rays (pupil edge, four azimuths) of every field, up to
+        the surface that stops a vignetted ray."""
         key = ("sd", self.config, wl)
         if key not in self.cache:
             from .system import frames
-            from .trace import aim_chief, launch, trace_ray
+            from .trace import trace_ray
 
             w = self.spec.ref_wavelength if wl is None else wl
             pupil = jnp.array([[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]])
             fr = frames(self.surfs, self.system)
+            S = jnp.arange(self.system.n)
 
             def per_field(f):
-                xy = aim_chief(self.surfs, self.system, f, w)
+                ray = self.launcher(f, w)
 
                 def one(pp):
-                    o, d = launch(xy, f, pp[0], pp[1], self.epd(), self.system)
+                    o, d, aimed = ray(pp[0], pp[1])
                     r = trace_ray(self.surfs, self.system, w, o, d, fr)
-                    return jnp.linalg.norm(r["local"][:, :2], axis=1), r["ok"]
+                    h = jnp.where(S <= r["vig_at"], jnp.linalg.norm(r["local"][:, :2], axis=1),
+                                  0.0)
+                    return h, (r["ok"] & aimed) | r["vig"]
 
                 h, ok = jax.vmap(one)(pupil)
                 return jnp.max(h, 0), ok

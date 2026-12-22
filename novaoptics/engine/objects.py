@@ -447,6 +447,41 @@ def set_grating(problem, params, i, lines_per_um, order=1):
     return prob, P
 
 
+APERTURE_KINDS = (("none", "", False), ("circular", "circle", False),
+                  ("rectangular", "rect", False), ("elliptical", "ellipse", False),
+                  ("floating (semi-diameter)", "float", False),
+                  ("circular obscuration", "circle", True),
+                  ("rectangular obscuration", "rect", True),
+                  ("elliptical obscuration", "ellipse", True))
+
+
+def set_aperture(problem, params, i, kind, obscure=False, size=None):
+    """The clear aperture of surface i (Surface.aperture: "" none, "circle", "rect",
+    "ellipse", "float"; obscure: an obscuration).  An aperture whose extent is still 0
+    starts at `size` [mm] (e.g. the clear semi-diameter; an obscuration at a third of
+    it), so it does not block the beam; a floating one fixes the semi-diameter `sd`
+    at `size` when it is automatic."""
+    from .design import replace_surface
+
+    s = problem.system.surfaces[i]
+    if s.shape == "cb":
+        raise ValueError(f"surface {i + 1} is a coordinate break: it has no aperture")
+    new = dataclasses.replace(s, aperture=kind, obscure=bool(obscure) and kind not in ("", "float"))
+    prob, P = replace_surface(problem, params, i, new)
+    p = P["s"][i]
+    if size and size > 0:
+        a = size / 3.0 if new.obscure else size
+        if kind == "float" and float(p["sd"]) <= 0:
+            p["sd"] = np.asarray(float(size))
+        elif kind in ("circle", "rect", "ellipse") and float(p["ax"]) <= 0:
+            p["ax"] = np.asarray(float(a))
+            if kind != "circle" and float(p["ay"]) <= 0:
+                p["ay"] = np.asarray(float(a))
+        elif kind in ("rect", "ellipse") and float(p["ay"]) <= 0:
+            p["ay"] = np.asarray(float(p["ax"]))
+    return prob, P
+
+
 def set_toleranced(problem, k, on, params=None):
     """Include object k (index into objects()) in tolerancing or leave it out (the flag
     lives on its first surface)."""
@@ -531,7 +566,7 @@ def parameters(o: Obj, system):
 def clear_semi_diameters(problem, params, spec, n_az=16):
     """Clear semi-diameter of every surface [mm]: the largest ray height of the pupil
     rim (n_az azimuths) and the chief ray, over all fields, wavelengths and
-    configurations."""
+    configurations (a vignetted ray up to the surface that stops it)."""
     import jax
     import jax.numpy as jnp
 
@@ -549,7 +584,9 @@ def clear_semi_diameters(problem, params, spec, n_az=16):
 
             def per(f, wl):
                 b = bundle(surfs, problem.system, sp, f, wl, px, py)
-                return jnp.max(jnp.linalg.norm(b["local"][..., :2], axis=-1), axis=0)
+                h = jnp.linalg.norm(b["local"][..., :2], axis=-1)  # [P, S]
+                reach = jnp.arange(h.shape[1])[None, :] <= b["vig_at"][:, None]
+                return jnp.max(jnp.where(reach, h, 0.0), axis=0)
 
             h = jax.vmap(lambda f: jax.vmap(lambda wl: per(f, wl))(
                 jnp.asarray(sp.wavelengths, float)))(jnp.asarray(sp.fields, float))

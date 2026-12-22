@@ -270,13 +270,14 @@ def _config_wavelengths(dm: DefaultMerit, spec, c):
 
 
 def _remove_reference(opd, wt, px, py, reference):
-    """Piston (chief) or piston and tilt (centroid) removed, weighted by wt."""
+    """Piston (chief) or piston and tilt (centroid) removed, weighted by wt (zero for
+    vignetted rays; a fully vignetted beam gives finite values of no weight)."""
     if reference == "centroid":
         A = jnp.stack([jnp.ones_like(px), px, py], 1)
         Aw = A * wt[:, None]
-        coef = jnp.linalg.solve(A.T @ Aw, Aw.T @ opd)
+        coef = jnp.linalg.solve(A.T @ Aw + 1e-14 * jnp.eye(3), Aw.T @ opd)
         return opd - A @ coef
-    return opd - jnp.sum(opd * wt) / jnp.sum(wt)
+    return opd - jnp.sum(opd * wt) / jnp.maximum(jnp.sum(wt), 1e-300)
 
 
 def _default_fields(dm, spec):
@@ -351,25 +352,27 @@ def default_residuals(params, problem, spec, cfg, spot=True):
             def per_field(f):
                 ref = wl if dm.ignore_lateral_color else d["ref"]
                 b = bundle(surfs, problem.system, spec, f, wl, px, py, ref_wl=ref)
-                opd = _remove_reference(b["opd"] / (wl * 1e-3), wt, px, py, dm.reference)
-                return opd, b
+                wv = jnp.where(b["vig"], 0.0, wt)  # vignetted rays carry no weight
+                opd = _remove_reference(b["opd"] / (wl * 1e-3), wv, px, py, dm.reference)
+                return opd, wv, b
 
-            opd, b = jax.vmap(per_field)(fields)
-            img, chief, ok = b["img"], b["chief_ref_img"], b["ok"]
+            opd, wv, b = jax.vmap(per_field)(fields)  # wv [F, P]
+            img, chief, ok, vig = b["img"], b["chief_ref_img"], b["ok"], b["vig"]
             # rays that miss a surface (or are totally reflected) are a large error, so a
-            # step that breaks the system is never accepted
-            out.append((jnp.where(ok, 0.0, MISS) * jnp.sqrt(d["w"][j][:, None] *
-                                                           wt[None, :])).ravel())
-            w = jnp.sqrt(d["w"][j][:, None] * wt[None, :])
+            # step that breaks the system is never accepted; rays an aperture stops are
+            # not errors (vignetting), they drop out
+            w = jnp.sqrt(d["w"][j][:, None] * wv)
+            out.append((jnp.where(ok | vig, 0.0, MISS) * w).ravel())
             if dm.target == "script":
                 rays = MS.Rays(img=img, chief=chief, opd=opd, ok=ok, px=px, py=py, wt=wt,
-                               w=w, wl=wl, field=fields, bundle=b)
+                               w=w, wl=wl, field=fields, bundle=b, vig=vig)
                 out.append(jnp.ravel(jnp.asarray(MS.residuals(dm.script, dm.script_args,
                                                               rays), float)))
                 continue
             if dm.criterion == "spot":  # w r^2 per ray, r about the centroid / chief [mm]
                 if dm.reference == "centroid":
-                    cen = jnp.sum(img * wt[None, :, None], 1) / jnp.sum(wt)
+                    cen = jnp.sum(img * wv[..., None], 1) / \
+                        jnp.maximum(jnp.sum(wv, 1), 1e-300)[:, None]
                     eps = img - cen[:, None, :]
                 else:
                     eps = img - chief[:, None, :]
@@ -378,7 +381,8 @@ def default_residuals(params, problem, spec, cfg, spot=True):
             out.append((w * opd).ravel())
             if with_spot:
                 if dm.reference == "centroid":
-                    cen = jnp.sum(img * wt[None, :, None], 1) / jnp.sum(wt)
+                    cen = jnp.sum(img * wv[..., None], 1) / \
+                        jnp.maximum(jnp.sum(wv, 1), 1e-300)[:, None]
                     eps = img - cen[:, None, :]
                 else:
                     eps = img - chief[:, None, :]
@@ -479,8 +483,10 @@ def _evaluate(params, problem, spec):
         def per_field(h, px_f, py_f, w_f):
             b = bundle(surfs, problem.system, spec, ctx.field_angles(h[0], h[1]), wl, px_f, py_f,
                        ref_wl=wl)
-            return (_remove_reference(b["opd"] / (wl * 1e-3), w_f, px_f, py_f, "centroid"),
-                    b["ok"])
+            opd = _remove_reference(b["opd"] / (wl * 1e-3), jnp.where(b["vig"], 0.0, w_f),
+                                    px_f, py_f, "centroid")
+            # a vignetted ray's row is undefined (NaN: no contribution, no failure)
+            return jnp.where(b["vig"], jnp.nan, opd), b["ok"] | b["vig"]
 
         opd, ok = jax.vmap(per_field)(jnp.asarray(hxy), px, py, w)
         keep = rows.ravel() >= 0

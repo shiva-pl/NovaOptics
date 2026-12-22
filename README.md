@@ -804,6 +804,56 @@ tracers agree to 1e-14 mm on all four example designs.
   export writes the placements as standard breaks. 2-D fields; chief-ray aiming to an
   aiming point on the stop, so off-axis apertures of coaxial parents work. The aiming
   is differentiated implicitly.
+* **Surface apertures and vignetting** (`Surface.aperture`, in the surface's local x,
+  y, decentered by `adx`, `ady`):
+  * kinds: circular (`ax` outer radius, `amin` inner radius: an annulus), rectangular
+    (`ax`, `ay` half widths), elliptical (`ax`, `ay` semi-axes), and floating (clips at
+    the surface's fixed semi-diameter `sd`; none while it is automatic). `obscure`
+    turns the first three into obscurations: a central obscuration, a secondary's
+    shadow. A dummy surface with an aperture is a baffle or a field stop.
+  * A ray stopped by an aperture is **vignetted** (`trace_ray`'s `vig`, and `vig_at`
+    the surface), not failed. It carries no weight in the merit (its residuals are
+    zero, the piston is over the rays that pass) and is left out of the analyses: OPD
+    maps, spots, the FFT, Rayleigh–Sommerfeld and beamlet PSFs, polarization maps,
+    clear semi-diameters and tolerancing. A ray that fails first (a miss, total
+    internal reflection, a backward path) is still penalized with MISS; a ray stopped
+    first fails nothing after. The chief ray is a reference and passes apertures (an
+    obscured system keeps its chief ray). Rays at the edge (within 1e-9) pass, so
+    aimed rim rays are not cut by rounding.
+  * Single-ray operands (REAY, ...) report a vignetted ray as traced on; centroid,
+    ring and clear-semi-diameter operands use the rays that pass. A merit script's
+    `rays.w` is zero for vignetted rays and `rays.vig` flags them. Vignetted OPDX rows
+    are undefined (no contribution).
+  * The layout ends vignetted rays at the surface that stops them and draws the
+    apertures (blades beyond the clear aperture, obscurations across).
+  * .zmx: CLAP / OBSC, SQAP / SQOB, ELAP / ELOB, FLAP and OBDC are read and written.
+* **Real ray aiming** (`System.ray_aiming`, System panel *real ray aiming*; .zmx RAIM,
+  paraxial or real, read as real; written as real):
+  * Without it, a field's beam is a disk of the entrance pupil's diameter around the
+    real chief ray, so off-axis beams fill the stop only as well as the pupil is free of
+    aberrations.
+  * With it, pupil ray (px, py) goes through the stop point chief + A (px, py), where A
+    is the on-axis beam's real footprint on the stop (`trace.stop_footprint`; with the
+    "stop" aperture, scaled to the stop's semi-diameter). The on-axis rim rays are
+    those of the entrance pupil, and every field fills the same stop area whatever the
+    pupil aberrations: at 30° behind a strong negative front group the stop's rim is
+    hit to 1e-14 mm, where the paraxial pupil's rim rays land from 2 % inside to 10 %
+    outside it.
+  * Every ray is solved by Newton's method (`AIM_ITERS` = 5 steps from the chief ray's
+    linear pupil map) at the reference wavelength, and all wavelengths are launched
+    from the same points. The solution is differentiated implicitly (`custom_jvp`), as
+    the chief ray's. A ray whose aiming does not converge is a failed ray.
+  * Every pupil ray goes through `trace.pupil_launcher`: the merit, the operands'
+    tracing helpers, the analyses, polarization, the Rayleigh–Sommerfeld PSFs and the
+    layout. The Gaussian beamlets decompose the beam on the entrance pupil, so ray
+    aiming does not apply to them (the pupil's aberrations act through the beamlets).
+  * The FFT PSF takes the pupil grid as uniform in pupil coordinates; with aiming that
+    is uniform on the stop (Zemax's convention too), without it uniform on the
+    entrance pupil.
+  * Cost: the aiming is shared by all wavelengths (it is done once per field). The
+    Cooke triplet's built-in merit (3 fields, 3 wavelengths, 72 pupil rays) evaluates
+    2.6× slower (2.6 ms instead of 1.0) and compiles in 18 s instead of 8. It is off
+    by default.
 * **Aperture** (`Spec.aperture`): the entrance pupil diameter, or the stop size
   ("float by stop size"): the stop's semi-diameter sets the beam and the entrance pupil
   follows from the paraxial pupil magnification of the on-axis bundle
@@ -938,9 +988,10 @@ tracers agree to 1e-14 mm on all four example designs.
     and the beamlets are summed coherently. The point may lie on the image surface, on
     a **defocused plane** or near a caustic. There is no far-field assumption, and no
     grid growing as NA² z: the cost is beamlets × points.
-  * **Apertures.** Beamlets whose base ray falls outside a surface's mechanical
-    semi-diameter (`sd` > 0) are removed. This approximates the aperture's
-    diffraction: the edge is soft over a beamlet width.
+  * **Apertures.** Beamlets whose base ray a surface aperture stops (vignetting), or
+    that falls outside a surface's mechanical semi-diameter (`sd` > 0), are removed.
+    This approximates the aperture's diffraction: the edge is soft over a beamlet
+    width.
   * **Units.** Strehl units are relative to all beamlets arriving in phase at the grid
     center, each on its own base ray (in focus, also for a defocused plane). The
     irradiance `I_abs` is in units of the entrance pupil's, and `captured` is the share
@@ -1403,7 +1454,12 @@ surfaces):
   is one cell spanning the two surfaces it lies between. A surface in air shows its
   *medium after* instead.
 * **Surface rows:** surface type (sphere / conic, even or odd asphere, Qbfs, Qcon),
-  radius, conic and the mechanical semi-diameter, one cell per surface.
+  radius, conic, the mechanical semi-diameter and the clear aperture, one cell per
+  surface. The *aperture* combo (none, circular, rectangular, elliptical, floating, or
+  a circular / rectangular / elliptical obscuration) adds rows for its size and
+  decenter; a new aperture starts at the clear semi-diameter (an obscuration at a
+  third of it), so it blocks nothing until you change it. The stop, dummy surfaces
+  (baffles, field stops) and the image have the same rows.
 * *More surface properties* (a button, remembered) shows the normalization radius and
   aspheric terms (asphere types only), the grating (lines/µm, order) and the clear
   semi-diameter.
@@ -1424,7 +1480,7 @@ The **System** panel (the left side of the window) holds the selected design's
 specification in foldable sections. *Apply* updates the design.
 * **General:**
   * the object at infinity or at a distance; **telecentric object space** (finite
-    objects); **afocal image space**;
+    objects); **real ray aiming**; **afocal image space**;
   * the aperture: entrance pupil, stop size, object-space NA (finite object) or
     **image-space F-number**, chosen in a list with one value field for the chosen
     type, each type keeping its value;
@@ -1594,9 +1650,9 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   starting design rather than by the pipeline.
 * **Engine scope.** Objects at infinity (angle fields) or at a fixed finite distance in
   air (object heights; no virtual objects, no angle fields with a finite object, no
-  object distance as a variable or per configuration). There is no vignetting analysis
-  beyond flagging failed rays and the image simulation's relative illumination, and no
-  ghost analysis. Tolerancing is a sensitivity analysis: no Monte Carlo or surface
+  object distance as a variable or per configuration). Apertures vignette rays, but
+  there are no spider vanes or user-defined aperture shapes yet, and no ghost
+  analysis. Tolerancing is a sensitivity analysis: no Monte Carlo or surface
   irregularity yet. Polarization: a fixed set of coatings (more from Python),
   approximate metal data, no diffraction efficiency of phase surfaces, no birefringent
   or stress-birefringent media; the Rayleigh–Sommerfeld PSFs and the image simulation
@@ -1605,8 +1661,11 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   single configuration.
 * **Glasses** come from AGF catalogs (SCHOTT preferred by default, more on request);
   refractiveindex.info data is not wired in yet.
-* **Pupil.** Chief-ray aiming is exact, but the pupil grid is a circle on the
-  incoming beam, so pupil aberrations are not modelled.
+* **Pupil.** Chief-ray aiming is exact. Without real ray aiming the pupil grid is a
+  circle on the incoming beam, so pupil aberrations change how off-axis beams fill
+  the stop; with it (`System.ray_aiming`) every ray is aimed at its stop point. The
+  pupil amplitude is uniform in pupil coordinates either way (no irradiance change
+  from pupil distortion).
 * **Phase-space ranking is blind to "sphere-friendliness".** The best aspheric
   architecture need not be the best all-spherical one. Ranking architectures by
   their materialized (not just phase-space) merit is the obvious fix.

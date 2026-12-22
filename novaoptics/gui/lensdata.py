@@ -5,7 +5,8 @@ The optical objects are edited under the layout (gui/objects.py); surfaces appea
 in .zmx files.  The system panel holds what belongs to the system as a whole, in
 foldable sections:
 
-* General: the object distance (infinity or finite), telecentric object space, afocal
+* General: the object distance (infinity or finite), telecentric object space, real ray
+  aiming, afocal
   image space, the aperture (entrance pupil, stop size, object-space NA or image-space
   F-number), pupil apodization, focal-length / track targets, the design statistics;
 * Fields: angles, or object heights for a finite object, and their normalization;
@@ -126,6 +127,12 @@ class LensDataEditor(QtWidgets.QWidget):
                                     "entrance pupil is at infinity, so the aperture is an "
                                     "object-space NA or the stop size)")
         self.telecentric.toggled.connect(self._object_changed)
+        self.ray_aiming = QtWidgets.QCheckBox("real ray aiming")
+        self.ray_aiming.setToolTip("every pupil ray is aimed at its point of the stop, so "
+                                   "off-axis beams fill the stop whatever the pupil "
+                                   "aberrations (wide-angle systems, stops behind strong "
+                                   "front groups); slower.  Off: a disk of the entrance "
+                                   "pupil's diameter around the real chief ray")
         self.afocal = QtWidgets.QCheckBox("afocal image space")
         self.afocal.setToolTip("the wavefront is referenced to a plane wave and image-space "
                                "positions become ray angles: spots, PSFs and MTFs in mrad "
@@ -213,6 +220,7 @@ class LensDataEditor(QtWidgets.QWidget):
         f.addRow(self.obj_inf)
         f.addRow("object distance [mm]", self.obj_dist)
         f.addRow(self.telecentric)
+        f.addRow(self.ray_aiming)
         f.addRow(self.afocal)
         f.addRow("aperture", self.aperture)
         f.addRow(self.ap_label, self.ap_value)
@@ -363,7 +371,7 @@ class LensDataEditor(QtWidgets.QWidget):
 
     def _set_enabled(self, on):
         for w in (self.ctable, self.apply_btn, self.config_apply, self.aperture, self.ap_value,
-                  self.obj_inf, self.obj_dist, self.telecentric, self.afocal,
+                  self.obj_inf, self.obj_dist, self.telecentric, self.ray_aiming, self.afocal,
                   self.st_ilc, self.st_split,
                   self.fields, self.wls, self.wlw, self.field_btn, self.field_norm,
                   self.quad_btn, self.efl, self.track, self.apod, self.apod_a, self.apod_n,
@@ -398,6 +406,7 @@ class LensDataEditor(QtWidgets.QWidget):
         if system.finite:
             self.obj_dist.setText(f"{system.object_distance:.10g}")
         self.telecentric.setChecked(system.telecentric)
+        self.ray_aiming.setChecked(system.ray_aiming)
         self.afocal.setChecked(system.afocal)
         self._ap_values = {"epd": f"{spec.epd:.10g}", "na": f"{spec.na:.10g}",
                            "fno": f"{getattr(spec, 'fno', 4.0):.10g}",
@@ -439,6 +448,7 @@ class LensDataEditor(QtWidgets.QWidget):
             return
         self.obj_inf.setChecked(True)
         self.telecentric.setChecked(False)
+        self.ray_aiming.setChecked(False)
         self.afocal.setChecked(False)
         self.aperture.blockSignals(True)
         self.aperture.setCurrentIndex(self.aperture.findData("epd"))
@@ -738,7 +748,8 @@ class LensDataEditor(QtWidgets.QWidget):
                                          telecentric=self.telecentric.isChecked())
         else:
             system = dataclasses.replace(system, object_distance=None, telecentric=False)
-        system = dataclasses.replace(system, afocal=self.afocal.isChecked())
+        system = dataclasses.replace(system, afocal=self.afocal.isChecked(),
+                                     ray_aiming=self.ray_aiming.isChecked())
         if system.telecentric and ap in ("epd", "fno"):
             raise ValueError("a telecentric object space has its entrance pupil at infinity: "
                              "set the aperture as an object-space NA or the stop size")

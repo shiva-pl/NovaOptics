@@ -230,7 +230,10 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
 
     fields / wls / ref_wl may be arrays (e.g. per-configuration data in a vmap); by
     default they come from `spec`, which otherwise only supplies the entrance pupil.
-    own_ref: every wavelength referenced to its own chief ray (lateral color ignored)."""
+    own_ref: every wavelength referenced to its own chief ray (lateral color ignored).
+    `wt` [P] are the pupil quadrature weights, `wv` [F, W, P] the same with the rays an
+    aperture stops (`vig`) left out: vignetted rays carry no weight, while failed rays
+    (`~(ok | vig)`) are penalized by the callers."""
     from .quadrature import apodize
 
     px, py, wt = (jnp.asarray(a) for a in pupil_quadrature(targets.n_rings, targets.n_arms))
@@ -243,13 +246,20 @@ def evaluate_config(surfs, system: System, spec: Spec, targets: Targets, fields=
         def per_wl(wl):
             b = bundle(surfs, system, spec, f, wl, px, py, ref_wl=wl if own_ref else ref)
             return (b["opd"], b["img"], b["chief_ref_img"], b["local"], b["chief_img"],
-                    b["ok"])
+                    b["ok"], b["vig"], b["vig_at"])
 
         return jax.vmap(per_wl)(wls)
 
-    opd, img, ref_img, local, chief, ok = jax.vmap(per_field)(fields)
+    opd, img, ref_img, local, chief, ok, vig, vig_at = jax.vmap(per_field)(fields)
     return {"opd": opd, "img": img, "ref_img": ref_img[:, 0], "local": local,
-            "chief": chief, "ok": ok, "wt": wt}
+            "chief": chief, "ok": ok, "vig": vig, "vig_at": vig_at, "wt": wt,
+            "wv": jnp.where(vig, 0.0, wt)}
+
+
+def _piston(opd, wv):
+    """Weighted mean over the pupil (last axis) of the rays that pass."""
+    return jnp.sum(opd * wv, -1, keepdims=True) / \
+        jnp.maximum(jnp.sum(wv, -1, keepdims=True), 1e-300)
 
 
 def config_data(spec: Spec, conf: Config, targets: Targets):
@@ -326,10 +336,11 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     surfs = virtual_petzval(surfs, system, cfg["virtual_petzval"])
     ev = evaluate_config(surfs, system, spec, targets, data["fields"], data["wls"], data["ref"])
     wl_mm = data["wls"][None, :, None] * 1e-3
+    # vignetted rays carry no weight (the merit is over the rays that pass)
     w = jnp.sqrt(data["weight"] * data["fw"][:, None, None] * data["lw"][None, :, None]
-                 * ev["wt"][None, None, :])
+                 * ev["wv"])
     opd = ev["opd"] / wl_mm  # waves
-    opd = opd - jnp.sum(opd * ev["wt"], -1, keepdims=True)  # piston
+    opd = opd - _piston(opd, ev["wv"])
     r_wfe = (w * opd).ravel()
     if system.afocal:  # ray errors are angles: in units of 8 lambda / D
         scale = 8.0 * wl_mm[..., None] / spec.epd
@@ -340,7 +351,8 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
     r_spot = (jnp.sqrt(cfg["w_spot"] / 2.0) * w[..., None] * eps).ravel()
     out = [r_wfe, r_spot] if image else []
     if miss:  # rays that miss a surface, are totally reflected or travel backwards
-        out.append((jnp.where(ev["ok"], 0.0, MISS) * w).ravel())
+        # (not those an aperture stopped first)
+        out.append((jnp.where(ev["ok"] | ev["vig"], 0.0, MISS) * w).ravel())
 
     if any_efl and first:  # (configurations without a target get zero residuals)
         efl = focal_length(surfs, system, spec, wl_um=data["ref"])
@@ -536,8 +548,9 @@ def _rms_one(surfs, problem, spec, data, vp, own=False):
                          data["wls"], data["ref"], own_ref=own)
     wl_mm = data["wls"][None, :, None] * 1e-3
     opd = ev["opd"] / wl_mm
-    opd = opd - jnp.sum(opd * ev["wt"], -1, keepdims=True)
-    ms = jnp.sum(opd**2 * ev["wt"], -1)  # [F, W]
+    wv = ev["wv"]
+    opd = opd - _piston(opd, wv)
+    ms = jnp.sum(opd**2 * wv, -1) / jnp.maximum(jnp.sum(wv, -1), 1e-300)  # [F, W]
     return jnp.sqrt(jnp.sum(ms * data["lw"][None, :], -1))
 
 

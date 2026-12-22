@@ -419,23 +419,24 @@ def _jones_fn(system: System, spec: Spec):
     """Compiled f(params, field, wl, px, py, data) -> (J [P, 2, 2], ok [P]): the Jones
     matrix of every pupil ray (rays aimed like bundle(ref_wl=wl))."""
     from .system import frames
-    from .trace import aim_chief, beam_diameter, launch, pupil_basis
+    from .trace import aim_chief, pupil_basis, pupil_launcher
 
     def f(params, field_deg, wl, px, py, data):
         fr = frames(params, system)
         xy = aim_chief(params, system, field_deg, wl)
-        epd = beam_diameter(params, system, spec)
+        ray = pupil_launcher(params, system, spec, field_deg, xy, wl)
         R_img = fr[-1][1]
 
         def one(a, b):
-            o, d = launch(xy, field_deg, a, b, epd, system)
+            o, d, aimed = ray(a, b)
             P, r = ray_prt(params, system, wl, o, d, data, fr)
             e1, e2 = pupil_basis(d)
             f1, f2 = exit_basis(r["dir"], R_img)
             Ein = jnp.stack([e1, e2], 1).astype(complex)  # [3, 2]
             Eout = jnp.stack([f1, f2], 0).astype(complex)  # [2, 3]
             J = Eout @ P @ Ein
-            return jnp.where(r["ok"], J, 0.0), r["ok"]
+            passes = r["ok"] & aimed & ~r["vig"]  # vignetted rays transmit nothing
+            return jnp.where(passes, J, 0.0), passes
 
         return jax.vmap(one)(px, py)
 
@@ -482,8 +483,8 @@ def field_mueller(params, system: System, spec: Spec, setup: Setup, field, wl, n
                   lambda0=None):
     """The Mueller matrix of the beam at one field and wavelength: the pupil average of
     the rays' Mueller matrices (incoherent: what a power detector sees), weighted by
-    the pupil apodization; failed rays transmit nothing.  Also returns the chief ray's
-    Mueller matrix and the share of failed rays."""
+    the pupil apodization; failed and vignetted rays transmit nothing.  Also returns the
+    chief ray's Mueller matrix and the share of failed or vignetted rays."""
     px, py = pupil_grid(n)
     px = np.r_[0.0, px]
     py = np.r_[0.0, py]

@@ -99,7 +99,7 @@ def _plane_fn(system, spec_key, n):
     """jit: (params, field, wl) -> rays of an n x n entrance grid (and the chief ray, last)
     on the plane through the last interacting surface's vertex, in the image frame."""
     from .system import frames
-    from .trace import _last_interacting, aim_chief, beam_diameter, launch, trace_ray
+    from .trace import _last_interacting, aim_chief, pupil_launcher, trace_ray
 
     last = _last_interacting(system)
     g = np.linspace(-EDGE, EDGE, n)
@@ -109,20 +109,20 @@ def _plane_fn(system, spec_key, n):
 
     def run(surfs, field, wl):
         fr = frames(surfs, system)
-        epd = beam_diameter(surfs, system, spec_key, wl)
         O_img, R_img = fr[-1]
         z0 = -(R_img.T @ (fr[last][0] - O_img))[2]
         xy = aim_chief(surfs, system, field, wl)
+        ray = pupil_launcher(surfs, system, spec_key, field, xy, wl)
 
         def one(a, b):
-            o, d = launch(xy, field, a, b, epd, system)
+            o, d, aimed = ray(a, b)
             r = trace_ray(surfs, system, wl, o, d, fr)
             X = R_img.T @ (r["pts"][last] - O_img)
             D = R_img.T @ r["dir"]
             t = (-z0 - X[2]) / D[2]
             Q = X + t * D
-            return (Q[0], Q[1], r["opl"][last] + r["n_img"] * t, r["ok"], r["n_img"],
-                    D[0], D[1], D[2], r["local"][-1, 0], r["local"][-1, 1])
+            return (Q[0], Q[1], r["opl"][last] + r["n_img"] * t, r["ok"] & aimed, r["n_img"],
+                    D[0], D[1], D[2], r["local"][-1, 0], r["local"][-1, 1], r["vig"])
 
         return jax.vmap(one)(px, py) + (z0,)
 
@@ -134,9 +134,10 @@ def _rays(params, system, spec, field, wl, n):
 
     fn, PX, PY = _plane_fn(system, _key(spec), int(n))
     out = fn(params, jnp.asarray(field, float), jnp.asarray(wl, float))
-    X, Y, L, ok, nimg, Dx, Dy, Dz, ix, iy = (np.asarray(a) for a in out[:-1])
+    X, Y, L, ok, nimg, Dx, Dy, Dz, ix, iy, vig = (np.asarray(a) for a in out[:-1])
     z0 = float(out[-1])
-    chief = dict(img=(float(ix[-1]), float(iy[-1])), ok=bool(ok[-1]))
+    chief = dict(img=(float(ix[-1]), float(iy[-1])), ok=bool(ok[-1]))  # (apertures ignored)
+    ok = ok & ~vig  # a vignetted ray darkens its cell, as a failed one
     s = n * n
     return dict(PX=PX, PY=PY, X=X[:s].reshape(n, n), Y=Y[:s].reshape(n, n),
                 L=L[:s].reshape(n, n), ok=ok[:s].reshape(n, n) & (Dz[:s].reshape(n, n) > 0),

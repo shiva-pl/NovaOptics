@@ -3,8 +3,8 @@
 State of branch `tolerancing`, which continues `phase-first-poc` (pull request
 https://github.com/shiva-pl/NovaOptics/pull/1) with tolerancing, polarization, the
 Gaussian beamlets, the System panel / Configurations tab, the system options (afocal,
-telecentric, image-space F-number), the per-design glass and limits and the Universal
-plot (§1 *Recent changes*). The working tree is clean, the full suite passes and `ruff
+telecentric, image-space F-number), the per-design glass and limits, the Universal
+plot, and surface apertures with vignetting and real ray aiming (§1 *Recent changes*). The working tree is clean, the full suite passes and `ruff
 check --select F,E9` (pyflakes) reports nothing.
 
 Everything below was checked against the code at that commit. Where this file and
@@ -45,12 +45,39 @@ Everything below was checked against the code at that commit. Where this file an
   - 4: global;
   - 5: fold.
 - **Mirror blanks:** the parameters `bt`, `bc`, `bk` are used for drawing only.
+- **Apertures** (`Surface.aperture` "" | circle | rect | ellipse | float, `obscure`;
+  static, so they recompile; values `ax`, `ay`, `amin`, `adx`, `ady` in `KEYS`, so a
+  configuration can override them). `trace.blocked(s, p, q)` tests the local intercept
+  (edge margin `_EDGE` = 1e-9 relative + absolute: apertures grown, obscurations
+  shrunk). "float" clips at `sd` when `sd` > 0. Not allowed on coordinate breaks.
 
 **Tracer** (`trace.trace_ray`, `trace.bundle`)
 - One interface law for refraction, reflection and phase.
 - Chief-ray aiming to a stop aiming point (`sx`, `sy`), differentiated implicitly
   through a `custom_jvp`.
-- Misses and total internal reflection are flagged in `ok`, never NaN.
+- Misses and total internal reflection are flagged in `ok`, never NaN. `ok` ignores
+  apertures.
+- **Vignetting:** `trace_ray` also returns `vig` (stopped by an aperture *before*
+  anything failed; the aperture is tested after the intercept's own miss / backward
+  checks, before refraction) and `vig_at` (that surface; `n` if none). Usable ray:
+  `ok & ~vig`; penalized failure: `~(ok | vig)`. `bundle` passes both on. The chief
+  ray (a reference) ignores `vig`.
+- **Real ray aiming** (`System.ray_aiming`, static; JSON `ray_aiming`; .zmx RAIM):
+  `trace.pupil_launcher(params, system, spec, field, xy_chief, wl_aim)` returns
+  `ray(px, py) -> (origin, direction, ok)`. Off: `launch` with `beam_diameter` (exactly
+  the old behaviour). On: target = chief's stop intercept + A (px, py), A =
+  `stop_footprint` (2 x 2: on-axis real rays at pupil (1, 0) and (0, 1) relative to the
+  on-axis chief, unaimed at the spec's beam; "stop" aperture: A scaled to sd /
+  sqrt|det A|). `_aim_ray` (custom_jvp, `AIM_ITERS` = 5 Newton steps from
+  J_chief^-1 A p, J by `jacfwd` of `_pupil_hit`) returns the launch offset q (launch
+  with epd 2) and the miss before the last step; ok = miss <= 1e-4 (|A| + 1e-3).
+  Aimed at the reference wavelength (`bundle`'s ref_wl), shared by all wavelengths:
+  vmap over wavelengths does not batch it. Everything that launches pupil rays goes
+  through it: bundle, `operands.Context.launcher` (ray, centroid,
+  clear_semi_diameters), polarization `_jones_fn`, rs / rs2d, `plots.system_geometry`.
+  Not: gbd (decomposes the entrance-pupil beam), paraxial / chief-ray helpers
+  (`focal_length`, `_stop_beam`, `focus_shifts` (a ratio of derivatives)).
+
 - **Rule against backward rays** (`trace_ray`, around lines 160–175): the signed path
   from one *acting* surface to the next acting surface, or to the image, must be
   > −1e-9, or the ray is marked `ok=False`.
@@ -338,9 +365,12 @@ bar above the drawing's right corner (`ax.scale_length`).
   - object at infinity (FTYP 0, angles) or at a finite DISZ in air (FTYP 1, heights);
   - MIRR substrates;
   - pickup solves CURV, PZUP, PPAR;
-  - multi-configuration rows THIC, CRVT, CONN (unused MOFF rows are skipped).
+  - multi-configuration rows THIC, CRVT, CONN (unused MOFF rows are skipped);
+  - surface apertures CLAP, OBSC, SQAP, SQOB, ELAP, ELOB, FLAP, OBDC, and RAIM (1 or 2
+    -> `ray_aiming`). The record layout (two numbers: min / max radius, or x / y half
+    widths) is from memory of the format, not checked against an OpticStudio file.
 - **Export** (`to_text`): a single configuration only (object distance, FTYP 0/1 and
-  the field normalization, ENPD / FLOA / OBNA).
+  the field normalization, ENPD / FLOA / OBNA, the surface apertures, RAIM).
 
 ### GUI (`novaoptics/gui/`, PySide6)
 
@@ -469,6 +499,7 @@ bar above the drawing's right corner (`ax.scale_length`).
 
 | commit | change |
 |---|---|
+| (branch `tolerancing`) | surface apertures (circular / annular, rectangular, elliptical, floating, obscurations, decentered) with vignetting apart from failures; real ray aiming; .zmx CLAP / OBSC / SQAP / SQOB / ELAP / ELOB / FLAP / OBDC / RAIM; aperture rows in the object editor; *real ray aiming* in the System panel (`tests/test_apertures.py`) |
 | (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
 | (branch `tolerancing`) | polarization ray tracing, coatings, transmission and Mueller field maps, Polarization tab; system-wide detector |
 | (branch `tolerancing`) | Gaussian beamlet decomposition (`engine/gbd.py`): PSF / MTF algorithm, defocused planes, through focus, vignetting by semi-diameters |
@@ -581,8 +612,14 @@ The rule for new operands is in README *Merit functions*.
   - SWIR spectrum-from-defocus lens: OPDX RMS 1–4% below Zemax (pupil sampling / ray
     aiming), total merit 0.00433 vs 0.00449;
   - `Spectro_1.ZMX`: clear semi-diameters within about 2% of Zemax DIAM.
-- **Pupil:** the grid is a circle on the incoming beam, so pupil aberrations are not
-  modelled. There is no vignetting analysis beyond `ok`, and no ghost analysis.
+- **Pupil:** without ray aiming the grid is a circle on the incoming beam (pupil
+  aberrations change how off-axis beams fill the stop); with it, uniform on the stop.
+  The pupil amplitude is uniform in pupil coordinates either way (pupil distortion's
+  irradiance change is not modelled). Apertures: no spider vanes or user-defined
+  shapes; no ghost analysis.
+- **Apertures in optimization:** a ray crossing an aperture's edge drops out of the
+  merit abruptly (as in Zemax): the merit is piecewise smooth. The aiming needs the
+  on-axis beam (field 0, 0) to reach the stop.
 - **Gaussian beamlets:**
   - Apertures act by removing beamlets (soft edge over a beamlet width); no
     re-decomposition at intermediate apertures. Scalar.
@@ -746,6 +783,21 @@ The rule for new operands is in README *Merit functions*.
   - Exclusion is a flag on the object's first surface rather than a list in the
     setup, so it follows the object through structural edits and is set where the
     objects are edited (the user asked for a check box in the layout).
+- **Vignetting is not failure.** A stopped ray gets zero weight (merit and analyses), a failed one MISS;
+  rejected: treating apertures as `ok = False` (a Cassegrain's central obscuration
+  would cost MISS on every evaluation, and the optimizer would push the beam out of
+  the obscuration). Single-ray operands report a vignetted ray's traced values, as the
+  ray exists geometrically; averaging operands skip it. Vignetted OPDX rows are NaN
+  (inactive, no failure).
+- **Ray aiming maps the pupil onto the stop by the on-axis *real* footprint**, not the
+  paraxial stop radius (Zemax's choice): the on-axis rim rays stay those of the
+  entrance pupil, so EPD / F# keep their meaning with aiming on, and on axis only the
+  interior rays move (pupil spherical aberration). The "stop" aperture scales it to sd.
+  Newton per ray from the chief ray's linear map, implicit derivatives like the chief
+  ray's (no differentiation through the iterations).
+- **Gaussian beamlets are not aimed:** they decompose the physical beam on the entrance
+  pupil, and the pupil's aberrations act through the beamlets themselves; apertures
+  remove beamlets whose base ray is stopped.
 - **RS PSF:** a numpy fallback for the FastRSPolar extension (they agree to 1e-12), so
   the extension is optional. Images are synthesized from angular harmonics, which
   replaced the slow Pol2Cart remapping.

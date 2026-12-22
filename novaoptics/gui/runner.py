@@ -462,15 +462,16 @@ def engine_performance(d: EngineDesign, n_field=21, wavelength=None, curve_confi
                             own_ref=ilc))
         ev = {k: np.asarray(v) for k, v in f(P).items()}
         img = ev["img"]  # [F, W, P, 2]
-        wt = ev["wt"]
+        wt = ev["wv"]  # [F, W, P]: the rays that pass the apertures
         lw = np.asarray(sp.wl_weights) / np.sum(sp.wl_weights)
         if ilc:  # about each wavelength's own centroid
-            cen = np.sum(img * wt[None, None, :, None], 2, keepdims=True) / wt.sum()
-            ms = np.sum(np.sum((img - cen) ** 2, -1) * wt[None, None, :], 2) / wt.sum()
+            ws = np.maximum(wt.sum(2), 1e-300)  # [F, W]
+            cen = np.sum(img * wt[..., None], 2, keepdims=True) / ws[..., None, None]
+            ms = np.sum(np.sum((img - cen) ** 2, -1) * wt, 2) / ws
             spot = np.sqrt(np.sum(ms * lw[None, :], 1)) * 1e3
         else:
-            wgt = lw[None, :, None] * wt[None, None, :]
-            wgt = wgt / wgt.sum(axis=(1, 2), keepdims=True)
+            wgt = lw[None, :, None] * wt
+            wgt = wgt / np.maximum(wgt.sum(axis=(1, 2), keepdims=True), 1e-300)
             cen = np.sum(img * wgt[..., None], axis=(1, 2), keepdims=True)
             spot = np.sqrt(np.sum(np.sum((img - cen) ** 2, -1) * wgt, axis=(1, 2))) * 1e3
         try:
@@ -536,6 +537,7 @@ def engine_to_json(d: EngineDesign) -> dict:
         "z_launch": prob.system.z_launch,
         "object_distance": prob.system.object_distance,
         "telecentric": prob.system.telecentric, "afocal": prob.system.afocal,
+        "ray_aiming": prob.system.ray_aiming,
         "configs": [dc.asdict(c) for c in prob.configs],
         "targets": {"efl": t.efl, "max_distortion": t.max_distortion,
                     "max_track": t.max_track, "n_rings": t.n_rings, "n_arms": t.n_arms,
@@ -565,7 +567,8 @@ def engine_from_json(row: dict) -> EngineDesign:
 
     S = tuple(Surface(**{k: v for k, v in s.items() if k != "medium"}) for s in row["surfaces"])
     system = System(S, row.get("z_launch", -20.0), row.get("object_distance"),
-                    bool(row.get("telecentric", False)), bool(row.get("afocal", False)))
+                    bool(row.get("telecentric", False)), bool(row.get("afocal", False)),
+                    bool(row.get("ray_aiming", False)))
     configs = tuple(EM.Config(**{k: _tuples(v) for k, v in c.items()}) for c in row["configs"])
     t = dict(row["targets"])
     t["mech"] = _tuples(t["mech"]) if t.get("mech") else None

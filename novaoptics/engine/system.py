@@ -40,6 +40,15 @@ follow common lens design programs:
     "grating"      W = order * lambda * freq * y            (freq in lines/mm, lines // x)
 * The stop surface carries an aiming target (sx, sy) in its local coordinates, so
   off-axis apertures of coaxial parents (decentered stops) are aimed correctly.
+* Apertures (`aperture`, in the surface's local x, y, decentered by (adx, ady)) block
+  rays: they are *vignetted* (trace_ray's `vig`), not failed, so they drop out of the
+  merit and the analyses instead of being penalized.  Kinds:
+    "circle"   amin <= r <= ax (an annulus when amin > 0)
+    "rect"     |x| <= ax, |y| <= ay (half widths)
+    "ellipse"  (x / ax)^2 + (y / ay)^2 <= 1
+    "float"    r <= sd, the surface's fixed semi-diameter (none while sd is automatic, 0)
+  `obscure` turns circle / rect / ellipse into an obscuration: rays inside are blocked.
+  A dummy surface with an aperture is a baffle or a field stop.
 """
 
 from __future__ import annotations
@@ -51,6 +60,7 @@ import numpy as np
 
 SHAPES = ("conic", "even", "odd", "qbfs", "qcon", "cb")
 PHASES = ("", "ideal", "glass", "diffractive", "grating")
+APERTURES = ("", "circle", "rect", "ellipse", "float")
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,9 @@ class Surface:
     # False on an object's first surface: the object is left out of tolerancing (not
     # part of the optics' structure, so it does not take part in equality either)
     toleranced: bool = field(default=True, compare=False)
+    # clear aperture (see the module docstring); static: it changes the compiled program
+    aperture: str = ""
+    obscure: bool = False
     medium: str = field(default="", init=False)
 
     def __post_init__(self):
@@ -83,6 +96,12 @@ class Surface:
             raise ValueError(f"unknown shape {self.shape!r}")
         if self.phase not in PHASES:
             raise ValueError(f"unknown phase {self.phase!r}")
+        if self.aperture not in APERTURES:
+            raise ValueError(f"unknown aperture {self.aperture!r}")
+        if self.aperture and self.shape == "cb":
+            raise ValueError("a coordinate break has no aperture")
+        if self.obscure and self.aperture in ("", "float"):
+            object.__setattr__(self, "obscure", False)
 
 
 @dataclass(frozen=True)
@@ -194,6 +213,12 @@ class System:
     # directions in the image surface's frame, so lengths [mm] read as angles [rad]
     # (um as mrad, cycles/mm as cycles/rad) in the spot, PSF and MTF
     afocal: bool = False
+    # real ray aiming: every pupil ray is aimed at its point of the stop, (px, py) ->
+    # the chief ray's stop intercept + A (px, py), A the on-axis beam's real footprint
+    # on the stop (the stop's semi-diameter with the "stop" aperture), so off-axis
+    # beams fill the stop exactly whatever the pupil aberrations (trace.pupil_launcher).
+    # Off: a disk of the paraxial entrance pupil's diameter around the real chief ray.
+    ray_aiming: bool = False
 
     def __post_init__(self):
         stops = [i for i, s in enumerate(self.surfaces) if s.stop]
@@ -224,7 +249,9 @@ class System:
 # sd: a fixed semi-diameter [mm] (0: automatic, from the rays), used by edge-thickness and
 # diameter operands
 KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd",
-        "dz", "bt", "bc", "bk")
+        "dz", "bt", "bc", "bk", "ax", "ay", "amin", "adx", "ady")
+# ax / ay / amin / adx / ady: the clear aperture (Surface.aperture): outer radius or half
+# widths / semi-axes, inner radius of an annulus, decenter [mm]
 # bt / bc / bk: a mirror's blank (drawing only, rays reflect at the front): thickness along
 # the local z axis at the vertex (0: automatic, a sixth of the diameter), curvature and
 # conic of its back (0, 0: flat and square to the axis)
@@ -327,17 +354,18 @@ class Builder:
     object_distance: float = None
     telecentric: bool = False
     afocal: bool = False
+    ray_aiming: bool = False
 
     def add(self, shape="conic", n_terms=None, r_norm=10.0, interact="refract",
             material=None, phase="", n_phase=None, order=1, stop=False, label="",
-            cb_order=0, **values):
+            cb_order=0, aperture="", obscure=False, **values):
         if material is None:  # refracting surfaces default to air, others keep the medium
             prev = self.surfaces[-1].material if self.surfaces else "air"
             material = "air" if interact == "refract" else prev
         n_terms = len(values.get("coef", ())) if n_terms is None else n_terms
         n_phase = len(values.get("pcoef", ())) if n_phase is None else n_phase
         s = Surface(shape, n_terms, r_norm, interact, material, phase, n_phase, order, stop,
-                    cb_order, label)
+                    cb_order, label, aperture=aperture, obscure=obscure)
         self.surfaces.append(s)
         self.params.append(surface_params(s, **values))
         return len(self.surfaces) - 1
@@ -376,4 +404,4 @@ class Builder:
 
     def build(self):
         return (System(tuple(self.surfaces), self.z_launch, self.object_distance,
-                       self.telecentric, self.afocal), list(self.params))
+                       self.telecentric, self.afocal, self.ray_aiming), list(self.params))

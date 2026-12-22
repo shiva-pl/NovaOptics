@@ -77,9 +77,10 @@ def _grid_fn_k(system: System, spec: Spec, n: int):
     X, Y = np.meshgrid(g, g)
     px, py = jnp.asarray(X.ravel()), jnp.asarray(Y.ravel())
 
-    def f(params, field, wl, ref):
+    def f(params, field, wl, ref):  # ok: the ray passes (no failure, not vignetted)
         b = bundle(params, system, spec, field, wl, px, py, ref_wl=ref)
-        return b["opd"], b["img"], _pupil_dirs(b, system), b["ok"], b["chief_ref_img"]
+        return (b["opd"], b["img"], _pupil_dirs(b, system), b["ok"] & ~b["vig"],
+                b["chief_ref_img"])
 
     return jax.jit(f)
 
@@ -92,7 +93,7 @@ def _points_fn(system: System, spec: Spec, n_pts: int):
 def _points_fn_k(system: System, spec: Spec, n_pts: int):
     def f(params, field, wl, px, py, ref):
         b = bundle(params, system, spec, field, wl, px, py, ref_wl=ref)
-        return b["img"], b["ok"], b["chief_ref_img"]
+        return b["img"], b["ok"] & ~b["vig"], b["chief_ref_img"]
 
     return jax.jit(f)
 
@@ -153,11 +154,14 @@ def spot_diagram(params, system: System, spec: Spec, field, rings=8, wl=None):
         xy = (np.asarray(img) - np.asarray(ref)) * 1e3
         xy = xy[np.asarray(ok)]
         spots.append(xy)
-        centroid_acc += w * xy.mean(0)
-        wsum += w
+        if len(xy):  # (every ray of a wavelength may be vignetted)
+            centroid_acc += w * xy.mean(0)
+            wsum += w
+    if wsum == 0.0:
+        raise ValueError("no ray of this field passes the apertures")
     c = centroid_acc / wsum
-    r2 = sum(w * np.mean(np.sum((s - c) ** 2, 1)) for s, w in zip(spots, wts)) / wsum
-    rmax = max(float(np.max(np.linalg.norm(s - c, axis=1))) for s in spots)
+    r2 = sum(w * np.mean(np.sum((s - c) ** 2, 1)) for s, w in zip(spots, wts) if len(s)) / wsum
+    rmax = max(float(np.max(np.linalg.norm(s - c, axis=1))) for s in spots if len(s))
     fno = working_fnumber(params, system, spec, field)
     return {"spots": spots, "wavelengths": wls, "centroid": c, "rms_um": float(np.sqrt(r2)),
             "geo_um": rmax, "airy_um": 1.22 * (spec.ref_wavelength if wl is None else wl) * fno,
