@@ -903,7 +903,8 @@ Run from the repository root. The virtual environment already exists at `.venv`
 python -m venv .venv && .venv/bin/pip install -e ".[dev,gui,rs]"
 ```
 
-Full suite. The last run was 166 passed in 910 s on 4 CPU cores (about 15 min):
+Full suite. The last run was 230 passed in 2111 s on 4 CPU cores (35 min, with a cold
+compilation cache after the tracer changed; about 15 min warm):
 
 ```bash
 .venv/bin/python -m pytest -q
