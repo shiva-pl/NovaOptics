@@ -31,7 +31,9 @@ it, instead of being silently dropped.  Tilt signs follow the engine's right-han
 convention; check fold mirrors of imported systems.
 
 Export (`to_text`, `save`) writes one configuration, with the aperture (ENPD, FLOA,
-OBNA or FNUM), the surface apertures and ray aiming.  Telecentric object space and
+OBNA or FNUM), the surface apertures and ray aiming.  Freeform surfaces (biconic,
+toroid, Zernike, XY, zones), Zernike / XY / zonal phase and irregularity are refused
+(ZmxError): their .zmx layouts are not implemented.  Telecentric object space and
 afocal image space are not written.
 """
 
@@ -44,7 +46,7 @@ from dataclasses import dataclass, field
 import jax.numpy as jnp
 import numpy as np
 
-from .system import Builder, Spec
+from .system import FREEFORM, Builder, Spec
 
 UNITS = {"MM": 1.0, "CM": 10.0, "IN": 25.4, "METER": 1000.0, "M": 1000.0}
 
@@ -512,6 +514,9 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
                 L.append(f"  PARM {k} {float(v):.12g}")
             L += ["  PARM 6 0", f"  DISZ {t:.12g}"]
             continue
+        if s.n_irr:
+            raise ZmxError(f"surface {i}: an irregularity (Zernike surface error) has no "
+                           ".zmx equivalent here")
         L.append(f"SURF {num}")
         if s.label:
             L.append(f'  COMM "{s.label}"')
@@ -549,6 +554,8 @@ def to_text(system, params, spec: Spec, name="NovaOptics design"):
                 L.append(f"  PARM {k} {b / s.r_norm ** k:.12g}")
         elif s.shape in ("qbfs", "qcon"):
             raise ZmxError(f"surface {i}: Q-type export is not implemented")
+        elif s.shape in FREEFORM:
+            raise ZmxError(f"surface {i}: {s.shape} surface export is not implemented")
         else:
             L.append("  TYPE STANDARD")
         L.append(f"  CURV {float(p['c']):.15g}")

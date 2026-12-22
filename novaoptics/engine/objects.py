@@ -482,6 +482,87 @@ def set_aperture(problem, params, i, kind, obscure=False, size=None):
     return prob, P
 
 
+def set_terms(problem, params, i, coef, a2=None):
+    """Surface i's polynomial terms (aspheric, Zernike or XY by its shape; a zoned
+    surface keeps its zones' curvatures, conics and steps); a2: the r^2 term."""
+    from .design import replace_surface
+
+    s = problem.system.surfaces[i]
+    coef = np.asarray(coef, float)
+    old = np.asarray(params["s"][i]["zs"])
+    prob, P = replace_surface(problem, params, i, dataclasses.replace(s, n_terms=len(coef)))
+    p = P["s"][i]
+    p["coef"] = np.asarray(coef)
+    if a2 is not None:
+        p["a2"] = np.asarray(float(a2))
+    zs = np.zeros((s.n_zones, 3 + len(coef)))
+    m = min(old.shape[1], zs.shape[1]) if old.size else 0
+    zs[:, :m] = old[:, :m] if m else 0.0
+    p["zs"] = np.asarray(zs)
+    return prob, P
+
+
+def set_zones(problem, params, i, radii):
+    """The zones of surface i (shape "zones" or a zonal grating): the inner radii [mm]
+    of zones 1, 2, ... (increasing); rows and gratings of the zones kept are kept, new
+    zones start as a copy of the one inside them."""
+    from .design import replace_surface
+
+    radii = np.asarray(sorted(float(r) for r in radii), float)
+    if np.any(radii <= 0):
+        raise ValueError("zone radii must be positive")
+    s = problem.system.surfaces[i]
+    p0 = params["s"][i]
+    zs0, zg0 = np.asarray(p0["zs"], float), np.asarray(p0["zg"], float)
+    n = len(radii)
+    prob, P = replace_surface(problem, params, i, dataclasses.replace(s, n_zones=n))
+    p = P["s"][i]
+    base = np.r_[float(p0["c"]), float(p0["k"]), 0.0, np.asarray(p0["coef"], float)]
+    zs = np.zeros((n, 3 + s.n_terms))
+    zg = np.zeros((n + 1, 2))
+    for z in range(n):
+        zs[z] = zs0[z] if z < len(zs0) else (zs[z - 1] if z else base)
+    for z in range(n + 1):
+        zg[z] = zg0[z] if z < len(zg0) else zg[z - 1]
+    p["zr"], p["zs"], p["zg"] = np.asarray(radii), np.asarray(zs), np.asarray(zg)
+    return prob, P
+
+
+def set_phase(problem, params, i, phase, basis="", n_phase=None, order=None):
+    """Surface i's phase: "" none, "ideal", "glass", "diffractive", "grating",
+    "zgrating"; basis "" (radial), "zernike" or "xy" for ideal / glass / diffractive;
+    n_phase terms (default: kept); order: the diffraction order."""
+    from .design import replace_surface
+
+    s = problem.system.surfaces[i]
+    n = s.n_phase if n_phase is None else int(n_phase)
+    if phase in ("", "grating", "zgrating"):
+        n, basis = 0, ""
+    new = dataclasses.replace(s, phase=phase, phase_basis=basis, n_phase=n,
+                              order=s.order if order is None else int(order))
+    old = np.asarray(params["s"][i]["pcoef"], float)
+    prob, P = replace_surface(problem, params, i, new)
+    pc = np.zeros(n)
+    if basis == s.phase_basis:
+        pc[:min(n, len(old))] = old[:n]
+    P["s"][i]["pcoef"] = np.asarray(pc)
+    return prob, P
+
+
+def set_zone_grating(problem, params, i, rows, order=None):
+    """A zonal grating on surface i: rows (lines per um, angle of the lines from x
+    [deg]), one per zone (the central zone first; the zones' radii are set with
+    set_zones)."""
+    s = problem.system.surfaces[i]
+    rows = np.asarray(rows, float).reshape(-1, 2)
+    if len(rows) != s.n_zones + 1:
+        raise ValueError(f"surface {i + 1} has {s.n_zones + 1} zones: give a grating "
+                         "(lines/µm, angle) for each")
+    prob, P = set_phase(problem, params, i, "zgrating", order=order)
+    P["s"][i]["zg"] = np.asarray(np.c_[rows[:, 0] * 1000.0, rows[:, 1]])
+    return prob, P
+
+
 def set_toleranced(problem, k, on, params=None):
     """Include object k (index into objects()) in tolerancing or leave it out (the flag
     lives on its first surface)."""
@@ -536,6 +617,12 @@ def parameters(o: Obj, system):
             tag = f"R{j + 1}" if o.kind == "lens" else "R"
             out.append((tag, i, "c"))
             out.append((f"conic {j + 1}" if o.kind == "lens" else "conic", i, "k"))
+            if S[i].shape in ("biconic", "toroid"):
+                out.append((f"Rx{j + 1}" if o.kind == "lens" else "Rx", i, "cx"))
+            if S[i].shape == "biconic":
+                out.append((f"conic x {j + 1}" if o.kind == "lens" else "conic x", i, "kx"))
+            if S[i].shape == "zones" and S[i].n_zones:
+                out.append((f"zones {j + 1}" if o.kind == "lens" else "zones", i, "zs"))
             if S[i].n_terms:
                 out.append((f"asphere {j + 1}" if o.kind == "lens" else "asphere", i, "coef"))
             if o.kind == "lens" and i < o.last:

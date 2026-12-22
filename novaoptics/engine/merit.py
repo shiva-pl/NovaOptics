@@ -301,7 +301,10 @@ def virtual_petzval(surfs, system: System, weight):
     S = system.surfaces
     for i, s in enumerate(S):
         if s.phase in ("ideal", "glass") and s.n_phase:
-            phi = -2.0 * surfs[i]["pcoef"][0] / s.r_norm**2
+            from .freeform import quadratic_coefficient
+
+            phi = -2.0 * quadratic_coefficient(s.phase_basis, s.zernike,
+                                               surfs[i]["pcoef"]) / s.r_norm**2
             prev = S[i - 1].material if i > 0 else "air"
             n = FUTURE_GLASS_ND if prev in ("air", "", "vacuum") else \
                 M.index(prev, 0.5875618, surfs[i - 1])
@@ -413,7 +416,7 @@ def _config_residuals(surfs, problem: Problem, spec: Spec, data, iref, cfg, any_
             if targets.region is not None:
                 g.append(10.0 * _hinge(G.ndvd_hull_violation(nd, vd, targets.region)))
             out.append(cfg["w_glass"] * cfg["w_constraint"] * jnp.stack(g))
-        if s.phase in ("ideal", "glass") and s.n_phase > 1:
+        if s.phase in ("ideal", "glass") and s.n_phase > 1 and not s.phase_basis:
             lam = spec.ref_wavelength * 1e-3
             out.append(jnp.sqrt(cfg["mu"]) * p["pcoef"][1:] / lam)
     return jnp.concatenate([jnp.atleast_1d(o).ravel() for o in out])
@@ -614,7 +617,7 @@ def hidden_labels(problem: Problem, spec: Spec, conf: Config, first=True, mech=T
             if targets.region is not None:
                 g.append("inside the catalog's glass map")
             out += [("glass", f"surface {k + 1} model glass: {t}") for t in g]
-        if s.phase in ("ideal", "glass") and s.n_phase > 1:
+        if s.phase in ("ideal", "glass") and s.n_phase > 1 and not s.phase_basis:
             out += [("phase", f"surface {k + 1}: phase term rho^{j + 2} [waves] × sqrt(mu)")
                     for j in range(s.n_phase - 1)]
     return out

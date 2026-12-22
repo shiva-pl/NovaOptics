@@ -584,12 +584,19 @@ def engine_from_json(row: dict) -> EngineDesign:
                       pickups=tuple(tuple(p) for p in row.get("pickups", ())))
     from ..engine.materials import disp
 
+    from ..engine.system import surface_params
+
     for s_, p_ in zip(S, row["params"]["s"]):  # files from before glasses were data
         if s_.medium == "catalog" and "disp" not in p_:
             p_["disp"] = disp(s_.material).tolist()
         p_.setdefault("disp", [0.0] * 11)
         for k_ in KEYS:  # files from before a parameter existed
             p_.setdefault(k_, 0.0)
+        for k_, v_ in surface_params(s_).items():  # ... or an array parameter
+            if k_ not in p_:
+                p_[k_] = np.asarray(v_)
+            elif np.ndim(v_) > 1 and np.size(p_[k_]) == np.size(v_):
+                p_[k_] = np.reshape(np.asarray(p_[k_], float), np.shape(v_))  # [] -> (0, n)
     params = {"s": [{k: jnp.asarray(v, float) for k, v in p.items()} for p in row["params"]["s"]],
               "mc": [{k: jnp.asarray(v, float) for k, v in m.items()} for m in row["params"]["mc"]]}
     return EngineDesign(row["design"], prob, params, spec, row.get("seconds", 0.0),

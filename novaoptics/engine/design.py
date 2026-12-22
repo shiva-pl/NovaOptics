@@ -82,8 +82,14 @@ def variables(problem: EM.Problem, curvatures=True, thicknesses=True, glasses=Tr
             if s.interact in ("refract", "reflect") and not dummy:
                 if curvatures:
                     d["c"] = True
+                    if s.shape in ("biconic", "toroid"):
+                        d["cx"] = True
+                    if s.shape == "zones" and s.n_zones:
+                        d["zs"] = True  # every zone's curvature, conic, step and terms
                 if conics and s.shape != "qbfs":
                     d["k"] = True
+                    if s.shape == "biconic":
+                        d["kx"] = True
                 if aspheres and s.n_terms:
                     d["coef"] = True
             if glasses and s.material == "model":

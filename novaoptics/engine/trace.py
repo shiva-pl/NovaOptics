@@ -23,6 +23,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
+from . import freeform as FF
 from . import materials as M
 from . import qpoly
 from .system import Spec, System, frames
@@ -37,6 +38,46 @@ def _sqrt(x):
 
 # --------------------------------------------------------------------------- shapes
 
+def _conic(c, k, r2):
+    return c * r2 / (1.0 + _sqrt(1.0 - (1.0 + k) * c * c * r2))
+
+
+def _even_terms(coef, r2, r_norm, n):
+    """sum coef_j rho^(j+2), rho = r^2 / r_norm^2 (u^4, u^6, ...)."""
+    if not n:
+        return 0.0 * r2
+    rho = r2 / r_norm**2
+    pw = [rho * rho]
+    for _ in range(n - 1):
+        pw.append(pw[-1] * rho)
+    return jnp.dot(coef, jnp.stack(pw))
+
+
+def zone_index(s, p, r2):
+    """Radial zone of points at r^2 (0: the central zone; zone z >= 1 from radius
+    zr[z-1] on)."""
+    zr = p["zr"]
+    return jnp.sum(jnp.stack([r2 >= zr[z] * jnp.abs(zr[z]) for z in range(s.n_zones)]),
+                   axis=0) if s.n_zones else jnp.zeros_like(r2, dtype=int)
+
+
+def _zone_sag(s, p, z, x, y):
+    """Sag of zone z's surface (not restricted to its annulus)."""
+    r2 = x * x + y * y
+    if z == 0:
+        return _conic(p["c"], p["k"], r2) + p["a2"] * r2 + \
+            _even_terms(p["coef"], r2, s.r_norm, s.n_terms)
+    row = p["zs"][z - 1]
+    return row[2] + _conic(row[0], row[1], r2) + _even_terms(row[3:], r2, s.r_norm, s.n_terms)
+
+
+def _select(idx, vals):
+    out = vals[0]
+    for z in range(1, len(vals)):
+        out = jnp.where(idx >= z, vals[z], out)
+    return out
+
+
 def sag(s, p, x, y):
     """Local sag z(x, y) of surface `s` with parameters `p`."""
     r2 = x * x + y * y
@@ -50,15 +91,28 @@ def sag(s, p, x, y):
             z = z + u2 * (1.0 - u2) / root * jnp.dot(p["coef"], Q)
         return z
     k = p["k"]
-    z = c * r2 / (1.0 + _sqrt(1.0 - (1.0 + k) * c * c * r2))
-    if s.shape == "even":
+    if s.shape == "biconic":
+        cx, kx = p["cx"], p["kx"]
+        return (cx * x * x + c * y * y) / (1.0 + _sqrt(
+            1.0 - (1.0 + kx) * cx * cx * x * x - (1.0 + k) * c * c * y * y))
+    if s.shape == "toroid":
+        y2 = y * y
+        zy = _conic(c, k, y2) + p["a2"] * y2 + _even_terms(p["coef"], y2, s.r_norm, s.n_terms)
+        cx = p["cx"]
+        w = 1.0 - cx * zy
+        return (zy * (2.0 - cx * zy) + cx * x * x) / (1.0 + _sqrt(w * w - cx * cx * x * x))
+    if s.shape == "zones":
+        idx = zone_index(s, p, r2)
+        return _select(idx, [_zone_sag(s, p, z, x, y) for z in range(s.n_zones + 1)])
+    z = _conic(c, k, r2)
+    if s.shape in ("even", "zernike"):
         z = z + p["a2"] * r2  # unnormalized r^2 term (Zemax EVENASPH alpha_1)
     if s.shape == "even" and s.n_terms:
-        rho = r2 / s.r_norm**2
-        pw = [rho * rho]
-        for _ in range(s.n_terms - 1):
-            pw.append(pw[-1] * rho)
-        z = z + jnp.dot(p["coef"], jnp.stack(pw))
+        z = z + _even_terms(p["coef"], r2, s.r_norm, s.n_terms)
+    elif s.shape == "zernike" and s.n_terms:
+        z = z + jnp.dot(p["coef"], FF.zernike(x / s.r_norm, y / s.r_norm, s.n_terms, s.zernike))
+    elif s.shape == "xy" and s.n_terms:
+        z = z + jnp.dot(p["coef"], FF.xy(x / s.r_norm, y / s.r_norm, s.n_terms))
     elif s.shape == "qcon" and s.n_terms:
         u2 = r2 / s.r_norm**2
         z = z + u2 * u2 * jnp.dot(p["coef"], qpoly.qcon(u2, s.n_terms))
@@ -73,36 +127,96 @@ def sag(s, p, x, y):
     return z
 
 
-def _intersect(s, p, pos, d, newton=6):
-    """Distance along d from pos (local coordinates) to the surface, and an ok flag."""
-    c = p["c"]
-    kk = 0.0 if s.shape == "qbfs" else p["k"]
+def _in_domain(s, p, x, y):
+    """Where the freeform sag is defined (its square roots real)."""
+    c, k = p["c"], p["k"]
+    if s.shape == "biconic":
+        cx, kx = p["cx"], p["kx"]
+        return 1.0 - (1.0 + kx) * cx * cx * x * x - (1.0 + k) * c * c * y * y > 0
+    if s.shape == "toroid":
+        y2 = y * y
+        zy = _conic(c, k, y2) + p["a2"] * y2 + _even_terms(p["coef"], y2, s.r_norm, s.n_terms)
+        w = 1.0 - p["cx"] * zy
+        return (1.0 - (1.0 + k) * c * c * y2 > 0) & (w * w - p["cx"] ** 2 * x * x > 0) & (w > 0)
+    return 1.0 - (1.0 + k) * c * c * (x * x + y * y) > 0
+
+
+def _conic_hit(pos, d, c, kk):
+    """Closed-form intercept with the conic (c, kk) from pos along d, and an ok flag."""
     # transfer to the vertex plane first: from there the root that stays finite as
     # c -> 0 is the intercept on the vertex side of the surface
     t0 = -pos[2] / jnp.where(jnp.abs(d[2]) > _EPS, d[2], _EPS)
-    start, pos = pos, pos + t0 * d
+    pos = pos + t0 * d
     a = c * (d[0] ** 2 + d[1] ** 2 + (1.0 + kk) * d[2] ** 2)
     B = c * (pos[0] * d[0] + pos[1] * d[1] + (1.0 + kk) * pos[2] * d[2]) - d[2]
     C = c * (pos[0] ** 2 + pos[1] ** 2 + (1.0 + kk) * pos[2] ** 2) - 2.0 * pos[2]
     disc = B * B - a * C
     sgn = jnp.where(B >= 0, 1.0, -1.0)
     den = B + sgn * _sqrt(disc)
-    t = t0 - C / jnp.where(jnp.abs(den) > _EPS, den, _EPS)
-    pos = start
-    ok = disc > 0
-    if s.shape == "even" or s.shape in ("qcon", "qbfs", "odd") and s.n_terms:
-        def step(_, t):
-            f = lambda tt: (pos[2] + tt * d[2]) - sag(s, p, pos[0] + tt * d[0],
-                                                       pos[1] + tt * d[1])
-            g, dg = jax.jvp(f, (t,), (jnp.ones_like(t),))
-            return t - g / jnp.where(jnp.abs(dg) > _EPS, dg, _EPS)
+    return t0 - C / jnp.where(jnp.abs(den) > _EPS, den, _EPS), disc > 0
 
-        t = jax.lax.fori_loop(0, newton, step, t)
+
+def _newton(sagf, pos, d, t, iters):
+    def f(tt):
+        return (pos[2] + tt * d[2]) - sagf(pos[0] + tt * d[0], pos[1] + tt * d[1])
+
+    def step(_, t):
+        g, dg = jax.jvp(f, (t,), (jnp.ones_like(t),))
+        return t - g / jnp.where(jnp.abs(dg) > _EPS, dg, _EPS)
+
+    t = jax.lax.fori_loop(0, iters, step, t)
+    return t, jnp.abs(f(t)) < 1e-8 * (1.0 + jnp.abs(t))
+
+
+def _intersect(s, p, pos, d, newton=6):
+    """Distance along d from pos (local coordinates) to the surface, and an ok flag."""
+    if s.shape == "zones":
+        return _intersect_zones(s, p, pos, d, newton)
+    if s.shape in ("biconic", "toroid"):
+        # start from the flatter of the two principal sections, then Newton on the sag
+        c0 = jnp.where(jnp.abs(p["c"]) <= jnp.abs(p["cx"]), p["c"], p["cx"])
+        t, ok = _conic_hit(pos, d, c0, 0.0)
+        t, conv = _newton(lambda x, y: sag(s, p, x, y), pos, d, t, newton + 6)
+        q = pos + t * d
+        return t, ok & conv & _in_domain(s, p, q[0], q[1])
+    kk = 0.0 if s.shape == "qbfs" else p["k"]
+    t, ok = _conic_hit(pos, d, p["c"], kk)
+    if s.shape in ("zernike", "xy"):
+        t, conv = _newton(lambda x, y: sag(s, p, x, y), pos, d, t, newton + 2)
+        q = pos + t * d
+        ok = ok & conv & _in_domain(s, p, q[0], q[1])
+    elif s.shape == "even" or s.shape in ("qcon", "qbfs", "odd") and s.n_terms:
+        t, _ = _newton(lambda x, y: sag(s, p, x, y), pos, d, t, newton)
     return t, ok
 
 
+def _intersect_zones(s, p, pos, d, newton):
+    """The zone the ray meets first inside the zone's own annulus.  A ray that meets no
+    zone there hits a step's riser: the zone-0 intercept is returned, and trace_ray
+    finds it off the surface (`zone_lost`) and vignettes the ray."""
+    T, V, OK = [], [], []
+    for z in range(s.n_zones + 1):
+        if z == 0:
+            c, kk, dz = p["c"], p["k"], 0.0
+        else:
+            c, kk, dz = p["zs"][z - 1][0], p["zs"][z - 1][1], p["zs"][z - 1][2]
+        t, ok = _conic_hit(pos - jnp.array([0.0, 0.0, 1.0]) * dz, d, c, kk)
+        t, _ = _newton(lambda x, y, z=z: _zone_sag(s, p, z, x, y), pos, d, t, newton)
+        q = pos + t * d
+        inside = zone_index(s, p, q[0] * q[0] + q[1] * q[1]) == z
+        T.append(t), V.append(ok & inside), OK.append(ok)
+    T, V = jnp.stack(T), jnp.stack(V)
+    t = jnp.where(jnp.any(V), jnp.min(jnp.where(V, T, jnp.inf)), T[0])
+    return t, jnp.any(jnp.stack(OK))
+
+
+def zone_lost(s, p, q):
+    """A zoned surface's intercept that is off the surface: the ray hit a riser."""
+    return jnp.abs(q[2] - sag(s, p, q[0], q[1])) > 1e-7 * (1.0 + jnp.abs(q[2]))
+
+
 def _normal(s, p, x, y):
-    if s.shape == "conic" or s.n_terms == 0 and s.shape not in ("cb", "even"):
+    if s.shape == "conic" or s.n_terms == 0 and s.shape in ("odd", "qcon", "qbfs"):
         # analytic conic normal (also valid for c = 0)
         c, k = p["c"], (0.0 if s.shape == "qbfs" else p["k"])
         r2 = x * x + y * y
@@ -114,18 +228,37 @@ def _normal(s, p, x, y):
     return N / jnp.linalg.norm(N)
 
 
+def _phase_basis(s, x, y, n):
+    if s.phase_basis == "zernike":
+        return FF.zernike(x / s.r_norm, y / s.r_norm, n, s.zernike)
+    if s.phase_basis == "xy":
+        return FF.xy(x / s.r_norm, y / s.r_norm, n)
+    rho = (x * x + y * y) / s.r_norm**2
+    pw = [rho]
+    for _ in range(n - 1):
+        pw.append(pw[-1] * rho)
+    return jnp.stack(pw)
+
+
 def phase(s, p, x, y, wl_um):
     """Surface phase W(x, y) [mm of optical path] at wavelength wl_um."""
     if s.phase == "grating":
         return s.order * wl_um * 1e-3 * p["freq"] * y
-    rho = (x * x + y * y) / s.r_norm**2
-    pw = [rho]
-    for _ in range(s.n_phase - 1):
-        pw.append(pw[-1] * rho)
-    w = jnp.dot(p["pcoef"], jnp.stack(pw)) if s.n_phase else 0.0 * rho
+    if s.phase == "zgrating":
+        idx = zone_index(s, p, x * x + y * y)
+        f = _select(idx, [p["zg"][z, 0] for z in range(s.n_zones + 1)])
+        a = jnp.deg2rad(_select(idx, [p["zg"][z, 1] for z in range(s.n_zones + 1)]))
+        return s.order * wl_um * 1e-3 * f * (y * jnp.cos(a) - x * jnp.sin(a))
+    w = jnp.dot(p["pcoef"], _phase_basis(s, x, y, s.n_phase)) if s.n_phase else 0.0 * x
     if s.phase == "diffractive":
         w = s.order * wl_um * 1e-3 * w
     return w
+
+
+def irregularity(s, p, x, y):
+    """Surface error [mm of sag]: fringe Zernike terms `irr` over the radius irr_r."""
+    rn = jnp.where(p["irr_r"] > 0, p["irr_r"], s.r_norm)
+    return jnp.dot(p["irr"], FF.zernike(x / rn, y / rn, s.n_irr, "fringe"))
 
 
 # Rays this close to an aperture's edge [mm, and relative] pass: an aimed rim ray lands
@@ -219,8 +352,12 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
                 ok = ok & (path > -1e-9)
         if acts:
             path = jnp.asarray(0.0)
-        if s.aperture:
-            stopped = blocked(s, p, q) & ok & ~vig
+        if s.aperture or s.shape == "zones":
+            # stopped by the aperture, or (a zoned surface) lost at a step's riser
+            lost = blocked(s, p, q) if s.aperture else jnp.asarray(False)
+            if s.shape == "zones":
+                lost = lost | zone_lost(s, p, q)
+            stopped = lost & ok & ~vig
             vig = vig | stopped
             vig_at = jnp.where(stopped, k_s, vig_at)
         n2 = M.index(s.material, wl_um, p)
@@ -238,6 +375,13 @@ def trace_ray(params, system: System, wl_um, origin, direction, fr=None):
                     W, gx, gy = kap * W, kap * gx, kap * gy
                 opl = opl + W
                 v = v + jnp.array([gx, gy, 0.0])
+            if s.n_irr:  # a surface error delta: OPD (n1 - n2) delta, or 2 n1 delta
+                fac = (2.0 * n1 if s.interact == "reflect" else n1 - n2) * \
+                    jnp.where(dl[2] >= 0, 1.0, -1.0)
+                W, (gx, gy) = jax.value_and_grad(
+                    lambda xy: irregularity(s, p, xy[0], xy[1]))(q[:2])
+                opl = opl + fac * W
+                v = v + fac * jnp.array([gx, gy, 0.0])
             vn = jnp.dot(v, N)
             vt = v - vn * N
             sg = jnp.where(jnp.dot(dl, N) >= 0, 1.0, -1.0)

@@ -789,6 +789,41 @@ tracers agree to 1e-14 mm on all four example designs.
   slope-orthogonal) and type 1 = Qcon (conic plus sag-orthogonal); the polynomials
   match Forbes' published Q0–Q4 to 1e-13. Phase: ideal (achromatic OPD), diffractive
   (OPD ∝ order·λ), and linear gratings (lines/mm, any order).
+* **Freeform surfaces** (`engine/freeform.py`, `Surface.shape`):
+  * **biconic**: curvature and conic in y (`c`, `k`) and in x (`cx`, `kx`); `cx = 0` is a
+    cylinder.
+  * **toroid**: a y profile (conic, r² term and even terms in y) rotated about an axis
+    parallel to y at radius 1 / `cx` (negative: a saddle; `cx = 0`: a cylinder).
+  * **Zernike sag**: conic + r² term + Zernike terms over `r_norm`, in the Fringe
+    ordering (37 terms, as Zemax Zernike Fringe) or the Standard one (Noll, unit RMS,
+    any number of terms) (`Surface.zernike`).
+  * **XY polynomial**: conic + Σ aᵢ uᵃvᵇ with u = x / r_norm, v = y / r_norm, in Zemax's
+    order x, y, x², xy, y², x³, ….
+  * **Multi-zone radial asphere** (`zones`): zone 1 (r < `zr[0]`) is an even asphere of
+    the surface's own c, k, a2 and terms; every outer zone (from radius `zr[z-1]`) has
+    its own row `zs` = (c, k, piston step, even terms). A ray is traced to the zone it
+    meets inside that zone's annulus (each zone's closed-form conic, then Newton); a
+    ray that meets the vertical riser of a step is vignetted there, like a ray stopped
+    by an aperture.
+  * Zernike and XY terms are polynomials in (u, v) with no angle, so normals and phase
+    gradients are finite everywhere, the axis included. Intercepts land on the surface
+    to 1e-12 mm, and each freeform set to rotational symmetry traces like the conic or
+    even asphere it reduces to (tested ray by ray).
+* **Phase bases and zonal gratings:** ideal, glass-dispersive and diffractive phases
+  take a basis (`Surface.phase_basis`): radial ρᵏ (as before), Zernike (either
+  ordering) or XY. A **zonal grating** (`phase="zgrating"`) is a linear grating per
+  radial zone, each with its own frequency and line orientation (`zg` rows: lines/mm,
+  angle of the lines from x), the zones' radii shared with a zoned sag (`zr`). The
+  virtual Petzval curvature and the screens' paraxial power read the quadratic term of
+  any basis.
+* **Irregularity** (`Surface.n_irr`, any surface): a Zernike surface error δ (fringe
+  terms, `irr` in mm of sag over `irr_r`) applied as a phase, OPD = (n₁ − n₂) δ on a
+  refracting surface and 2 n δ on a mirror, so the intercepts don't move. For the
+  tiny errors of tolerancing it agrees with the same Zernike error built as real sag
+  to first order. Tolerancing uses it (below).
+* **Variables:** `cx` of biconics and toroids with the curvatures, `kx` with the
+  conics, a zoned surface's zone rows with the curvatures, Zernike / XY terms with the
+  aspheric terms.
 * **Interactions:** one law for refraction, reflection and phase,
   `tangential(n'd') = tangential(n d) + ∇W`. Misses, total internal reflection and
   evanescent orders are flagged, never NaN.
@@ -1166,6 +1201,7 @@ the tolerances, the sub-assemblies they may move, the criterion and the compensa
 | decenter | an element or a sub-assembly, in x and in y | mm | 0.025 mm |
 | tilt | an element or a sub-assembly, about x and about y, about its first vertex | arcmin | 1′ |
 | wedge | a glass piece: edge-thickness difference over the lens diameter, or the angle | mm ETD or arcmin | 0.025 mm ETD |
+| irregularity | a surface: figure error, peak to valley, as astigmatism (fringe Z5) and as spherical (Z9) over its semi-diameter | fringes (632.8 nm / 2 of sag) | 0.2 fringes |
 
 Centration needs a datum, which decides what the wedge does in the barrel:
 
@@ -1191,6 +1227,11 @@ a return to the axis, zero at the nominal design). Fold breaks, which make the a
 follow the mirror, become fixed relative breaks with their nominal values. A tilted
 fold mirror therefore deviates the beam by 2θ instead of dragging the optics after it
 along. Thickness and spacing changes move what follows, as in any sequential program.
+Every irregular surface gets a Zernike surface-error phase (`Surface.n_irr`, 9 fringe
+terms, zero at the nominal design), so an irregularity case is a change of its
+coefficients (`"irr:4"`: the fifth term). On the Cooke triplet a 0.2-fringe
+irregularity changes the RMS wavefront as the same error built as Zernike sag does,
+to a few percent of the change (`tests/test_freeform.py`).
 The model is checked to reproduce every surface of the nominal design. Every case is
 then a vector of parameter changes, so all cases share one compiled program and run
 as one vmapped batch (16 cases per call). The same entry point
@@ -1280,9 +1321,9 @@ design. It holds:
 The setup is saved with the design. When the design's structure changes, the window
 returns to the defaults.
 
-Not yet: Monte Carlo runs, inverse sensitivity (tolerances from an allowed
-degradation), surface irregularity (Zernike phase on a surface), index and Abbe
-tolerances, radius or glass compensators.
+Not yet: Monte Carlo runs (random Zernike irregularity included), inverse sensitivity
+(tolerances from an allowed degradation), index and Abbe tolerances, radius or glass
+compensators.
 
 ![tolerancing window](docs/gui_tolerancing.png)
 
@@ -1460,9 +1501,16 @@ surfaces):
   decenter; a new aperture starts at the clear semi-diameter (an obscuration at a
   third of it), so it blocks nothing until you change it. The stop, dummy surfaces
   (baffles, field stops) and the image have the same rows.
+* The surface types include biconic / cylinder, toroid / cylinder, Zernike sag, XY
+  polynomial and multi-zone asphere. A biconic or toroid starts as the surface it
+  replaces (x radius = y radius) and shows an *x radius* (inf: a cylinder) and, for
+  the biconic, an *x conic*.
 * *More surface properties* (a button, remembered) shows the normalization radius and
-  aspheric terms (asphere types only), the grating (lines/µm, order) and the clear
-  semi-diameter.
+  the terms (aspheric, Zernike, XY; not for conics and biconics), the Zernike ordering,
+  the zone radii and the zones' rows (`R conic step terms; …`), the **phase** (none,
+  ideal, diffractive, linear grating, zonal grating) with its basis (radial, Zernike,
+  XY), terms and diffraction order, a zonal grating's `lines/µm @ angle` per zone, the
+  linear grating (lines/µm, order) and the clear semi-diameter.
 * **The object's own rows** span all columns: the gap after it, its placement (along
   the axis or in global coordinates) with decenters and tilts, its coordinate breaks,
   and a mirror's blank.
@@ -1652,8 +1700,7 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
   air (object heights; no virtual objects, no angle fields with a finite object, no
   object distance as a variable or per configuration). Apertures vignette rays, but
   there are no spider vanes or user-defined aperture shapes yet, and no ghost
-  analysis. Tolerancing is a sensitivity analysis: no Monte Carlo or surface
-  irregularity yet. Polarization: a fixed set of coatings (more from Python),
+  analysis. Tolerancing is a sensitivity analysis: no Monte Carlo yet. Polarization: a fixed set of coatings (more from Python),
   approximate metal data, no diffraction efficiency of phase surfaces, no birefringent
   or stress-birefringent media; the Rayleigh–Sommerfeld PSFs and the image simulation
   are scalar. Image simulation has no detector noise, pixel crosstalk
@@ -1683,5 +1730,9 @@ python examples/multiconfig.py             # zoom, spectrum from defocus
     filter) would need. They stay paraxial about their base rays, so very strong
     aberrations need many beamlets.
   * The beamlets and the Rayleigh–Sommerfeld propagation are both scalar.
-* **Toward freeform.** Nothing in the morph is tied to rotational symmetry. Phase
-  screens and the phase-to-sag hand-off extend directly to XY polynomials.
+* **Toward freeform.** The engine traces biconic, toroidal, Zernike, XY and multi-zone
+  surfaces and Zernike / XY phase, but the phase-first pipeline still morphs radial
+  screens into rotational glass: nothing in the morph is tied to rotational symmetry,
+  and its next step is the phase-to-sag hand-off for XY / Zernike screens. Freeform
+  surfaces, freeform phase and irregularity have no .zmx import or export yet
+  (refused with an error rather than written wrong).

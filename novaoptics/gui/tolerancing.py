@@ -29,6 +29,7 @@ DEFAULT_FIELDS = (  # (key, label, unit)
     ("wedge", "lens wedge", ""),
     ("group_decenter", "sub-assembly decenter", "mm"),
     ("group_tilt", "sub-assembly tilt", "arcmin"),
+    ("irregularity", "surface irregularity", "fringes"),
 )
 
 
@@ -143,7 +144,7 @@ class DefaultsDialog(QtWidgets.QDialog):
             b = QtWidgets.QDoubleSpinBox()
             b.setDecimals(4)
             b.setRange(0.0, 1e4)
-            b.setValue(float(defaults[key]))
+            b.setValue(float(defaults.get(key, T.DEFAULTS[key])))
             if unit:
                 b.setSuffix(f" {unit}")
             self.boxes[key] = b
@@ -652,7 +653,8 @@ class ToleranceWindow(QtWidgets.QMainWindow):
             "spacing": (D["spacing"], "mm"),
             "decenter": (D["group_decenter" if target[0] == "group" else "decenter"], "mm"),
             "tilt": (D["group_tilt" if target[0] == "group" else "tilt"], "arcmin"),
-            "wedge": (D["wedge"], D["wedge_unit"])}[kind]
+            "wedge": (D["wedge"], D["wedge_unit"]),
+            "irregularity": (D.get("irregularity", T.DEFAULTS["irregularity"]), "fringes")}[kind]
         if kind == "radius" and abs(float(self.design.params["s"][target[0]]["c"])) < 1e-12:
             value, unit = D["radius_fringes"], "fringes"
         self.setup.tolerances.append(T.Tolerance(kind, target, value, unit, D["datum"]))

@@ -30,14 +30,36 @@ follow common lens design programs:
 * Shapes: "conic" (c, k), "even" (conic + a2 r^2 + sum coef_j u^(2j+4)), "odd" (conic +
   sum coef_j u^(j+1), j = 0 .., all powers from u^1, as Zemax's odd asphere), "qbfs"
   (Forbes type 0), "qcon" (Forbes type 1), with u = r / r_norm.  See qpoly.py.
+  Freeform (see freeform.py; u = x / r_norm, v = y / r_norm):
+    "biconic"  (cx x^2 + c y^2) / (1 + sqrt(1 - (1 + kx) cx^2 x^2 - (1 + k) c^2 y^2)):
+               curvature and conic c, k in y, cx, kx in x (cx = 0: a cylinder)
+    "toroid"   the y profile zy = conic(c, k) + a2 y^2 + sum coef_j v^(2j+4), rotated
+               about an axis parallel to y at radius 1 / cx (cx = 0: a cylinder)
+    "zernike"  conic(c, k) + a2 r^2 + sum coef_j Z_j(u, v), `zernike` "fringe" (37
+               terms) or "standard" (Noll, unit RMS)
+    "xy"       conic(c, k) + sum coef_j u^a v^b (x, y, x^2, x y, y^2, x^3, ...)
+    "zones"    a multi-zone radial asphere: zone 0 (r < zr[0]) is the even asphere of
+               (c, k, a2, coef); zone z >= 1 (zr[z-1] <= r < zr[z]) has its own row
+               zs[z-1] = (c, k, dz piston step, coef ...).  A ray is traced to the zone
+               it meets; one that hits a step's riser is vignetted (lost at the step).
 * Phase (OPD, mm, added on the surface; the interface law turns its gradient into a
   change of the tangential ray momentum):
-    "ideal"        W = sum pcoef_k rho^k, rho = r^2 / r_norm^2, achromatic
+    "ideal"        W = sum pcoef_k f_k, achromatic
     "glass"        like "ideal", scaled by (n(lambda) - 1) / (n_d - 1) of the glass in
                    front of the surface: an ideal screen that disperses like that glass
                    (the residual phase of the phase-to-glass morph)
-    "diffractive"  W = order * lambda * sum pcoef_k rho^k   (pcoef_k in waves)
+    "diffractive"  W = order * lambda * sum pcoef_k f_k   (pcoef_k in waves)
     "grating"      W = order * lambda * freq * y            (freq in lines/mm, lines // x)
+    "zgrating"     a zonal grating: in radial zone z (the zones' radii zr, as above) a
+                   linear grating zg[z] = (freq lines/mm, angle deg of its lines from x):
+                   W = order * lambda * freq (y cos a - x sin a)
+  The basis f_k is `phase_basis`: "" radial rho^k (rho = r^2 / r_norm^2), "zernike"
+  Z_k(u, v) (ordering `zernike`) or "xy" (u^a v^b, as the "xy" shape).
+* Irregularity (`n_irr` > 0, any surface): a Zernike surface error, fringe terms Z1 ..
+  Z_n_irr with coefficients `irr` [mm of sag] over the radius `irr_r` (0: r_norm),
+  applied as a phase: OPD = delta(x, y) (n1 - n2) refracting, 2 n1 delta reflecting
+  (signed by the ray's direction), so the intercepts do not move (a first-order
+  surface error; tolerancing perturbs `irr`).
 * The stop surface carries an aiming target (sx, sy) in its local coordinates, so
   off-axis apertures of coaxial parents (decentered stops) are aimed correctly.
 * Apertures (`aperture`, in the surface's local x, y, decentered by (adx, ady)) block
@@ -58,8 +80,11 @@ from dataclasses import dataclass, field
 import jax.numpy as jnp
 import numpy as np
 
-SHAPES = ("conic", "even", "odd", "qbfs", "qcon", "cb")
-PHASES = ("", "ideal", "glass", "diffractive", "grating")
+SHAPES = ("conic", "even", "odd", "qbfs", "qcon", "cb", "biconic", "toroid", "zernike", "xy",
+          "zones")
+FREEFORM = ("biconic", "toroid", "zernike", "xy", "zones")
+PHASES = ("", "ideal", "glass", "diffractive", "grating", "zgrating")
+PHASE_BASES = ("", "zernike", "xy")
 APERTURES = ("", "circle", "rect", "ellipse", "float")
 
 
@@ -86,6 +111,13 @@ class Surface:
     # clear aperture (see the module docstring); static: it changes the compiled program
     aperture: str = ""
     obscure: bool = False
+    # freeform: the Zernike ordering ("fringe" | "standard", shape and phase), the
+    # phase's basis ("" radial, "zernike", "xy"), the number of extra radial zones
+    # (shape "zones", phase "zgrating"), irregularity terms (fringe Zernike)
+    zernike: str = "fringe"
+    phase_basis: str = ""
+    n_zones: int = 0
+    n_irr: int = 0
     medium: str = field(default="", init=False)
 
     def __post_init__(self):
@@ -102,6 +134,26 @@ class Surface:
             raise ValueError("a coordinate break has no aperture")
         if self.obscure and self.aperture in ("", "float"):
             object.__setattr__(self, "obscure", False)
+        from .freeform import FRINGE_MAX, ZERNIKE_KINDS
+
+        if self.zernike not in ZERNIKE_KINDS:
+            raise ValueError(f"unknown Zernike ordering {self.zernike!r}")
+        if self.phase_basis not in PHASE_BASES:
+            raise ValueError(f"unknown phase basis {self.phase_basis!r}")
+        if self.phase_basis and self.phase not in ("ideal", "glass", "diffractive"):
+            object.__setattr__(self, "phase_basis", "")
+        if self.shape == "biconic" and self.n_terms:
+            raise ValueError("a biconic surface has no polynomial terms (use xy or zernike)")
+        if self.zernike == "fringe" and FRINGE_MAX < max(
+                self.n_terms if self.shape == "zernike" else 0,
+                self.n_phase if self.phase_basis == "zernike" else 0):
+            raise ValueError(f"the fringe Zernike set has {FRINGE_MAX} terms")
+        if not 0 <= self.n_irr <= FRINGE_MAX:
+            raise ValueError(f"irregularity uses fringe Zernike terms 1 .. {FRINGE_MAX}")
+        if self.n_zones < 0:
+            raise ValueError("the number of zones must be >= 0")
+        if self.shape == "cb" and (self.n_irr or self.n_zones):
+            raise ValueError("a coordinate break has no irregularity or zones")
 
 
 @dataclass(frozen=True)
@@ -249,7 +301,9 @@ class System:
 # sd: a fixed semi-diameter [mm] (0: automatic, from the rays), used by edge-thickness and
 # diameter operands
 KEYS = ("c", "k", "t", "dx", "dy", "tx", "ty", "tz", "freq", "nd", "vd", "sx", "sy", "a2", "sd",
-        "dz", "bt", "bc", "bk", "ax", "ay", "amin", "adx", "ady")
+        "dz", "bt", "bc", "bk", "ax", "ay", "amin", "adx", "ady", "cx", "kx", "irr_r")
+# cx / kx: x curvature and conic of a biconic, the curvature of a toroid's rotation;
+# irr_r: the irregularity's normalization radius (0: r_norm)
 # ax / ay / amin / adx / ady: the clear aperture (Surface.aperture): outer radius or half
 # widths / semi-axes, inner radius of an annulus, decenter [mm]
 # bt / bc / bk: a mirror's blank (drawing only, rays reflect at the front): thickness along
@@ -268,6 +322,13 @@ def surface_params(s: Surface, **values):
 
         p["disp"] = disp(s.material)
     p["pcoef"] = np.zeros(s.n_phase)
+    # freeform arrays: irregularity (fringe Zernike, mm of sag); zones: inner radii of
+    # zones 1 .., their sag rows (c, k, dz, coef ...) and every zone's grating (freq
+    # lines/mm, angle deg)
+    p["irr"] = np.zeros(s.n_irr)
+    p["zr"] = np.zeros(s.n_zones)
+    p["zs"] = np.zeros((s.n_zones, 3 + s.n_terms))
+    p["zg"] = np.zeros((s.n_zones + 1, 2))
     for k, v in values.items():
         if k not in p:
             raise KeyError(f"unknown surface parameter {k!r}")
@@ -358,14 +419,18 @@ class Builder:
 
     def add(self, shape="conic", n_terms=None, r_norm=10.0, interact="refract",
             material=None, phase="", n_phase=None, order=1, stop=False, label="",
-            cb_order=0, aperture="", obscure=False, **values):
+            cb_order=0, aperture="", obscure=False, zernike="fringe", phase_basis="",
+            n_zones=None, n_irr=None, **values):
         if material is None:  # refracting surfaces default to air, others keep the medium
             prev = self.surfaces[-1].material if self.surfaces else "air"
             material = "air" if interact == "refract" else prev
         n_terms = len(values.get("coef", ())) if n_terms is None else n_terms
         n_phase = len(values.get("pcoef", ())) if n_phase is None else n_phase
+        n_zones = len(values.get("zr", ())) if n_zones is None else n_zones
+        n_irr = len(values.get("irr", ())) if n_irr is None else n_irr
         s = Surface(shape, n_terms, r_norm, interact, material, phase, n_phase, order, stop,
-                    cb_order, label, aperture=aperture, obscure=obscure)
+                    cb_order, label, aperture=aperture, obscure=obscure, zernike=zernike,
+                    phase_basis=phase_basis, n_zones=n_zones, n_irr=n_irr)
         self.surfaces.append(s)
         self.params.append(surface_params(s, **values))
         return len(self.surfaces) - 1

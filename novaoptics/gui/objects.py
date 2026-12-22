@@ -30,7 +30,14 @@ from . import runner as R
 ELEMENTS = [("lens", "lens"), ("mirror", "mirror"),
             ("surface (one refracting surface, or a dummy)", "surface")]
 SHAPES = [("sphere / conic", "conic"), ("even asphere", "even"), ("odd asphere", "odd"),
-          ("Qbfs (Forbes type 0)", "qbfs"), ("Qcon (Forbes type 1)", "qcon")]
+          ("Qbfs (Forbes type 0)", "qbfs"), ("Qcon (Forbes type 1)", "qcon"),
+          ("biconic / cylinder", "biconic"), ("toroid / cylinder", "toroid"),
+          ("Zernike sag", "zernike"), ("XY polynomial", "xy"),
+          ("multi-zone asphere", "zones")]
+PHASE_KINDS = [("none", ""), ("ideal (achromatic OPD)", "ideal"),
+               ("diffractive", "diffractive"), ("linear grating", "grating"),
+               ("zonal grating", "zgrating")]
+PHASE_BASES = [("radial (r², r⁴, …)", ""), ("Zernike", "zernike"), ("XY polynomial", "xy")]
 POSE_LABELS = {"axis": {"dx": "decenter x [mm]", "dy": "decenter y [mm]",
                         "tx": "tilt x [deg]", "ty": "tilt y [deg]", "tz": "tilt z [deg]"},
                "global": {"dx": "x [mm]", "dy": "y [mm]", "dz": "z [mm]",
@@ -49,9 +56,26 @@ def _parse_r(text):
 
 def _terms(s, p):
     coef = [float(c) for c in np.asarray(p["coef"], float)]
-    if s.shape == "even":
+    if s.shape in ("even", "zones"):
         coef = [float(p["a2"])] + coef
     return " ".join(f"{c:.10g}" for c in coef)
+
+
+def _nums(v):
+    return " ".join(f"{float(c):.10g}" for c in np.asarray(v, float).ravel())
+
+
+def _zone_rows(s, p):
+    """'R conic step terms...; ...' of a zoned surface's zones 1, 2, ..."""
+    out = []
+    for row in np.asarray(p["zs"], float):
+        out.append(" ".join([_fmt_r(row[0]), f"{row[1]:.10g}", f"{row[2]:.10g}"] +
+                            [f"{c:.10g}" for c in row[3:]]))
+    return "; ".join(out)
+
+
+def _zone_gratings(p):
+    return "; ".join(f"{f / 1000.0:.10g} @ {a:.10g}" for f, a in np.asarray(p["zg"], float))
 
 
 TOL_COLUMN = 7  # the object list's "tolerance" check box
@@ -398,6 +422,17 @@ class ObjectEditor(QtWidgets.QWidget):
             t = row_("conic")
             for c, i in enumerate(cols_):
                 put(t, c, "k", i, f"{float(P[i]['k']):.10g}", (i, "k"))
+            if any(S[i].shape in ("biconic", "toroid") for i in cols_):
+                t = row_("x radius [mm]", "biconic: the radius in x (the radius above is "
+                         "in y); toroid: the radius of rotation; inf: a cylinder")
+                for c, i in enumerate(cols_):
+                    if S[i].shape in ("biconic", "toroid"):
+                        put(t, c, "cx", i, _fmt_r(float(P[i]["cx"])), (i, "cx"))
+            if any(S[i].shape == "biconic" for i in cols_):
+                t = row_("x conic")
+                for c, i in enumerate(cols_):
+                    if S[i].shape == "biconic":
+                        put(t, c, "num", (i, "kx"), f"{float(P[i]['kx']):.10g}", (i, "kx"))
             sd_rows(cols_)
             # more properties, behind a button
             t = row_("")
@@ -408,8 +443,8 @@ class ObjectEditor(QtWidgets.QWidget):
             btn.setAutoRaise(True)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             btn.setArrowType(Qt.DownArrow if self._advanced else Qt.RightArrow)
-            btn.setText("more surface properties (norm. radius, aspheric terms, grating, "
-                        "clear semi-diameter)")
+            btn.setText("more surface properties (norm. radius, terms, zones, phase, "
+                        "grating, clear semi-diameter)")
             btn.toggled.connect(self._toggle_advanced)
             self.more_button = btn
             self.props.setCellWidget(t, 0, btn)
@@ -420,13 +455,62 @@ class ObjectEditor(QtWidgets.QWidget):
                     put(t, c, "r_norm", i, f"{S[i].r_norm:g}")
                 else:
                     note(t, c, "a sphere / conic: choose an asphere surface type")
-            t = row_("aspheric terms", "coefficients separated by blanks (even asphere: "
-                     "from r²)")
+            t = row_("aspheric terms", "coefficients separated by blanks (even asphere and "
+                     "zone 0 of a zoned one: from r²; Zernike: Z1, Z2, ...; XY: x, y, x², "
+                     "xy, y², ...; toroid: the y profile from y⁴)")
             for c, i in enumerate(cols_):
-                if S[i].shape != "conic":
+                if S[i].shape not in ("conic", "biconic"):
                     put(t, c, "coef", i, _terms(S[i], P[i]), (i, "coef"))
                 else:
-                    note(t, c, "a sphere / conic: choose an asphere surface type")
+                    note(t, c, f"a {S[i].shape} surface has no terms")
+            zern = [i for i in cols_ if S[i].shape == "zernike" or S[i].phase_basis == "zernike"]
+            if zern:
+                t = row_("Zernike ordering", "fringe (37 terms, as Zemax Fringe) or standard "
+                         "(Noll, unit RMS)")
+                for c, i in enumerate(cols_):
+                    if i in zern:
+                        combo(t, c, [("fringe", "fringe"), ("standard (Noll)", "standard")],
+                              S[i].zernike, lambda key, i=i: self._replace_commit(i, zernike=key))
+            if any(S[i].shape == "zones" or S[i].phase == "zgrating" for i in cols_):
+                t = row_("zone radii [mm]", "inner radii of zones 2, 3, ... (blank: one zone)")
+                for c, i in enumerate(cols_):
+                    if S[i].shape == "zones" or S[i].phase == "zgrating":
+                        put(t, c, "zr", i, _nums(P[i]["zr"]))
+            if any(S[i].shape == "zones" for i in cols_):
+                t = row_("zones (R conic step terms; …)", "per zone from the second: "
+                         "radius, conic, piston step [mm] and its even terms (as many as the "
+                         "first zone's), zones separated by ';'")
+                for c, i in enumerate(cols_):
+                    if S[i].shape == "zones":
+                        put(t, c, "zs", i, _zone_rows(S[i], P[i]), (i, "zs"))
+            t = row_("phase", "a phase on the surface: ideal (OPD), diffractive (waves x "
+                     "order), a linear grating or a zonal grating")
+            for c, i in enumerate(cols_):
+                items = PHASE_KINDS + ([("glass-dispersive", "glass")]
+                                       if S[i].phase == "glass" else [])
+                combo(t, c, items, S[i].phase, lambda key, i=i: self._set_phase(i, key))
+            if any(S[i].phase in ("ideal", "glass", "diffractive") for i in cols_):
+                t = row_("phase basis")
+                for c, i in enumerate(cols_):
+                    if S[i].phase in ("ideal", "glass", "diffractive"):
+                        combo(t, c, PHASE_BASES, S[i].phase_basis,
+                              lambda key, i=i: self._set_phase(i, None, basis=key))
+                t = row_("phase terms", "ideal: mm of OPD, diffractive: waves; radial basis "
+                         "from r², Zernike from Z1, XY from x")
+                for c, i in enumerate(cols_):
+                    if S[i].phase in ("ideal", "glass", "diffractive"):
+                        put(t, c, "pcoef", i, _nums(P[i]["pcoef"]), (i, "pcoef"))
+            if any(S[i].phase == "zgrating" for i in cols_):
+                t = row_("zonal grating [lines/µm @ deg; …]", "per zone, the central one "
+                         "first: line frequency and the angle of the lines from x")
+                for c, i in enumerate(cols_):
+                    if S[i].phase == "zgrating":
+                        put(t, c, "zg", i, _zone_gratings(P[i]))
+            if any(S[i].phase in ("diffractive", "zgrating") for i in cols_):
+                t = row_("diffraction order")
+                for c, i in enumerate(cols_):
+                    if S[i].phase in ("diffractive", "zgrating"):
+                        put(t, c, "order", i, f"{S[i].order}")
             if any(S[i].phase in ("", "grating") for i in cols_):
                 t = row_("grating [lines/µm]", "line frequency, 0: no grating")
                 for c, i in enumerate(cols_):
@@ -579,6 +663,43 @@ class ObjectEditor(QtWidgets.QWidget):
                 order = int(float(text)) if what == "order" else s_.order
                 prob, prm = OB.set_grating(prob, d.params, i, lines, order)
                 return self._commit(prob, prm)
+            elif kind == "cx":
+                P[payload]["cx"] = jnp.asarray(_parse_r(text))
+            elif kind == "zr":
+                prob, prm = OB.set_zones(prob, d.params, payload,
+                                         [float(x) for x in text.replace(",", " ").split()])
+                return self._commit(prob, prm)
+            elif kind == "zs":
+                rows = [r.replace(",", " ").split() for r in text.split(";") if r.strip()]
+                zs = np.asarray(P[payload]["zs"], float).copy()
+                if len(rows) != len(zs):
+                    raise ValueError(f"the surface has {len(zs)} outer zones: give a row "
+                                     "for each (set the zone radii first)")
+                for z, r in enumerate(rows):
+                    vals = [_parse_r(r[0])] + [float(x) for x in r[1:]]
+                    if len(vals) > zs.shape[1]:
+                        raise ValueError(f"zone {z + 2}: at most {zs.shape[1] - 3} terms "
+                                         "(as many as the first zone)")
+                    zs[z] = 0.0
+                    zs[z, :len(vals)] = vals
+                P[payload]["zs"] = jnp.asarray(zs)
+            elif kind == "pcoef":
+                vals = [float(x) for x in text.replace(",", " ").split()]
+                prob, prm = OB.set_phase(prob, d.params, payload, prob.system.surfaces[
+                    payload].phase, prob.system.surfaces[payload].phase_basis, len(vals))
+                prm["s"][payload]["pcoef"] = jnp.asarray(vals, float)
+                return self._commit(prob, prm)
+            elif kind == "zg":
+                rows = [[float(x) for x in r.replace("@", " ").replace(",", " ").split()]
+                        for r in text.split(";") if r.strip()]
+                prob, prm = OB.set_zone_grating(prob, d.params, payload, rows)
+                return self._commit(prob, prm)
+            elif kind == "order":
+                prob, prm = OB.set_phase(prob, d.params, payload,
+                                         prob.system.surfaces[payload].phase,
+                                         prob.system.surfaces[payload].phase_basis,
+                                         order=int(float(text)))
+                return self._commit(prob, prm)
             elif kind == "r_norm":
                 from ..engine.design import replace_surface
 
@@ -638,17 +759,50 @@ class ObjectEditor(QtWidgets.QWidget):
         if shape == s.shape:
             return
         prob, prm = self._replace(i, shape=shape, n_terms=0)
+        q = prm["s"][i]
+        if shape in ("biconic", "toroid") and float(q["cx"]) == 0.0:
+            q["cx"] = q["c"]  # starts as the same (rotationally symmetric) surface
+            if shape == "biconic":
+                q["kx"] = q["k"]
         self._commit(prob, prm)
 
     def _set_terms(self, i, text):
         d = self.design
         s = d.problem.system.surfaces[i]
         vals = [float(x) for x in text.replace(",", " ").split()]
-        a2 = vals.pop(0) if s.shape == "even" and vals else 0.0
-        prob, prm = self._replace(i, n_terms=len(vals))
-        prm["s"][i]["coef"] = jnp.asarray(vals, float)
-        if s.shape == "even":
-            prm["s"][i]["a2"] = jnp.asarray(a2)
+        a2 = (vals.pop(0) if vals else 0.0) if s.shape in ("even", "zones") else None
+        prob, prm = OB.set_terms(d.problem, d.params, i, vals, a2)
+        self._commit(prob, prm)
+
+    def _replace_commit(self, i, **changes):
+        try:
+            prob, prm = self._replace(i, **changes)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Objects", str(e))
+            return self.show_design(self.design)
+        self._commit(prob, prm)
+
+    def _set_phase(self, i, kind, basis=None):
+        d = self.design
+        s = d.problem.system.surfaces[i]
+        kind = s.phase if kind is None else kind
+        basis = s.phase_basis if basis is None else basis
+        if (kind, basis) == (s.phase, s.phase_basis):
+            return
+        try:
+            if kind == "grating":
+                prob, prm = OB.set_grating(d.problem, d.params, i, 0.0)
+                prob, prm = OB.set_phase(prob, prm, i, "grating")
+            elif kind == "zgrating":
+                rows = np.c_[np.asarray(d.params["s"][i]["zg"], float)[:, 0] / 1000.0,
+                             np.asarray(d.params["s"][i]["zg"], float)[:, 1]]
+                prob, prm = OB.set_zone_grating(d.problem, d.params, i, rows)
+            else:
+                prob, prm = OB.set_phase(d.problem, d.params, i, kind, basis,
+                                         n_phase=s.n_phase or (3 if kind else 0))
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Objects", str(e))
+            return self.show_design(d)
         self._commit(prob, prm)
 
     def _set_glass(self, i, text):

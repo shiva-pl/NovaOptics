@@ -101,6 +101,9 @@ Patterns that hold across the engine:
     points, OPD and the chief rays.
   - Pupil rays are launched through `trace.pupil_launcher` (real ray aiming when
     `System.ray_aiming`), never `launch` directly.
+  - Freeform shapes (biconic, toroid, zernike, xy, zones) and the Zernike / XY bases
+    are in `engine/freeform.py` and `trace.sag`; irregularity is a separate Zernike
+    surface-error phase (`Surface.n_irr`, `irr`), not part of `phase`.
   - Never produce NaN; flag rays through `ok` instead.
   - Diffraction: the FFT PSF (`analysis.py`), Rayleigh–Sommerfeld (`rs.py`, `rs2d.py`)
     and Gaussian beamlets (`gbd.py`: ray matrices from `jax.jacfwd` of `trace_ray`,

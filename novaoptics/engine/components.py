@@ -119,9 +119,11 @@ def power(comp, system, params, wl=0.5875618):
     if comp.kind == "screen":
         p = params[comp.end]
         s = S[comp.end]
-        if s.phase == "grating":
+        if s.phase in ("grating", "zgrating"):
             return 0.0
-        a1 = float(np.asarray(p["pcoef"])[0]) if s.n_phase else 0.0
+        from .freeform import quadratic_coefficient
+
+        a1 = float(quadratic_coefficient(s.phase_basis, s.zernike, np.asarray(p["pcoef"])))
         phi = -2.0 * a1 / s.r_norm**2
         if s.phase == "diffractive":
             phi *= s.order * wl * 1e-3

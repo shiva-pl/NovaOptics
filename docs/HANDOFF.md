@@ -4,7 +4,8 @@ State of branch `tolerancing`, which continues `phase-first-poc` (pull request
 https://github.com/shiva-pl/NovaOptics/pull/1) with tolerancing, polarization, the
 Gaussian beamlets, the System panel / Configurations tab, the system options (afocal,
 telecentric, image-space F-number), the per-design glass and limits, the Universal
-plot, and surface apertures with vignetting and real ray aiming (§1 *Recent changes*). The working tree is clean, the full suite passes and `ruff
+plot, surface apertures with vignetting and real ray aiming, and freeform surfaces with
+irregularity tolerancing (§1 *Recent changes*). The working tree is clean, the full suite passes and `ruff
 check --select F,E9` (pyflakes) reports nothing.
 
 Everything below was checked against the code at that commit. Where this file and
@@ -33,10 +34,41 @@ Everything below was checked against the code at that commit. Where this file an
 
 ### General surface engine (`novaoptics/engine/`)
 
-**Surfaces** (`system.py`, `trace.py`, `qpoly.py`)
+**Surfaces** (`system.py`, `trace.py`, `qpoly.py`, `freeform.py`)
 - Conic, even asphere, odd asphere (`shape="odd"`: all powers from r¹, so an r¹ term
   is an axicon), Forbes Qbfs/Qcon.
-- Phase types: ideal, glass, diffractive, and grating.
+- **Freeform** (`system.FREEFORM`): `biconic` (c, k in y; `cx`, `kx` in x; no terms),
+  `toroid` (y profile conic + a2 + even terms in v, rotated about an axis ∥ y at radius
+  1/`cx`; closed form z = [zy(2 − cx zy) + cx x²] / (1 + sqrt((1 − cx zy)² − cx² x²)),
+  smooth through cx = 0), `zernike` (conic + a2 + Zernike, `Surface.zernike` "fringe"
+  (37 terms) | "standard" (Noll, normalized)), `xy` (conic + u^a v^b, Zemax order),
+  `zones` (`n_zones` outer zones: `zr` [Z] inner radii, `zs` [Z, 3 + n_terms] rows (c,
+  k, dz, even terms); zone 0 = the surface's own even asphere).
+  - `freeform.zernike` / `xy` are polynomials in (u, v) via Re/Im (u + i v)^m: no
+    atan2, finite gradients on the axis. `zernike_terms` caches the radial
+    coefficients; `zernike_pv`, `zernike_label`, `quadratic_coefficient` (the ρ²
+    coefficient of any phase basis: paraxial power in `merit.virtual_petzval` and
+    `components.power`).
+  - Intersection (`trace._intersect`): `_conic_hit` (closed form) then `_newton` on
+    the full sag. Biconic / toroid start from the flatter principal section and take
+    `newton + 6` steps; zernike / xy `newton + 2`; all freeform shapes check
+    convergence (|f| < 1e-8 (1 + |t|)) and `_in_domain` (real square roots) in `ok`.
+    Zones: `_intersect_zones` hits every zone's own surface and keeps the nearest
+    intercept inside its own annulus (`zone_index`); none: zone 0's, which
+    `zone_lost` (off the surface) turns into vignetting at that surface in
+    `trace_ray` (a riser hit). `_normal` uses the analytic conic normal only for
+    conic / term-less odd, qcon, qbfs.
+- Phase types: ideal, glass, diffractive, grating, and `zgrating` (zonal: per zone
+  `zg` row (freq lines/mm, angle of the lines from x [deg]), zones from `zr`, central
+  zone first; W = order λ f (y cos a − x sin a)). `Surface.phase_basis` "" | "zernike"
+  | "xy" for ideal / glass / diffractive (reset to "" for other phases).
+- **Irregularity:** `Surface.n_irr` fringe Zernike terms `irr` [mm of sag] over
+  `irr_r` (0: r_norm), on any non-break surface, applied in `trace_ray` after the phase
+  as W = δ · (2 n1 if reflecting else n1 − n2) · sign(local d_z), value and gradient
+  (the intercept is not moved). Inactive on `interact="none"` surfaces.
+- New params: scalars `cx`, `kx`, `irr_r` in `KEYS`; arrays `irr` [n_irr], `zr` [Z],
+  `zs` [Z, 3 + n_terms], `zg` [Z + 1, 2] in every surface dict (`surface_params`).
+  JSON load fills missing ones from `surface_params` and reshapes empty 2-D arrays.
 - A coordinate break (`shape="cb"`) with orders 0 and 1, which follow Zemax.
 - **Native placement breaks**, inserted by the object layer and never edited by the
   user:
@@ -499,6 +531,7 @@ bar above the drawing's right corner (`ax.scale_length`).
 
 | commit | change |
 |---|---|
+| (branch `tolerancing`) | freeform surfaces (biconic, toroid / cylinder, Zernike fringe / standard, XY, multi-zone asphere), Zernike / XY phase bases, zonal gratings, irregularity as a Zernike surface-error phase and its tolerance (astigmatism / spherical, 0.2 fringes); object-editor rows; .zmx refuses them (`tests/test_freeform.py`) |
 | (branch `tolerancing`) | surface apertures (circular / annular, rectangular, elliptical, floating, obscurations, decentered) with vignetting apart from failures; real ray aiming; .zmx CLAP / OBSC / SQAP / SQOB / ELAP / ELOB / FLAP / OBDC / RAIM; aperture rows in the object editor; *real ray aiming* in the System panel (`tests/test_apertures.py`) |
 | (branch `tolerancing`) | tolerancing: sensitivity analysis engine and window; layout scale bar and same-glass shading |
 | (branch `tolerancing`) | polarization ray tracing, coatings, transmission and Mueller field maps, Polarization tab; system-wide detector |
@@ -537,8 +570,8 @@ priority:
    - Monte Carlo: random draws of every enabled tolerance at once
      (`evaluate_deltas` already takes rows with many changes; draw distributions per
      tolerance: uniform, normal, end-point), statistics and a cumulative plot.
-   - Surface irregularity as Zernike phase added on a surface (a phase term or an
-     extra Zernike sag set the model can perturb).
+   - Random irregularity for Monte Carlo: draws of all `IRR_TERMS` coefficients
+     scaled to the tolerance's PV (the model already carries the terms).
    - Inverse sensitivity, index / Abbe tolerances, radius / glass compensators,
      a tilt pivot choice.
 2. **Finite objects, next steps:** angle fields with a finite object, the object
@@ -563,14 +596,20 @@ priority:
 6. **Korsch / Offner design examples** (tracked as a pending task, not started). The
    mechanics exist (`Builder.mirror`, fold placement, `examples/off_axis_mirrors.py`);
    what's missing is a worked design and an example script.
-7. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
+7. **Freeform `.zmx` I/O** (BICONICX, TOROIDAL, Zernike sag/phase, extended
+   polynomial): not implemented because their PARM / XDAT layouts could not be
+   checked against a real OpticStudio file; export raises ZmxError for them, import
+   raises for the unknown types. Needs a sample file per type.
+8. **Phase-first freeform:** the pipeline's screens are radial; XY / Zernike screens
+   and their hand-off to freeform sag are the next step there.
+9. **Multi-configuration `.zmx` export.** `zmx.to_text` writes one configuration, and
    `gui/app.py` `export_zmx` warns about this.
-8. **Converting Zemax-style mirrors to the native fold convention** (offered to the
+10. **Converting Zemax-style mirrors to the native fold convention** (offered to the
    user, not requested). Imported systems keep their explicit coordinate breaks as
    `Obj.before` / `Obj.after` and their negative distances after mirrors.
-9. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
+11. **Deferred by the user:** a C++ / AVX-512 port of the tracer and Jacobians (see
    README *Performance*).
-10. **Pipeline next steps** listed in the README:
+12. **Pipeline next steps** listed in the README:
    - multi-lens growth beyond 5 elements isn't monotone;
    - architectures could be ranked by their materialized merit;
    - Gaussian beamlets.
@@ -636,6 +675,12 @@ The rule for new operands is in README *Merit functions*.
     average departs from the identity by O(NA^4) (1e-5 at F/6).
 - **Tolerancing:**
   - Sensitivity only (no Monte Carlo yet).
+  - Irregularity is a first-order surface error (a phase): the intercept does not
+    move, so large errors (many fringes on a steep surface) are approximate. Its
+    cases are astigmatism (Z5) and spherical (Z9) separately, each at the full PV.
+- **Freeform:** zoned surfaces' step risers vignette (no ray is refracted at a
+  riser); no Zernike decenter / rotation parameters; toroid y profile uses even terms
+  only; the layout draws the y-z section (x = 0).
   - The return break projects onto the axis, so a tilted element's following gap
     shrinks by t(1 − cos θ): second order (5e-8 t at 1′).
   - Folds are unfolded with configuration 1's values. A configuration that moves a
@@ -744,6 +789,19 @@ The rule for new operands is in README *Merit functions*.
   - It holds for any parameterization: tilts, global placement, solves, and Zemax
     systems whose distances after mirrors are legitimately negative.
   - Dummy surfaces and the stop don't count, so virtual reference planes still work.
+- **Irregularity is a Zernike phase, not a sag change** (as the user asked): OPD =
+  δ times the local index step (2 n on a mirror), on any surface, including ones that
+  already carry a phase (it is a separate term, `n_irr`, not `phase`). The toleranced
+  model gives the irregular surfaces the terms once (structure), so cases change only
+  `irr` (array elements as `"irr:j"` keys in the deltas, `tolerance._add`). Checked
+  against a true Zernike sag error on the Cooke triplet (first order, a few % of the
+  change).
+- **Zoned surfaces:** a ray belongs to the zone whose own surface it meets inside that
+  zone's annulus (nearest such intercept); a riser hit is vignetting (lost light), not
+  a failure, so the merit is not penalized for the steps' shadowing.
+- **Freeform .zmx not written from memory:** export refuses rather than guessing the
+  PARM / XDAT layout (the aperture records added before were written from memory and
+  are flagged as such).
 - **Gaussian beamlets ride the AD-differentiated base rays.** The ABCD matrices come
   from `jax.jacfwd` of `trace_ray` (the same rays as every other analysis), not from a
   separate paraxial or differential-ray trace. Rejected: complex-ray tracing (a second
@@ -820,7 +878,12 @@ The rule for new operands is in README *Merit functions*.
 - **Grating frequency:** `freq` is stored in lines/mm. The object sheet and Zemax
   DGRATING use lines/µm (`set_grating` multiplies by 1000).
 - **Phase coefficients `pcoef`:** mm of OPD for ideal/glass phase; waves for
-  diffractive phase. Both use ρ = r²/r_norm².
+  diffractive phase. The radial basis uses ρ = r²/r_norm²; Zernike / XY bases use u =
+  x/r_norm, v = y/r_norm (Zernike over the unit disc).
+- **Freeform:** `cx` is a curvature [1/mm] (the GUI shows radii); Zernike / XY sag
+  coefficients in mm; `zs` rows (c [1/mm], k, dz [mm], terms [mm]); `zr` [mm]; `zg`
+  (lines/mm, deg; the GUI: lines/µm @ deg); `irr` [mm of sag], irregularity
+  tolerances in fringes = PV / (0.6328 µm / 2).
 - **Aspheres:** coefficients use u = r/r_norm. Zemax imports set `r_norm = 1`
   (unnormalized). EVENASPH α₁ is the separate `a2`.
 - **Glass index** is relative to air.

@@ -18,6 +18,11 @@ A `Setup` lists `Tolerance` rows and the sub-assemblies (`Group`) they may refer
                   axis    the lens is centred on its optical axis but its rim is not:
                           seated by the rim, the whole lens tilts by the wedge angle about
                           the middle of the piece
+    irregularity a surface's figure error [fringes: peak to valley of the sag error in
+                units of 632.8 nm / 2], as astigmatism (fringe Zernike Z5) and as
+                spherical (Z9) over the surface's semi-diameter.  The model's surface
+                carries a Zernike surface-error phase (Surface.n_irr: OPD = sag error x
+                the index step, 2 n on a mirror), so the cases change its coefficients.
 
 Perturbations are parameters, never structure.  `build` makes a *toleranced* copy of the
 design once: every element, sub-assembly and wedged surface that has a decenter / tilt
@@ -65,13 +70,22 @@ import numpy as np
 
 from . import merit as EM
 from . import objects as OB
+from .freeform import zernike_pv
 from .system import Surface, frames, surface_params
 
-KINDS = ("radius", "thickness", "spacing", "decenter", "tilt", "wedge")
+KINDS = ("radius", "thickness", "spacing", "decenter", "tilt", "wedge", "irregularity")
 KIND_LABELS = {"radius": "radius", "thickness": "thickness", "spacing": "spacing",
-               "decenter": "decenter", "tilt": "tilt", "wedge": "wedge / centration"}
+               "decenter": "decenter", "tilt": "tilt", "wedge": "wedge / centration",
+               "irregularity": "irregularity"}
 UNITS = {"radius": ("%", "fringes"), "thickness": ("mm",), "spacing": ("mm",),
-         "decenter": ("mm",), "tilt": ("arcmin",), "wedge": ("mm ETD", "arcmin")}
+         "decenter": ("mm",), "tilt": ("arcmin",), "wedge": ("mm ETD", "arcmin"),
+         "irregularity": ("fringes",)}
+# irregularity: a surface error in fringes (peak to valley of the sag error, in units of
+# FRINGE_WL / 2) evaluated as each of these fringe Zernike terms on its own, over the
+# surface's semi-diameter; the model's surfaces carry IRR_TERMS terms (a Zernike phase,
+# Surface.n_irr) so that every case is a change of parameters
+IRREGULARITY = (("astigmatism", 5), ("spherical", 9))
+IRR_TERMS = 9
 DATUMS = (("rim_s1", "rim + surface 1"), ("rim_s2", "rim + surface 2"),
           ("axis", "optical axis"))
 DATUM_HELP = {
@@ -89,16 +103,17 @@ NEGLIGIBLE = 0.1  # % of the nominal criterion: a tolerance changing it less is 
 FRINGE_WL = 0.6328  # um, power fringes
 DEFAULTS = dict(radius_pct=0.1, radius_fringes=1.0, thickness=0.1, spacing=0.05,
                 decenter=0.025, tilt=1.0, wedge=0.025, wedge_unit="mm ETD",
-                datum="rim_s1", group_decenter=0.025, group_tilt=1.0)
+                datum="rim_s1", group_decenter=0.025, group_tilt=1.0, irregularity=0.2)
 CHUNK = 16  # cases per compiled batch
 SCRIPT_DIR = Path(__file__).with_name("tolscripts")
 
 
 @dataclass(frozen=True)
 class Tolerance:
-    """One tolerance.  `target`: (surface,) for radius / thickness / spacing (engine
-    surface indices of the design); ("object", first surface) or ("group", name) for
-    decenter / tilt; (surface,) of the first surface of a glass piece for wedge."""
+    """One tolerance.  `target`: (surface,) for radius / thickness / spacing /
+    irregularity (engine surface indices of the design); ("object", first surface) or
+    ("group", name) for decenter / tilt; (surface,) of the first surface of a glass
+    piece for wedge."""
 
     kind: str
     target: tuple
@@ -210,8 +225,8 @@ def targets(problem, params, kind, groups=()):
     comp = compensator_surface(problem, params)
     for o in _objects(problem, params):
         n = object_name(o)
-        if kind == "radius" and o.kind in ("lens", "mirror"):
-            out += [(target_label(Tolerance("radius", (i,), 1.0), problem, params), (i,))
+        if kind in ("radius", "irregularity") and o.kind in ("lens", "mirror"):
+            out += [(target_label(Tolerance(kind, (i,), 1.0), problem, params), (i,))
                     for i in o.surfaces if S[i].interact != "none"]
         elif kind in ("thickness", "wedge") and o.kind == "lens":
             out += [(target_label(Tolerance(kind, (i,), 1.0), problem, params), (i,))
@@ -341,6 +356,8 @@ def target_label(tol: Tolerance, problem, params, setup: Setup = None):
         if o.kind == "lens":
             return f"{name} R{i - o.first + 1}"
         return f"{name} R"
+    if tol.kind == "irregularity":
+        return f"{name} surface {i - o.first + 1}" if o.kind == "lens" else name
     if tol.kind == "thickness":
         return f"{name} thickness {i - o.first + 1}" if o.last - o.first > 1 else \
             f"{name} thickness"
@@ -355,7 +372,8 @@ def default_setup(problem, params, spec=None, groups=(), defaults=None, compensa
                   criterion="rms_opd"):
     """Every standard tolerance of the design with the default values: radii, lens
     thicknesses, spacings (not the image distance when focus is compensated), element
-    decenter / tilt, lens wedge, and decenter / tilt of every sub-assembly in `groups`.
+    decenter / tilt, lens wedge, surface irregularity, and decenter / tilt of every
+    sub-assembly in `groups`.
     Solved parameters (pickups) follow their sources and are not toleranced."""
     D = dict(DEFAULTS, **(defaults or {}))
     S = problem.system.surfaces
@@ -385,6 +403,10 @@ def default_setup(problem, params, spec=None, groups=(), defaults=None, compensa
             for i in range(o.first, o.last):
                 out.append(Tolerance("wedge", (i,), D["wedge"], D["wedge_unit"],
                                      datum=D["datum"]))
+        if o.kind in ("lens", "mirror") and D.get("irregularity", 0) > 0:
+            for i in o.surfaces:
+                if S[i].interact != "none":
+                    out.append(Tolerance("irregularity", (i,), D["irregularity"], "fringes"))
     for g in groups:
         out.append(Tolerance("decenter", ("group", g.name), D["group_decenter"], "mm"))
         out.append(Tolerance("tilt", ("group", g.name), D["group_tilt"], "arcmin"))
@@ -409,6 +431,8 @@ class Model:
     W: dict
     # compensator unknowns: (model surface, key, scale to model units, limit, label, unit)
     cvars: tuple = ()
+    # irregular surfaces: design surface -> model surface (carrying IRR_TERMS terms)
+    I: dict = None
 
 
 def _cb(prev_surface, prev_params, order, ref=None):
@@ -438,6 +462,13 @@ def _group_span(g: Group, objs):
     if b.first < a.first:
         a, b = b, a
     return a.own_start, b.own_end
+
+
+def irregular(setup: Setup):
+    """Design surfaces whose irregularity is toleranced (the model gives them a Zernike
+    surface-error phase)."""
+    return sorted({t.target[0] for t in setup.tolerances
+                   if t.enabled and t.kind == "irregularity"})
 
 
 def needs(setup: Setup, comps=()):
@@ -528,8 +559,22 @@ def build(problem, params, spec, setup: Setup):
             else:
                 cvars.append((pose, "tx" if ax == "y" else "ty", 1.0 / 60.0, lim,
                               f"{lab} {ax}", "arcmin"))
+    I = {}
+    irr = [i for i in irregular(setup) if S0[i].shape != "cb"]
+    if irr:  # a Zernike surface-error phase on every irregular surface, over its radius
+        import dataclasses as dc
+
+        from .design import replace_surface
+
+        sd = semi_diameters(problem, params, spec)
+        for i in irr:
+            m = new[i]
+            sm = prob.system.surfaces[m]
+            prob, prm = replace_surface(prob, prm, m, dc.replace(sm, n_irr=IRR_TERMS))
+            prm["s"][m]["irr_r"] = jnp.asarray(max(float(sd[i]), 1e-6))
+            I[i] = m
     return Model(prob, prm, spec, new, E, G,
-                 {k[1]: v for k, v in pose_at.items() if k[0] == "W"}, tuple(cvars))
+                 {k[1]: v for k, v in pose_at.items() if k[0] == "W"}, tuple(cvars), I)
 
 
 def _unfold(prob, prm, new, pose_at):
@@ -652,6 +697,12 @@ def cases(model: Model, setup: Setup, problem, params, sd=None):
             elif t.kind in ("thickness", "spacing"):
                 i = t.target[0]
                 out.append(Case(k, name, sign, "", ((model.new[i], "t", v),), v))
+            elif t.kind == "irregularity":
+                pv = v * FRINGE_WL * 1e-3 / 2.0  # mm of sag, peak to valley
+                for ax, j in IRREGULARITY:
+                    a = pv / zernike_pv(j)
+                    out.append(Case(k, f"{name} irregularity {ax}", sign, ax,
+                                    ((model.I[t.target[0]], f"irr:{j - 1}", a),), v))
             elif t.kind in ("decenter", "tilt"):
                 pose = model.E[t.target[1]] if t.target[0] == "object" else model.G[t.target[1]]
                 for ax in ("x", "y"):
@@ -785,13 +836,23 @@ def _crit(criterion, prob, spec):
     return lambda p: (lambda q: (q[key], q["r_" + key], q["nf"]))(_quality(p, prob, spec))
 
 
+def _add(p, k, v):
+    """Surface dict p with v added to parameter k: a key, or "name:j" for element j of
+    an array parameter (e.g. "irr:4", the fifth irregularity term)."""
+    if ":" in k:
+        name, j = k.split(":")
+        p[name] = jnp.asarray(p[name]).at[int(j)].add(v)
+    else:
+        p[k] = p[k] + v
+
+
 def _apply(params, keys, dv, prob=None):
     """params with dv[j] added to parameter keys[j] = (surface, key) (and to the
     configuration values that override it)."""
     s = [dict(p) for p in params["s"]]
     mc = [dict(m) for m in params["mc"]]
     for j, (i, k) in enumerate(keys):
-        s[i][k] = s[i][k] + dv[j]
+        _add(s[i], k, dv[j])
         for c in range(len(mc)):
             name = EM.key_name(i, k)
             if name in mc[c]:
@@ -897,7 +958,7 @@ def perturbed_params(model: Model, row, comp=None):
         comp = np.atleast_1d(np.asarray(comp, float))
         changes += [(c[0], c[1], float(x) * c[2]) for c, x in zip(model.cvars, comp)]
     for i, k, v in changes:
-        p["s"][i][k] = p["s"][i][k] + v
+        _add(p["s"][i], k, v)
         name = EM.key_name(i, k)
         for m in p["mc"]:
             if name in m:
